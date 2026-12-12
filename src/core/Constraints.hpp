@@ -37,17 +37,6 @@ enum class PreservationMode {
 /// "Copying is bit-identical", "Smart cut re-encodes ~1-3 s around each boundary".
 [[nodiscard]] std::string preservationModeDetail(PreservationMode mode);
 
-/// How hard the planner works to approach the limit.  This never changes the
-/// hard limits; it only decides how much extra work is spent getting close.
-enum class PrecisionPolicy {
-    Fast,       // one pass, no calibration render
-    Balanced,   // calibration from the first written part, one refinement per part
-    Maximum,    // calibration render plus a binary search for the largest safe part
-};
-
-[[nodiscard]] const char* precisionPolicyName(PrecisionPolicy policy) noexcept;
-[[nodiscard]] std::string precisionPolicyDetail(PrecisionPolicy policy);
-
 struct SizeLimit {
     ByteCount maxBytes = 0;                    // hard maximum, exact
     std::optional<ByteCount> minBytes;         // optional lower bound for closeness
@@ -61,7 +50,6 @@ struct UserConstraint {
     std::optional<SizeLimit> size;             // unset = no size limit
     std::optional<DurationLimit> duration;     // unset = no duration limit
     PreservationMode preservation = PreservationMode::KeyframeAligned;
-    PrecisionPolicy precision = PrecisionPolicy::Balanced;
 
     /// Streams that must be present in every part.  Empty means "all streams of
     /// the source", which is the default and the documented product promise.

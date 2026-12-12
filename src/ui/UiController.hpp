@@ -230,7 +230,6 @@ public:
     void setDurationLimit(Rational seconds);
     void clearDurationLimit();
     void setPreservation(PreservationMode mode);
-    void setPrecision(PrecisionPolicy policy);
     void setNamingPattern(const std::string& pattern);
     [[nodiscard]] const NamingPolicy& naming() const noexcept { return naming_; }
     void setVerificationPolicy(const VerificationPolicy& policy) { verification_ = policy; }

@@ -31,7 +31,7 @@ const std::vector<HelpTopic>& topicList() {
             "\"closeness\" passes) to place the boundary at the largest position that still fits.",
             "Limit: 2 GiB  =  2,147,483,648 bytes.  A part of 2,146,900,224 bytes is accepted; 2,147,483,649 bytes is "
             "not.",
-            {"precision", "verification"},
+            {"verification"},
         },
         {
             HelpTopicId::DurationLimit,
@@ -49,23 +49,6 @@ const std::vector<HelpTopic>& topicList() {
             "Limit: 0:02.000. Keyframes at 0:00, 0:02.100 -> part 1 is 0:02.100 long only if that still fits the "
             "limit; otherwise it ends at 0:02.000 or earlier and the difference is reported.",
             {"size-limit", "boundaries", "verification"},
-        },
-        {
-            HelpTopicId::Precision,
-            "precision",
-            "Precision policy",
-            "How much extra work MonoSect may spend to get closer to the limit without ever crossing it.",
-            "Fast: plan from the source index, write every part once. The prediction comes from the packet bytes in "
-            "the index plus a container-overhead model; the hard limit still holds because every written part is "
-            "measured and checked.\n"
-            "Balanced (default): after the first part is written, its real size replaces the estimate for the rest of "
-            "the job. One correction pass at most per part.\n"
-            "Maximum: adds a short calibration render and searches between candidate boundaries so that every part is "
-            "as large as it can safely be. It uses more CPU and disk time - which is the trade the product contract "
-            "asks for when the user wants closeness.",
-            "Fast writes 5 parts in one pass; Maximum may write a 2-second calibration clip first and then place each "
-            "boundary one keyframe later if the measured overhead leaves room.",
-            {"size-limit", "preservation-modes"},
         },
         {
             HelpTopicId::PreservationModes,

@@ -55,8 +55,6 @@ with the number of parts it would need.
 
 * **Splitting** by size, by duration, or at one exact position, with optional
   per-stream preservation.
-* **Precision policies** — fast, balanced (calibrates from the first written
-  part) and maximum (extra search for the closest safe part).
 * **Post-write verification** — size, container and packet duration, stream
   signatures and the first video keyframe. Optional decoding checks for errors;
   the harness also compares copied stream hashes. Requested check failures stop
@@ -70,7 +68,7 @@ with the number of parts it would need.
   local NDJSON database with the plan, the parts, the versions and the outcome.
 * **Merging** — joining parts back with copy semantics, refusing inputs whose
   streams do not match, and verifying the result per stream.
-* **A help system** — twenty topics, each with a one-line summary, the full rule
+* **A help system** — topics, each with a one-line summary, the full rule
   and a worked example; the same text is used for the tooltips.
 
 ## Building

@@ -95,7 +95,6 @@ struct Options {
     std::optional<Rational> targetDuration;
     std::optional<int> maxParts;
     PreservationMode preservation = PreservationMode::KeyframeAligned;
-    PrecisionPolicy precision = PrecisionPolicy::Balanced;
     std::string ffmpeg = "ffmpeg";
     std::string ffprobe = "ffprobe";
     std::string database;
@@ -129,7 +128,6 @@ void printUsage() {
         "  --split-at <time>     cut once at this position\n"
         "  --parts <n>           refuse a plan that needs more parts than this\n"
         "  --mode <mode>         copy | keyframe | smart | reencode\n"
-        "  --precision <p>       fast | balanced | maximum\n"
         "  --pattern <pattern>   output name pattern\n"
         "  --out <dir>           output directory\n"
         "  --overwrite           allow replacing existing files\n"
@@ -242,13 +240,8 @@ void printUsage() {
             }
         } else if (argument == "--precision") {
             if (!next(&value)) { *error = "--precision needs a value"; return false; }
-            if (value == "fast") {
-                options->precision = PrecisionPolicy::Fast;
-            } else if (value == "balanced") {
-                options->precision = PrecisionPolicy::Balanced;
-            } else if (value == "maximum") {
-                options->precision = PrecisionPolicy::Maximum;
-            } else {
+            // Older harness scripts supplied this label. It never changed rendering.
+            if (value != "fast" && value != "balanced" && value != "maximum") {
                 *error = "--precision must be fast, balanced or maximum";
                 return false;
             }
@@ -315,7 +308,6 @@ void printUsage() {
     constraint.size = options.sizeLimit;
     constraint.duration = options.durationLimit;
     constraint.preservation = options.preservation;
-    constraint.precision = options.precision;
     constraint.splitAtSeconds = options.splitAt;
     constraint.targetPartSeconds = options.targetDuration;
     constraint.maxParts = options.maxParts;

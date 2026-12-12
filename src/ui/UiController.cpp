@@ -265,11 +265,6 @@ void UiController::setPreservation(PreservationMode mode) {
     invalidatePreview();
 }
 
-void UiController::setPrecision(PrecisionPolicy policy) {
-    constraint_.precision = policy;
-    invalidatePreview();
-}
-
 void UiController::setNamingPattern(const std::string& pattern) {
     naming_.pattern = pattern;
     invalidatePreview();

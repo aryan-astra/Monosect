@@ -740,9 +740,7 @@ void JobRunner::recordJob(const JobRequest& request, const JobEvents& events, Jo
                                 : Rational{0, 1};
     record.outputDirectory = request.outputDirectory;
     record.constraintDescription = describeConstraint(request.constraint);
-    record.modeDescription =
-        std::string(preservationModeName(request.constraint.preservation)) + ", " +
-        precisionPolicyName(request.constraint.precision) + " precision";
+    record.modeDescription = preservationModeName(request.constraint.preservation);
     record.appVersion = request.appVersion;
     record.ffmpegVersion = request.ffmpegVersion;
     record.ffprobeVersion = request.ffprobeVersion;

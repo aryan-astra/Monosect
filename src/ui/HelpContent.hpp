@@ -18,7 +18,6 @@ namespace monosect::core {
 enum class HelpTopicId {
     SizeLimit,
     DurationLimit,
-    Precision,
     PreservationModes,
     StreamCopy,
     KeyframeAligned,
