@@ -1544,11 +1544,13 @@ private:
         }
 
         if (!merge.planProblem.empty()) {
-            ImGui::TextColored(toneColor(StatusTone::Warning), "%s", merge.planProblem.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
+            ImGui::TextWrapped("%s", merge.planProblem.c_str());
+            ImGui::PopStyleColor();
         }
-        if (merge.planned && !merge.planSummary.empty()) {
-            ImGui::SeparatorText("Plan");
+        if (merge.planned && !merge.planSummary.empty() && ImGui::TreeNode("Merge plan details")) {
             ImGui::TextWrapped("%s", merge.planSummary.c_str());
+            ImGui::TreePop();
         }
 
         ImGui::EndDisabled();
@@ -1591,7 +1593,9 @@ private:
             }
         }
         for (const std::string& warning : merge.warnings) {
-            ImGui::TextColored(toneColor(StatusTone::Warning), "%s", warning.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
+            ImGui::TextWrapped("%s", warning.c_str());
+            ImGui::PopStyleColor();
         }
     }
 
