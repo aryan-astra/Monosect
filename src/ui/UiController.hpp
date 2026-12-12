@@ -379,6 +379,7 @@ public:
 private:
     enum class Operation { Idle, Probe, SplitPreview, Split, MergePreview, Merge };
     void finishMergePreview(Result<MergePlan> plan);
+    void invalidateMergePreview();
     void clearMergeResult();
     void finishPreview(Result<SplitPlan> planned);
     void setSelection(std::size_t index);

@@ -883,10 +883,7 @@ void UiController::addMergeInput(const std::string& path) {
         return;
     }
     merge_.inputs.push_back(path);
-    // The plan was made for the inputs as they were, so it is now stale.  Saying so
-    // is better than leaving a summary that describes a different set of files.
-    merge_.planned = false;
-    merge_.planSummary.clear();
+    invalidateMergePreview();
 }
 
 void UiController::removeMergeInput(std::size_t index) {
@@ -895,36 +892,39 @@ void UiController::removeMergeInput(std::size_t index) {
         return;
     }
     merge_.inputs.erase(merge_.inputs.begin() + static_cast<std::ptrdiff_t>(index));
-    merge_.planned = false;
-    merge_.planSummary.clear();
+    invalidateMergePreview();
 }
 
 void UiController::clearMergeInputs() {
     if (jobRunning() || mergeRunning()) { return; }
     merge_.inputs.clear();
-    merge_.planned = false;
-    merge_.planSummary.clear();
-    merge_.planProblem.clear();
+    invalidateMergePreview();
 }
 
 void UiController::moveMergeInput(std::size_t index, int delta) {
     if (jobRunning() || mergeRunning()) { return; }
     const std::size_t count = merge_.inputs.size();
-    if (index >= count) {
+    if (index >= count || delta == 0) {
         return;
     }
     // Computed in signed arithmetic: `index + delta` with unsigned index and a
     // negative delta wraps, which would move an input from the top of the list to
     // the bottom instead of doing nothing.
-    const long target = static_cast<long>(index) + delta;
-    if (target < 0 || target >= static_cast<long>(count)) {
+    const auto target = static_cast<std::ptrdiff_t>(index) + delta;
+    if (target < 0 || target >= static_cast<std::ptrdiff_t>(count)) {
         return;
     }
     const auto to = static_cast<std::size_t>(target);
     std::swap(merge_.inputs[index], merge_.inputs[to]);
-    // The order is the join order, so it is part of what the plan describes.
+    invalidateMergePreview();
+}
+
+void UiController::invalidateMergePreview() {
+    // A preview, its diagnostics and the last result all describe the same request.
     merge_.planned = false;
     merge_.planSummary.clear();
+    merge_.planProblem.clear();
+    clearMergeResult();
 }
 
 void UiController::clearMergeResult() {
@@ -946,10 +946,7 @@ void UiController::previewMergeAsync(const std::string& outputDirectory, const s
     if (jobRunning() || mergeRunning()) { return; }
     merge_.outputDirectory = outputDirectory;
     merge_.outputName = outputName;
-    merge_.planned = false;
-    merge_.planSummary.clear();
-    merge_.planProblem.clear();
-    clearMergeResult();
+    invalidateMergePreview();
 
     if (merge_.inputs.size() < 2) {
         merge_.planProblem = "A merge needs at least two files.";
