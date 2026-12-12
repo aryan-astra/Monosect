@@ -8,33 +8,43 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $version = (Get-Content -LiteralPath (Join-Path $repo 'version.txt') -Raw).Trim()
-$pin = Get-Content -LiteralPath (Join-Path $repo 'resources/ffmpeg-pin.json') -Raw | ConvertFrom-Json
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version.txt' }
+$app = Get-Item -LiteralPath (Join-Path $BuildDirectory 'Monosect.exe')
+if ($app.VersionInfo.ProductVersion -ne $version) {
+    throw "Expected MonoSect $version, found $($app.VersionInfo.ProductVersion). Rebuild before packaging."
+}
+$pinPath = Join-Path $repo 'resources/ffmpeg-pin.json'
+$pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
+$cache = Get-Content -LiteralPath (Join-Path $BuildDirectory 'CMakeCache.txt')
+foreach ($entry in $pin.PSObject.Properties) {
+    if ($entry.Name -like 'MONOSECT_*' -and $cache -cnotcontains "$($entry.Name):STRING=$($entry.Value)") {
+        throw "Build uses a different $($entry.Name). Reconfigure with the repository pins and rebuild."
+    }
+}
 $output = [IO.Path]::GetFullPath($Destination)
 $stage = Join-Path $output "Monosect-$version"
 if (Test-Path -LiteralPath $stage) { throw "Package directory already exists: $stage" }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $BuildDirectory 'Monosect.exe') -Destination $stage
-foreach ($tool in @('ffmpeg', 'ffprobe')) {
-    $binary = Join-Path $ToolsDirectory "$tool.exe"
-    $key = if ($tool -eq 'ffmpeg') { 'MONOSECT_FFMPEG_EXE_SHA256' } else { 'MONOSECT_FFPROBE_EXE_SHA256' }
-    if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin.$key) {
-        throw "$tool executable digest mismatch"
+Copy-Item -LiteralPath $app.FullName, $pinPath -Destination $stage
+if (-not $OmitMediaTools) {
+    foreach ($notice in @('FFmpeg-LICENSE.txt', 'FFmpeg-README.txt')) {
+        Copy-Item -LiteralPath (Join-Path $ToolsDirectory $notice) -Destination $stage
     }
-    Copy-Item -LiteralPath $binary -Destination $stage
 }
-foreach ($notice in @('FFmpeg-LICENSE.txt', 'FFmpeg-README.txt', 'ffmpeg-pin.json')) {
-    Copy-Item -LiteralPath (Join-Path $ToolsDirectory $notice) -Destination $stage
-}
-foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
+foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
 }
+# The repository banner is not a runtime asset.
+Get-Content -LiteralPath (Join-Path $repo 'README.md') -Encoding utf8 |
+    Where-Object { $_ -notmatch '^\s*<img src="Monosect-full-logo\.png"' } |
+    Set-Content -LiteralPath (Join-Path $stage 'README.md') -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $repo 'docs/licenses') -Destination $stage -Recurse
 New-Item -ItemType Directory -Path (Join-Path $stage 'docs') | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'docs/PRODUCTION_READINESS.md') -Destination (Join-Path $stage 'docs')
 Copy-Item -LiteralPath (Join-Path $repo 'docs/audits') -Destination (Join-Path $stage 'docs') -Recurse
 
 # Package every non-system DLL imported by the executable and its runtime libraries.
-$compilerEntry = Select-String -LiteralPath (Join-Path $BuildDirectory 'CMakeCache.txt') -Pattern '^CMAKE_CXX_COMPILER:FILEPATH=(.+)$'
+$compilerEntry = $cache | Select-String -Pattern '^CMAKE_CXX_COMPILER:(?:FILEPATH|STRING)=(.+)$'
 if (-not $compilerEntry) { throw 'The build does not identify its C++ compiler' }
 $compiler = $compilerEntry.Matches[0].Groups[1].Value
 $compilerDirectory = Split-Path $compiler
@@ -84,7 +94,28 @@ $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'build-m
 
 $previousPath = $env:PATH
 $previousGallium = $env:GALLIUM_DRIVER
+$temporaryTools = @()
 try {
+    foreach ($tool in @('ffmpeg', 'ffprobe')) {
+        $binary = (Get-Item -LiteralPath (Join-Path $ToolsDirectory "$tool.exe")).FullName
+        $key = if ($tool -eq 'ffmpeg') { 'MONOSECT_FFMPEG_EXE_SHA256' } else { 'MONOSECT_FFPROBE_EXE_SHA256' }
+        if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $pin.$key) {
+            throw "$tool executable digest mismatch"
+        }
+        $target = Join-Path $stage "$tool.exe"
+        if ($OmitMediaTools) {
+            # The smoke test only reads the tools. Avoid copying 200 MiB just to
+            # remove it again on the same volume. Bundled releases always copy.
+            $temporaryTools += $target
+            try {
+                New-Item -ItemType HardLink -Path $target -Target $binary -ErrorAction Stop | Out-Null
+                continue
+            } catch {
+                Write-Verbose "Hard link unavailable for $tool, using a temporary copy."
+            }
+        }
+        Copy-Item -LiteralPath $binary -Destination $target
+    }
     if ($UseSoftwareOpenGl) { $env:GALLIUM_DRIVER = 'llvmpipe' }
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     $smokeOutput = Join-Path $stage 'smoke-stdout.log'
@@ -103,12 +134,11 @@ try {
 } finally {
     $env:PATH = $previousPath
     $env:GALLIUM_DRIVER = $previousGallium
-    foreach ($library in $softwareLibraries) { Remove-Item -LiteralPath $library }
+    foreach ($file in ($temporaryTools + $softwareLibraries)) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+    }
 }
 if ($OmitMediaTools) {
-    foreach ($file in @('ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt', 'FFmpeg-README.txt')) {
-        Remove-Item -LiteralPath (Join-Path $stage $file)
-    }
     'FFmpeg and ffprobe are downloaded from the pinned upstream build on first launch. Internet access and write permission to this folder are required for that setup.' |
         Set-Content -LiteralPath (Join-Path $stage 'FIRST-RUN.txt') -Encoding utf8
 }
