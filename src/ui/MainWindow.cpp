@@ -375,6 +375,7 @@ public:
         // the destructor.  S_FALSE means COM was already up on this thread, which is
         // also success and must not be undone here.
         comInitialized_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+        if (smokeTest) { glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE); }
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -461,6 +462,9 @@ public:
                 !verifyToolFile(executableDirectory_ / "ffprobe.exe", pinnedFfprobe(), false).ok()) {
                 return false;
             }
+            ffmpegPath_ = utf8FromPath(executableDirectory_ / "ffmpeg.exe");
+            ffprobePath_ = utf8FromPath(executableDirectory_ / "ffprobe.exe");
+            toolsReady_ = true;
         } else {
             startToolBootstrap();
         }
@@ -473,7 +477,7 @@ public:
         bool first = true;
         while (!glfwWindowShouldClose(window_)) {
             const bool active = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
-            if (first || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput) {
+            if (first || smokeTest || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput) {
                 glfwPollEvents();
             } else {
                 glfwWaitEventsTimeout(active ? 0.05 : 0.2);
@@ -496,7 +500,7 @@ public:
             if (controller_) {
                 controller_->poll();
                 if (showResources_) { sampleResources(); }
-                handleShortcuts();
+                if (!smokeTest) { handleShortcuts(); }
             }
             drawMenuBar();
             drawDockspace();
@@ -508,11 +512,17 @@ public:
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window_);
             if (smokeTest) {
-                return 0;
+                if (!controller_ || ImGui::GetDrawData()->TotalVtxCount == 0 || glGetError() != GL_NO_ERROR) {
+                    std::fprintf(stderr, "Failed to render MonoSect smoke test frame %d.\n", ImGui::GetFrameCount());
+                    return 1;
+                }
+                if (controller_->mergeVisible()) { return 0; }
+                if (technical_) { controller_->showMerge(); }
+                technical_ = true;
             }
         }
 
-        return 0;
+        return smokeTest ? 1 : 0;
     }
 
     void addFiles(const std::vector<std::string>& paths) {
