@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 using namespace monosect::core;
@@ -206,6 +207,32 @@ struct TempDirectory {
 };
 
 } // namespace
+
+MONOSECT_TEST(the_source_read_keeps_refined_metadata_and_releases_the_packet_index) {
+    struct SingleFrameRunner final : IProcessRunner {
+        ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks&) override {
+            ProcessResult result;
+            result.launched = true;
+            result.exitCode = 0;
+            result.stdoutText = spec.onStdoutBytes
+                ? R"({"packets":[{"stream_index":0,"pts":0,"size":1,"flags":"K__"}]})"
+                : R"({"streams":[{"index":0,"codec_type":"video","codec_name":"png","time_base":"1/25"}]})";
+            return result;
+        }
+        void terminateAll() override {}
+    } runner;
+
+    TempDirectory directory;
+    const auto file = directory.path / "single.png";
+    std::ofstream(file).put('x');
+    FFprobeService prober(runner, "ffprobe");
+    EngineUiEngine engine(prober, runner, "ffmpeg");
+    const auto source = engine.probe(file.string(), {});
+    CHECK(source && source.value().isStillImage);
+    CHECK_EQ(1, prober.stats().packetProbes);
+    CHECK(prober.probeAll(file).has_value());
+    CHECK_EQ(2, prober.stats().packetProbes);
+}
 
 MONOSECT_TEST(the_queue_is_one_source_at_a_time) {
     FakeEngine engine;

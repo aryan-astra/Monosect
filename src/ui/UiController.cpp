@@ -19,6 +19,8 @@ EngineUiEngine::EngineUiEngine(FFprobeService& prober, IProcessRunner& runner, s
 
 Result<MediaModel> EngineUiEngine::probe(const std::string& path, const CancelCheck& shouldCancel) {
     auto snapshot = prober_.probeAll(path, shouldCancel);
+    // Planning always rescans the source. Keep only the refined metadata between reads.
+    prober_.clearCache();
     if (!snapshot.has_value()) {
         return snapshot.error();
     }
