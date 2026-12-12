@@ -46,19 +46,35 @@ std::string sha256HexOfFile(const std::filesystem::path& path) {
     if (!input) {
         return {};
     }
-    Sha256 hash;
-    std::string buffer(64 * 1024, '\0');
-    while (input) {
+    std::array<uint8_t, 32> digest{};
+    std::string buffer(128 * 1024, '\0');
+#ifdef _WIN32
+    // Let Windows select the fastest SHA-256 provider for this CPU.
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) { return {}; }
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    auto status = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0);
+    while (status >= 0 && input) {
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize read = input.gcount();
-        if (read > 0) {
-            hash.update(buffer.data(), static_cast<std::size_t>(read));
+        if (input.gcount() > 0) {
+            status = BCryptHashData(hash, reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(input.gcount()), 0);
         }
     }
-    if (input.bad()) {
-        return {};
+    if (status >= 0) {
+        status = BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
     }
-    const std::array<uint8_t, 32> digest = hash.digest();
+    if (hash) { BCryptDestroyHash(hash); }
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (status < 0 || !input.eof() || input.bad()) { return {}; }
+#else
+    Sha256 hash;
+    while (input) {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        hash.update(buffer.data(), static_cast<std::size_t>(input.gcount()));
+    }
+    if (!input.eof() || input.bad()) { return {}; }
+    digest = hash.digest();
+#endif
     return toHex(digest.data(), digest.size());
 }
 
