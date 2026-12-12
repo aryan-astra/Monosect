@@ -6,25 +6,15 @@
 #include <cctype>
 #include <fstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 namespace monosect::core {
 namespace {
 
-#ifndef MONOSECT_FFMPEG_URL
-#define MONOSECT_FFMPEG_URL "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-03-18-14/ffmpeg-N-127142-g12b7b9891b-win64-gpl.zip"
-#endif
-#ifndef MONOSECT_FFMPEG_VERSION
-#define MONOSECT_FFMPEG_VERSION "N-127142-g12b7b9891b (autobuild-2026-10-03-18-14, win64 gpl)"
-#endif
-#ifndef MONOSECT_FFMPEG_SHA256
-#define MONOSECT_FFMPEG_SHA256 "a885f564dee2b60f69ab866c6c89b96ae531fc2ee1f24ff8b5b1a6d29960a96b"
-#endif
-#ifndef MONOSECT_FFMPEG_EXE_SHA256
-#define MONOSECT_FFMPEG_EXE_SHA256 ""
-#endif
-#ifndef MONOSECT_FFPROBE_EXE_SHA256
-#define MONOSECT_FFPROBE_EXE_SHA256 ""
-#endif
-
+// Build configuration supplies every pin from resources/ffmpeg-pin.json.
 std::string lowerCase(std::string text) {
     for (char& character : text) {
         if (character >= 'A' && character <= 'F') {
