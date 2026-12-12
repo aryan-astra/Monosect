@@ -127,7 +127,10 @@ Result<MergePlan> MergeRunner::planOnly(const MergeJobRequest& request, const Jo
             return Error{ErrorCode::ConstraintInvalid, "The merged output cannot replace an input file.", input,
                          "Choose a different output name."};
         }
-        auto model = prober_.probe(input);
+        if (events.shouldCancel && events.shouldCancel()) {
+            return Error{ErrorCode::ProcessCanceled, "Cancelled while checking merge inputs."};
+        }
+        auto model = prober_.probe(input, events.shouldCancel);
         if (!model.has_value()) {
             return failure<MergePlan>(model.error());
         }
@@ -179,6 +182,12 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         }
     };
     const auto canceled = [&events]() { return events.shouldCancel && events.shouldCancel(); };
+    const auto cancelledMerge = [&]() -> MergeOutcome {
+        outcome.canceled = true;
+        outcome.message = "The merge was cancelled. No file was published.";
+        setState(JobState::Cancelled, outcome.message);
+        return std::move(outcome);
+    };
     const auto frameHashes = [&](const std::filesystem::path& file, int streamIndex,
                                  std::vector<std::string>* out) -> bool {
         ProcessSpec spec;
@@ -220,13 +229,14 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
 
     setState(JobState::Planning, "Planning the merge");
     auto plan = planOnly(request, events);
+    if (canceled() || (!plan && plan.error().code == ErrorCode::ProcessCanceled)) { return cancelledMerge(); }
     if (!plan.has_value()) {
         outcome.finalState = JobState::Failed;
         outcome.message = plan.error().message;
         setState(JobState::Failed, outcome.message);
         return failure<MergeOutcome>(plan.error());
     }
-    outcome.plan = plan.value();
+    outcome.plan = std::move(plan.value());
     outcome.plan.containerFormat = containerNameForExtension(outcome.plan.outputExtension);
     if (!outcome.plan.planned) {
         outcome.finalState = JobState::Failed;
@@ -295,15 +305,12 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     callbacks.shouldCancel = events.shouldCancel;
     const std::string commandLine = formatCommandLineForDisplay(spec);
     const ProcessResult result = runner_.run(spec, callbacks);
-    if (result.canceled || canceled()) {
+    const auto discardCancelled = [&]() {
         committer.discard(temporaryPath);
         committer.cleanUp();
-        outcome.canceled = true;
-        outcome.finalState = JobState::Cancelled;
-        outcome.message = "Cancelled while joining the files.";
-        setState(JobState::Cancelled, outcome.message);
-        return outcome;
-    }
+        return cancelledMerge();
+    };
+    if (result.canceled || canceled()) { return discardCancelled(); }
     if (!result.launched || result.exitCode != 0) {
         committer.discard(temporaryPath);
         if (request.keepTemporaryFilesOnFailure) {
@@ -346,6 +353,9 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     setState(JobState::Verifying, "Verifying the merged file");
     VerificationEngine verifier(prober_, runner_, ffmpegPath_, request.verification);
     auto measurement = verifier.measure(temporaryPath, events.shouldCancel);
+    if (canceled() || (!measurement && measurement.error().code == ErrorCode::ProcessCanceled)) {
+        return discardCancelled();
+    }
     if (!measurement.has_value()) {
         committer.discard(temporaryPath);
         committer.cleanUp();
@@ -377,7 +387,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     std::vector<PacketIndex> inputPackets;
     if (passed) {
         for (const std::string& input : request.inputs) {
-            auto index = prober_.packetIndex(input);
+            auto index = prober_.packetIndex(input, events.shouldCancel);
             if (!index.has_value()) {
                 passed = false;
                 outcome.findings.push_back("The packets of " + input + " could not be read: " +
@@ -391,7 +401,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     PacketIndex mergedPackets;
     bool mergedPacketsKnown = false;
     if (passed) {
-        auto index = prober_.packetIndex(temporaryPath);
+        auto index = prober_.packetIndex(temporaryPath, events.shouldCancel);
         if (!index.has_value()) {
             passed = false;
             outcome.findings.push_back("The merged file's packets could not be read: " + index.error().message);
@@ -592,6 +602,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         }
     }
 
+    if (canceled()) { return discardCancelled(); }
     if (!passed) {
         for (const std::string& finding : outcome.findings) {
             log("not verified: " + finding);
@@ -624,6 +635,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         log("the verified temporary file was kept: " + temporaryPath.string());
         return failure<MergeOutcome>(flushStatus.error);
     }
+    if (canceled()) { return discardCancelled(); }
     const Status commitStatus = committer.commit(temporaryPath, outputPath);
     if (!commitStatus.ok()) {
         committer.discard(temporaryPath);
@@ -699,7 +711,7 @@ void MergeRunner::recordJob(const MergeJobRequest& request, const JobEvents& eve
 
     SegmentOutcome merged;
     merged.index = 1;
-    merged.wrote = true;
+    merged.wrote = outcome.succeeded;
     merged.path = outcome.path;
     merged.fileSizeBytes = outcome.fileSizeBytes;
     merged.duration = outcome.durationMeasured ? outcome.duration : Rational{0, 1};
@@ -707,7 +719,7 @@ void MergeRunner::recordJob(const MergeJobRequest& request, const JobEvents& eve
     merged.verified = outcome.verified;
     merged.committed = outcome.succeeded;
     merged.verificationSummary = outcome.verified ? "merged file verified" : "not verified";
-    record.parts.push_back(merged);
+    if (outcome.succeeded) { record.parts.push_back(std::move(merged)); }
     record.largestPartBytes = outcome.fileSizeBytes;
     record.longestPartDuration = merged.duration;
 
