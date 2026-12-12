@@ -34,6 +34,7 @@ public:
     std::string runWarning;
     std::string failureMessage = "the limit cannot be met";
     SyntheticSource source;
+    std::thread::id probeThread;
     int probeCalls = 0;
     int planCalls = 0;
     int runCalls = 0;
@@ -41,6 +42,7 @@ public:
     FakeEngine() : source(makeSyntheticSource()) {}
 
     Result<MediaModel> probe(const std::string&, const CancelCheck&) override {
+        probeThread = std::this_thread::get_id();
         ++probeCalls;
         if (probeFails) {
             return Error(ErrorCode::ProbeFailed, "the file is not a media file",
@@ -163,6 +165,11 @@ private:
     }
 };
 
+void readSource(UiController& controller) {
+    controller.probeSelectedAsync();
+    controller.waitForJob();
+}
+
 bool waitForTerminal(UiController& controller) {
     for (int attempt = 0; attempt < 500; ++attempt) {
         controller.poll();
@@ -222,11 +229,40 @@ MONOSECT_TEST(the_queue_is_one_source_at_a_time) {
     CHECK(controller.selected() == nullptr);
 }
 
+MONOSECT_TEST(source_reads_lock_the_selection_until_the_ui_consumes_the_result) {
+    FakeEngine engine;
+    UiController controller(engine);
+    const int source = controller.addSource("first.mkv");
+    controller.probeSelectedAsync();
+    CHECK(controller.preparing());
+    CHECK(controller.jobRunning());
+    CHECK(controller.snapshot().phase == SessionPhase::Probing);
+    CHECK(controller.probedSource() == nullptr);
+    CHECK_EQ(0, controller.addSource("second.mkv"));
+    controller.removeSource(source);
+    controller.requestPause();
+    CHECK(controller.snapshot().phase == SessionPhase::Probing);
+    controller.waitForJob();
+    CHECK(engine.probeThread != std::this_thread::get_id());
+    CHECK(!controller.preparing());
+    CHECK(!controller.jobRunning());
+    CHECK(controller.selected()->probed);
+
+    controller.probeSelectedAsync();
+    CHECK(!controller.selected()->probed);
+    CHECK(controller.probedSource() == nullptr);
+    controller.requestCancel();
+    controller.waitForJob();
+    CHECK(controller.probedSource() == nullptr);
+    CHECK(controller.selected()->problem.empty());
+    CHECK(controller.snapshot().statusHeadline.find("cancelled") != std::string::npos);
+}
+
 MONOSECT_TEST(source_changes_discard_old_plans_and_require_a_fresh_read) {
     FakeEngine engine;
     UiController controller(engine);
     const int first = controller.addSource("first.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.previewPlan("out");
     controller.select(first);
@@ -244,7 +280,7 @@ MONOSECT_TEST(finished_results_are_consumed_once_and_elapsed_time_stops) {
     FakeEngine engine;
     UiController controller(engine);
     controller.addSource("first.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.start("out");
     controller.waitForJob();
@@ -265,13 +301,13 @@ MONOSECT_TEST(running_split_protects_its_source_and_merge_inputs) {
     engine.runSleepsUntilCanceled = true;
     UiController controller(engine);
     const int source = controller.addSource("first.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.start("out");
     CHECK_EQ(0, controller.addSource("second.mkv"));
     controller.removeSource(source);
     controller.clearSources();
-    controller.probeSelected();
+    controller.probeSelectedAsync();
     controller.addMergeInput("part.mkv");
     CHECK_EQ(source, controller.selectedId());
     CHECK_EQ(1, engine.probeCalls);
@@ -285,7 +321,7 @@ MONOSECT_TEST(output_folder_changes_invalidate_the_preview) {
     FakeEngine engine;
     UiController controller(engine);
     controller.addSource("first.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.previewPlan("out");
     controller.setOutputDirectory("another-folder");
@@ -298,7 +334,7 @@ MONOSECT_TEST(reading_a_source_fills_the_list_and_the_status) {
     FakeEngine engine;
     UiController controller(engine);
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
 
     CHECK_EQ(1, engine.probeCalls);
     CHECK(controller.snapshot().phase == SessionPhase::Ready);
@@ -319,7 +355,7 @@ MONOSECT_TEST(reading_a_source_fills_the_list_and_the_status) {
 
     // A probe failure is shown as a problem, not as an empty source.
     engine.probeFails = true;
-    controller.probeSelected();
+    readSource(controller);
     item = controller.selected();
     CHECK(item != nullptr);
     CHECK(!item->probed);
@@ -340,7 +376,7 @@ MONOSECT_TEST(the_constraint_is_validated_against_the_source_and_the_naming_patt
     CHECK(!report.issues.empty());
     CHECK(report.issues.front().message.find("No source") != std::string::npos);
 
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     CHECK(controller.validate().valid);
 
@@ -364,7 +400,7 @@ MONOSECT_TEST(an_invalid_enabled_limit_cannot_be_hidden_by_another_limit) {
     FakeEngine engine;
     UiController controller(engine);
     controller.addSource("movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.setSizeLimitBytes(200000);
     controller.setDurationLimit({0, 1});
     CHECK(!controller.validate().valid);
@@ -382,7 +418,7 @@ MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.previewPlan(directory.path.string());
 
@@ -415,7 +451,7 @@ MONOSECT_TEST(a_refused_plan_is_explained_and_never_shown_as_ready) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
 
     engine.planMode = FakeEngine::PlanMode::Failure;
@@ -437,7 +473,7 @@ MONOSECT_TEST(starting_requires_a_source_a_folder_and_a_valid_request) {
     FakeEngine engine;
     UiController controller(engine);
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
 
     controller.start("");
@@ -458,7 +494,7 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
 
     controller.start(directory.path.string());
@@ -481,7 +517,7 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     unverified.runVerifiesEverything = false;
     UiController second(unverified);
     second.addSource("C:/media/movie.mkv");
-    second.probeSelected();
+    readSource(second);
     second.constraint() = sizeLimit(200000);
     second.start(directory.path.string());
     CHECK(waitForTerminal(second));
@@ -498,7 +534,7 @@ MONOSECT_TEST(a_failed_job_keeps_the_parts_it_published_and_says_so) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.start(directory.path.string());
     CHECK(waitForTerminal(controller));
@@ -516,7 +552,7 @@ MONOSECT_TEST(cancelling_keeps_verified_parts_and_is_described_honestly) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.start(directory.path.string());
     CHECK(controller.jobRunning());
@@ -542,7 +578,7 @@ MONOSECT_TEST(pausing_is_only_claimed_once_the_runner_has_paused) {
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.start(directory.path.string());
     CHECK(controller.jobRunning());
@@ -675,7 +711,7 @@ MONOSECT_TEST(progress_is_reported_by_parts_and_has_no_eta_before_the_first_one)
     UiController controller(engine);
     const TempDirectory directory;
     controller.addSource("C:/media/movie.mkv");
-    controller.probeSelected();
+    readSource(controller);
     controller.constraint() = sizeLimit(200000);
     controller.previewPlan(directory.path.string());
 

@@ -205,9 +205,8 @@ public:
     [[nodiscard]] const QueueItem* selected() const;
 
     // ---- probing ---------------------------------------------------------------------
-    /// Probes the selected source on the calling thread.  Failures are shown in
-    /// the queue item, not thrown.
-    void probeSelected();
+    /// Starts a background read. poll() publishes metadata or the probe error.
+    void probeSelectedAsync();
     [[nodiscard]] const MediaModel* probedSource() const noexcept {
         return probed_ ? &*probed_ : nullptr;
     }
@@ -248,7 +247,10 @@ public:
     /// Applies the events the worker pushed.  Call once per frame; it never blocks.
     void poll();
     /// Keep input locked until the UI consumes the final result.
-    [[nodiscard]] bool jobRunning() const noexcept { return operation_ == Operation::Split; }
+    [[nodiscard]] bool jobRunning() const noexcept {
+        return operation_ == Operation::Probe || operation_ == Operation::Split;
+    }
+    [[nodiscard]] bool preparing() const noexcept { return operation_ == Operation::Probe; }
     /// Waits for the worker to finish.  Used when the window closes and by tests.
     void waitForJob();
 
@@ -368,7 +370,9 @@ public:
     [[nodiscard]] JobStatusLine verificationLine() const;
 
 private:
-    enum class Operation { Idle, Split, Merge };
+    enum class Operation { Idle, Probe, Split, Merge };
+    void resetSplit();
+    void finishProbe(Result<MediaModel> result);
     template<class Work, class T>
     void launch(Operation operation, Work work, void (UiController::*finish)(Result<T>));
     void post(std::function<void()> event);

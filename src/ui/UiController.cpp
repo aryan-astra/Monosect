@@ -141,16 +141,10 @@ int UiController::addSource(const std::string& path) {
     QueueItem item;
     item.id = nextId_++;
     item.path = path;
-    std::error_code error;
-    const std::filesystem::path asPath(path);
-    item.displayName = asPath.filename().string();
-    if (item.displayName.empty()) {
-        item.displayName = asPath.string();
-    }
-    const std::uintmax_t size = std::filesystem::file_size(asPath, error);
-    if (!error) {
-        item.sizeBytes = static_cast<ByteCount>(size);
-    }
+    // Queuing a file must not touch a potentially slow network drive.
+    const auto slash = path.find_last_of("/\\");
+    item.displayName = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (item.displayName.empty()) { item.displayName = path; }
     item.status = "not read yet";
     queue_.push_back(std::move(item));
     select(queue_.back().id);
@@ -209,32 +203,57 @@ const QueueItem* UiController::selected() const {
 // -------------------------------------------------------------------------------------
 // Probing
 
-void UiController::probeSelected() {
+void UiController::resetSplit() {
+    auto log = std::move(snapshot_.log);
+    snapshot_ = {};
+    snapshot_.log = std::move(log);
+    previewStale_ = false;
+}
+
+void UiController::probeSelectedAsync() {
     if (jobRunning() || mergeRunning()) { return; }
-    poll();
-    discardPreview();
-    const QueueItem* item = selected();
+    resetSplit();
+    probed_.reset();
+    const auto* item = selected();
     if (item == nullptr) {
         snapshot_.phase = SessionPhase::Empty;
         snapshot_.statusHeadline = "Add a source first";
         snapshot_.tone = StatusTone::Warning;
         return;
     }
-    const std::string path = item->path;
+    auto& entry = *std::find_if(queue_.begin(), queue_.end(),
+                               [this](const QueueItem& candidate) { return candidate.id == selectedId_; });
+    entry.probed = false;
+    entry.problem.clear();
+    entry.status = "reading";
+    entry.summary.clear();
+    entry.sizeBytes = 0;
+    entry.duration = {};
+    entry.streamCount = 0;
     snapshot_.phase = SessionPhase::Probing;
     snapshot_.statusHeadline = "Reading " + item->displayName;
     snapshot_.statusDetail = "Probing the container and indexing every packet.";
     snapshot_.tone = StatusTone::Working;
-    pushLog("probing " + path);
+    pushLog("probing " + item->path);
+    launch(Operation::Probe, [this, path = item->path](const JobEvents& events) {
+        return engine_.probe(path, events.shouldCancel);
+    }, &UiController::finishProbe);
+}
 
-    auto probed = engine_.probe(path, {});
+void UiController::finishProbe(Result<MediaModel> probed) {
     auto& mutableItem = *std::find_if(queue_.begin(), queue_.end(),
                                       [this](const QueueItem& entry) { return entry.id == selectedId_; });
-    if (!probed.has_value()) {
-        mutableItem.probed = false;
+    if (cancelRequested_) {
+        mutableItem.status = "not read yet";
+        snapshot_.phase = SessionPhase::Empty;
+        snapshot_.tone = StatusTone::Warning;
+        snapshot_.statusHeadline = "Read cancelled";
+        snapshot_.statusDetail = "Press Read to try again.";
+        return;
+    }
+    if (!probed) {
         mutableItem.problem = probed.error().toString();
-        probed_.reset();
-        invalidatePreview();
+        mutableItem.status = "read failed";
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "The source could not be read";
@@ -505,16 +524,7 @@ void UiController::start(const std::string& outputDirectory) {
         return;
     }
 
-    discardPreview();
-    snapshot_.warnings.clear();
-    snapshot_.verified = false;
-    snapshot_.canceled = false;
-    snapshot_.partsDone = 0;
-    snapshot_.bytesWritten = 0;
-    snapshot_.fraction = 0.0;
-    snapshot_.elapsedSeconds = 0.0;
-    snapshot_.jobId.clear();
-    snapshot_.stage.clear();
+    resetSplit();
     snapshot_.phase = SessionPhase::Running;
     snapshot_.tone = StatusTone::Working;
     snapshot_.statusHeadline = "Starting";
@@ -557,13 +567,12 @@ void UiController::requestCancel() {
     snapshot_.phase = SessionPhase::Cancelling;
     snapshot_.tone = StatusTone::Warning;
     snapshot_.statusHeadline = "Cancelling";
-    snapshot_.statusDetail = "Stopping FFmpeg and discarding the unfinished part; already published parts stay on disk.";
+    snapshot_.statusDetail = preparing() ? "Stopping the current read or preview."
+                                         : "Stopping FFmpeg. Already published parts stay on disk.";
 }
 
 void UiController::requestPause() {
-    if (!jobRunning() || pauseRequested_.load()) {
-        return;
-    }
+    if (operation_ != Operation::Split || pauseRequested_ || cancelRequested_) { return; }
     pauseRequested_ = true;
     snapshot_.phase = SessionPhase::Pausing;
     snapshot_.tone = StatusTone::Warning;
