@@ -97,9 +97,7 @@ double steadyNow() {
 } // namespace
 
 UiController::UiController(UiEngine& engine, HardwareCapabilitySource* hardware)
-    : engine_(engine), hardware_(hardware) {
-    refreshHistory();
-}
+    : engine_(engine), hardware_(hardware) {}
 
 // -------------------------------------------------------------------------------------
 // Queue
@@ -744,7 +742,6 @@ std::vector<EncoderProbe> UiController::hardwareEncoders() const {
 void UiController::setDatabasePath(const std::string& path) {
     if (databasePath_ != path) {
         databasePath_ = path;
-        historyLoaded_ = false;
         refreshHistory();
     }
 }
@@ -770,7 +767,6 @@ void UiController::refreshHistory() {
     }
     historyProblem_.clear();
     history_ = std::move(records.value());
-    historyLoaded_ = true;
 }
 
 // -------------------------------------------------------------------------------------
