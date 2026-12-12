@@ -334,6 +334,7 @@ public:
 
     // ---- job history -----------------------------------------------------------------
     void setDatabasePath(const std::string& path);
+    /// Load history on demand. Opening the window performs no job store I/O.
     void refreshHistory();
     [[nodiscard]] const std::vector<JobRecord>& history() const noexcept { return history_; }
     [[nodiscard]] const std::string& historyProblem() const noexcept { return historyProblem_; }
@@ -435,7 +436,6 @@ private:
     std::string databasePath_;
     std::vector<JobRecord> history_;
     std::string historyProblem_;
-    bool historyLoaded_ = false;
 
     bool helpVisible_ = false;
     const HelpTopic* helpTopic_ = nullptr;
