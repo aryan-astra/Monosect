@@ -30,6 +30,8 @@ public:
     bool mismatch = false;
     int packetDuration = 48000;
     int cancelProbeCall = 0;
+    std::string containerJson;
+    std::string packetJson;
     ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
         ++calls;
         ProcessResult result;
@@ -41,15 +43,16 @@ public:
                 result.exitCode = 1;
                 return result;
             }
-            if (std::find(spec.arguments.begin(), spec.arguments.end(), "-read_intervals") != spec.arguments.end()) {
-                result.canceled = cancel;
-                result.exitCode = 1;
-                return result;
-            }
             result.stdoutText = R"({"format":{"format_name":"wav","duration":"1"},"streams":[{"index":0,"codec_type":"audio","codec_name":"pcm_s16le","time_base":"1/48000","sample_rate":"48000","channels":1}]})";
+            if (!containerJson.empty()) {
+                result.stdoutText = containerJson;
+            }
             if (std::find(spec.arguments.begin(), spec.arguments.end(), "-show_packets") != spec.arguments.end()) {
                 result.stdoutText = "{\"packets\":[{\"stream_index\":0,\"pts\":0,\"duration\":" +
                                     std::to_string(packetDuration) + ",\"size\":1,\"pos\":0}]}";
+                if (!packetJson.empty()) {
+                    result.stdoutText = packetJson;
+                }
             }
         } else {
             result.exitCode = checkExitCode;
@@ -91,7 +94,7 @@ MONOSECT_TEST(cancelled_probes_never_cache_incomplete_results_or_mark_parts_unre
     CHECK_EQ(4, runner.calls);
 }
 
-MONOSECT_TEST(cancellation_before_and_during_keyframe_checks_stays_cancelled) {
+MONOSECT_TEST(keyframe_verification_reuses_the_packet_scan_and_honors_cancellation) {
     TemporaryPart part;
     VerificationRunner runner;
     FFprobeService probe(runner, "ffprobe");
@@ -99,12 +102,40 @@ MONOSECT_TEST(cancellation_before_and_during_keyframe_checks_stays_cancelled) {
     const auto early = verifier.measure(part.file, [] { return true; });
     CHECK(!early.has_value() && early.error().code == ErrorCode::ProcessCanceled);
     CHECK_EQ(0, runner.calls);
-    runner.cancel = true;
-    const auto interrupted = verifier.measure(part.file);
+    runner.cancelProbeCall = 2;
+    const auto interrupted = verifier.measure(part.file, [] { return false; });
     CHECK(!interrupted.has_value() && interrupted.error().code == ErrorCode::ProcessCanceled);
-    runner.cancel = false;
-    const auto failed = verifier.measure(part.file);
-    CHECK(!failed.has_value() && failed.error().code == ErrorCode::VerificationFailed);
+    const auto audio = verifier.measure(part.file);
+    CHECK(audio && audio.value().firstVideoPacketChecked && audio.value().firstVideoPacketIsKeyframe);
+    CHECK_EQ(3, runner.calls);
+    CHECK(verifier.measure(part.file).has_value());
+    CHECK_EQ(3, runner.calls);
+}
+
+MONOSECT_TEST(first_video_packet_uses_demux_order_even_for_discarded_or_untimed_packets) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationEngine verifier(probe, runner, "ffmpeg", {});
+    runner.containerJson = R"({"streams":[
+        {"index":0,"codec_type":"audio","time_base":"1/48000"},
+        {"index":1,"codec_type":"video","time_base":"1/25"},
+        {"index":7,"codec_type":"video","time_base":"1/25"}]})";
+    runner.packetJson = R"({"packets":[
+        {"stream_index":0,"size":1,"flags":"K__","pts":0},
+        {"stream_index":7,"size":3,"flags":"_D_"},
+        {"stream_index":1,"size":4,"flags":"K__","pts":0},
+        {"stream_index":7,"size":4,"flags":"K__","pts":0}]})";
+    const auto rejected = verifier.measure(part.file);
+    CHECK(rejected && rejected.value().firstVideoPacketChecked && !rejected.value().firstVideoPacketIsKeyframe);
+    CHECK_EQ(2, runner.calls);
+    probe.clearCache();
+    runner.packetJson = R"({"packets":[
+        {"stream_index":7,"size":3,"flags":"K__","pts":2,"dts":-1},
+        {"stream_index":7,"size":4,"flags":"___","pts":0,"dts":0}]})";
+    const auto accepted = verifier.measure(part.file);
+    CHECK(accepted && accepted.value().firstVideoPacketIsKeyframe);
+    CHECK_EQ(4, runner.calls);
 }
 
 MONOSECT_TEST(a_requested_decode_failure_or_cancellation_cannot_verify) {

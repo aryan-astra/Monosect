@@ -38,9 +38,6 @@ public:
     void setPolicy(VerificationPolicy policy) { policy_ = std::move(policy); }
 
 private:
-    [[nodiscard]] Result<bool> firstVideoPacketIsKeyframe(const std::filesystem::path& file,
-                                                          const CancelCheck& shouldCancel) const;
-
     FFprobeService& prober_;
     IProcessRunner& runner_;
     std::string ffmpegPath_;
