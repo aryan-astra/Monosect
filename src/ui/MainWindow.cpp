@@ -404,6 +404,7 @@ public:
         if (window_ == nullptr) {
             return false;
         }
+        glfwSetWindowSizeLimits(window_, 460, 400, GLFW_DONT_CARE, GLFW_DONT_CARE);
         glfwMakeContextCurrent(window_);
         glfwSwapInterval(1);
 
@@ -825,35 +826,11 @@ private:
             return;
         }
         const float available = ImGui::GetContentRegionAvail().x;
-        if (available <= 1.0f) {
-            // A column the user has dragged to almost nothing.  Drawing here would
-            // compute a size from a near-zero width and produce a degenerate quad.
-            return;
-        }
-        // Fitted to the column rather than to a fixed 380 px, because the column is
-        // now resizable: a fixed size would overflow a narrow column and waste space
-        // in a wide one.
-        float width = available;
-        float height =
-            width * static_cast<float>(logoTexture_.height) / static_cast<float>(logoTexture_.width);
-        // Never taller than a quarter of the window: a very wide logo file would
-        // otherwise push every panel below it off the screen.
-        const float maxHeight = ImGui::GetIO().DisplaySize.y * 0.25f;
-        if (height > maxHeight) {
-            height = maxHeight;
-            width = height * static_cast<float>(logoTexture_.width) /
-                    static_cast<float>(logoTexture_.height);
-        }
-        // Re-clamped to the column.  A wide logo file on a short window makes the
-        // height-first branch produce a width *wider* than the column, which is the
-        // overflow the fit-to-width branch above exists to prevent - it just needed a
-        // second trigger.
-        if (width > available) {
-            width = available;
-            height = width * static_cast<float>(logoTexture_.height) /
-                     static_cast<float>(logoTexture_.width);
-        }
-        ImGui::SetCursorPosX((available - width) * 0.5f);
+        const float ratio = static_cast<float>(logoTexture_.width) / logoTexture_.height;
+        const float width = std::min(available, ratio * ImGui::GetFontSize() * 10.0f);
+        if (width <= 0.0f) { return; }
+        const float height = width / ratio;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (available - width) * 0.5f);
         ImGui::Image(static_cast<ImTextureID>(static_cast<intptr_t>(logoTexture_.id)), ImVec2(width, height));
         ImGui::Spacing();
     }
@@ -890,22 +867,22 @@ private:
         }
 
         const bool merging = controller_->mergeVisible();
+        if (!merging && !controller_->jobRunning()) { drainWatchedFiles(); }
+        const bool home = !merging && !controller_->selected() && !controller_->jobRunning();
         const float total = ImGui::GetContentRegionAvail().x;
-        const float minLeft = merging ? 0.0f : kMinLeftWidth + kSplitterWidth;
+        const float minLeft = merging || home ? 0.0f : kMinLeftWidth + kSplitterWidth;
         const bool sidebar = (showResources_ || showHistory_) &&
                              total >= minLeft + kMinMiddleWidth + kMinRightWidth + kSplitterWidth;
         const float reserve = sidebar ? kMinRightWidth + kSplitterWidth : 0.0f;
-        const bool stacked = !merging && total < minLeft + kMinMiddleWidth;
+        const bool stacked = !merging && !home && total < minLeft + kMinMiddleWidth;
         float remaining = total;
-        if (!merging) {
-            if (!controller_->jobRunning()) { drainWatchedFiles(); }
+        if (!merging && !home) {
             if (!stacked) {
                 leftWidth_ = std::clamp(leftWidth_, kMinLeftWidth,
                     total - reserve - kMinMiddleWidth - kSplitterWidth);
                 remaining -= leftWidth_ + kSplitterWidth;
                 ImGui::BeginChild("##left", ImVec2(leftWidth_, 0), ImGuiChildFlags_Border);
             }
-            drawLogo();
             drawSourcePanel();
             drawConstraintPanel();
             if (!stacked) {
@@ -920,6 +897,8 @@ private:
         if (!stacked) { ImGui::BeginChild("##task", ImVec2(remaining, 0), ImGuiChildFlags_Border); }
         if (merging) {
             drawMergePanel();
+        } else if (home) {
+            drawHome();
         } else {
             drawRunPanel();
             if (controller_->preview() && controller_->snapshot().parts.empty()) { drawPlanPanel(); }
@@ -1046,8 +1025,7 @@ private:
                 }
                 ImGui::PopID();
                 if (!item.problem.empty()) {
-                    ImGui::TextColored(toneColor(StatusTone::Bad), "  %s", item.problem.c_str());
-
+                    ImGui::TextWrapped("%s", item.problem.c_str());
                 } else {
                     ImGui::TextDisabled("  %s", item.status.c_str());
                 }
@@ -1081,7 +1059,6 @@ private:
             }
             const ByteCount bytes = parseSizeBytes(sizeValueBuffer_, sizeUnitIndex_);
             ImGui::TextDisabled("%s", formatBytesWithExact(bytes).c_str());
-            ImGui::TextWrapped("%s", UiModel::limitExplanation(constraint).c_str());
         }
 
         // --- duration limit -----------------------------------------------------------
@@ -1164,11 +1141,8 @@ private:
         ImGui::EndDisabled();
     }
 
-    void drawRunPanel() {
-        ImGui::SeparatorText("Split");
-        const bool running = controller_->jobRunning();
-        ImGui::BeginDisabled(running);
-        if (ImGui::Button("Merge files...")) {
+    void drawMergeButton(ImVec2 size = {}) {
+        if (ImGui::Button("Merge files", size)) {
             controller_->showMerge();
             if (mergeOutputBuffer_[0] == '\0') {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s",
@@ -1176,11 +1150,35 @@ private:
                 controller_->merge().outputDirectory = mergeOutputBuffer_;
             }
         }
+    }
+
+    void drawHome() {
+        const ImVec2 room = ImGui::GetContentRegionAvail();
+        const float font = ImGui::GetFontSize();
+        const float width = std::min(room.x, font * 24.0f);
+        const float x = ImGui::GetCursorPosX() + (room.x - width) * 0.5f;
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (room.y - font * 21.0f) * 0.42f));
+        drawLogo();
+        ImGui::SetCursorPosX(x);
+        const ImVec2 size(width, font * 2.7f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.34f, 0.59f, 1.0f));
+        const bool open = ImGui::Button("Choose a file to split", size);
+        ImGui::PopStyleColor();
+        if (open) { chooseFiles(); }
+        ImGui::SetCursorPosX(x);
+        drawMergeButton(size);
+        const char* hint = "Drop a file to split it or press Ctrl+O";
+        ImGui::SetCursorPosX(x + std::max(0.0f, (width - ImGui::CalcTextSize(hint).x) * 0.5f));
+        ImGui::TextDisabled("%s", hint);
+    }
+
+    void drawRunPanel() {
+        ImGui::SeparatorText("Split");
+        const bool running = controller_->jobRunning();
+        ImGui::BeginDisabled(running);
+        drawMergeButton();
         ImGui::EndDisabled();
-        if (!controller_->selected()) {
-            ImGui::TextWrapped("Drop a file here or choose Add files (Ctrl+O).");
-            return;
-        }
+        if (!controller_->selected()) { return; }
         const float buttonWidth = std::max(80.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
         if (!running) {
