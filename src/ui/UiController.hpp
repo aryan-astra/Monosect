@@ -19,7 +19,6 @@
 #include "core/Constraints.hpp"
 #include "core/MediaModel.hpp"
 #include "core/MergePlanner.hpp"
-#include "core/PacketIndex.hpp"
 #include "core/SplitPlan.hpp"
 #include "core/Verification.hpp"
 #include "engine/JobRunner.hpp"
@@ -42,11 +41,6 @@
 #include <vector>
 
 namespace monosect::core {
-
-struct ProbedSource {
-    MediaModel model;
-    PacketIndex index;
-};
 
 /// A merge: two or more inputs joined into one file without re-encoding.
 ///
@@ -83,8 +77,8 @@ struct MergeSession {
 class UiEngine {
 public:
     virtual ~UiEngine();
-    /// Container probe + packet index.  Runs on the calling thread.
-    virtual Result<ProbedSource> probe(const std::string& path) = 0;
+    /// The engine owns the packet index. Only the refined model is needed for display.
+    virtual Result<MediaModel> probe(const std::string& path, const CancelCheck& shouldCancel) = 0;
     /// Plan without writing.  Runs on the calling thread.
     virtual Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) = 0;
     /// Execute.  Runs on the worker thread the controller starts.
@@ -106,7 +100,7 @@ public:
 class EngineUiEngine final : public UiEngine {
 public:
     EngineUiEngine(FFprobeService& prober, IProcessRunner& runner, std::string ffmpegPath);
-    Result<ProbedSource> probe(const std::string& path) override;
+    Result<MediaModel> probe(const std::string& path, const CancelCheck& shouldCancel) override;
     Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) override;
     Result<JobOutcome> run(const JobRequest& request, const JobEvents& events) override;
     Result<MergePlan> planMerge(const MergeJobRequest& request, const JobEvents& events) override;
@@ -221,6 +215,9 @@ public:
     /// Probes the selected source on the calling thread.  Failures are shown in
     /// the queue item, not thrown.
     void probeSelected();
+    [[nodiscard]] const MediaModel* probedSource() const noexcept {
+        return probed_ ? &*probed_ : nullptr;
+    }
 
     // ---- the constraint --------------------------------------------------------------
     [[nodiscard]] UserConstraint& constraint() noexcept { return constraint_; }
@@ -407,7 +404,7 @@ private:
     std::vector<QueueItem> queue_;
     int nextId_ = 1;
     int selectedId_ = 0;
-    std::optional<ProbedSource> probed_;
+    std::optional<MediaModel> probed_;
     UserConstraint constraint_;
     NamingPolicy naming_;
     VerificationPolicy verification_;
