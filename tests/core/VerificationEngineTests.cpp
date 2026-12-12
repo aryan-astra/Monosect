@@ -1,6 +1,7 @@
 #include "TestSupport.hpp"
 #include "engine/JobRunner.hpp"
 #include "engine/JobStore.hpp"
+#include "engine/MergeRunner.hpp"
 #include "engine/VerificationEngine.hpp"
 
 #include <algorithm>
@@ -33,6 +34,9 @@ public:
     int cancelProbeCall = 0;
     std::string containerJson;
     std::string packetJson;
+    std::string mergedPacketJson;
+    std::string mergedPath;
+    std::string mergedBytes;
     ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
         ++calls;
         ProcessResult result;
@@ -54,11 +58,17 @@ public:
                 if (!packetJson.empty()) {
                     result.stdoutText = packetJson;
                 }
+                if (spec.arguments.back() == mergedPath) {
+                    result.stdoutText = mergedPacketJson;
+                }
                 if (spec.onStdoutBytes) {
                     spec.onStdoutBytes(result.stdoutText.data(), result.stdoutText.size());
                     result.stdoutText.clear();
                 }
             }
+        } else if (!mergedPacketJson.empty()) {
+            mergedPath = spec.arguments.back();
+            std::ofstream(mergedPath, std::ios::binary) << mergedBytes;
         } else {
             result.exitCode = checkExitCode;
             result.canceled = cancel;
@@ -251,4 +261,36 @@ MONOSECT_TEST(refused_split_previews_and_jobs_release_the_probed_source) {
     CHECK(outcome && !outcome.value().succeeded);
     CHECK(probe.probeAll(part.file).has_value());
     CHECK_EQ(4, probe.stats().packetProbes);
+}
+
+MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
+    TemporaryPart part;
+    const auto second = part.directory / "second.wav";
+    std::ofstream(second).put('y');
+    VerificationRunner runner;
+    runner.mergedPacketJson = R"({"packets":[
+        {"stream_index":0,"pts":0,"duration":48000,"size":1,"pos":0},
+        {"stream_index":0,"pts":48000,"duration":48000,"size":1,"pos":1}]})";
+    FFprobeService probe(runner, "ffprobe");
+    MergeRunner merge(probe, runner, "ffmpeg");
+    MergeJobRequest request;
+    request.inputs = {part.file.string(), second.string()};
+    request.outputDirectory = part.directory.string();
+    request.outputFileName = "joined.wav";
+    request.recordHistory = false;
+    const auto output = part.directory / request.outputFileName;
+
+    runner.mergedBytes = "x";
+    const auto shortRead = merge.run(request, {});
+    CHECK(!shortRead && shortRead.error().code == ErrorCode::VerificationFailed);
+    CHECK(!std::filesystem::exists(output));
+    runner.mergedBytes = "xx";
+    const auto mismatch = merge.run(request, {});
+    CHECK(!mismatch && mismatch.error().code == ErrorCode::VerificationFailed);
+    CHECK(!std::filesystem::exists(output));
+    runner.mergedBytes = "xy";
+    const auto correct = merge.run(request, {});
+    CHECK(correct && correct.value().verified && correct.value().succeeded);
+    CHECK(std::filesystem::exists(output));
+    CHECK_EQ(9, probe.stats().packetProbes);
 }

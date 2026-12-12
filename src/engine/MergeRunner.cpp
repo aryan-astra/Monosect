@@ -14,23 +14,31 @@
 namespace monosect::core {
 namespace {
 
-/// Reads one packet's payload bytes straight out of a container file, using the
-/// offset ffprobe reported for it.  Used to compare an input's packet with the
-/// packet the merged file carries, without trusting either decoder.
-[[nodiscard]] bool readPacketBytes(const std::filesystem::path& file, const PacketRecord& packet,
-                                   std::string* out) {
-    if (packet.filePosition < 0 || packet.sizeBytes <= 0) {
-        return false;
+/// Reuse the open file and its buffered reads across consecutive packets.
+class PacketReader {
+public:
+    explicit PacketReader(const std::filesystem::path& path)
+        : file_(path, std::ios::binary | std::ios::ate), size_(file_.tellg()) {}
+
+    [[nodiscard]] bool read(const PacketRecord& packet, std::string& bytes) {
+        if (!file_ || packet.filePosition < 0 || packet.filePosition > size_ ||
+            packet.sizeBytes < 0 || packet.sizeBytes > size_ - packet.filePosition) {
+            return false;
+        }
+        if (packet.filePosition != position_) {
+            file_.seekg(packet.filePosition);
+        }
+        bytes.resize(static_cast<std::size_t>(packet.sizeBytes));
+        file_.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        position_ = packet.filePosition + packet.sizeBytes;
+        return file_.good();
     }
-    std::ifstream stream(file, std::ios::binary);
-    if (!stream) {
-        return false;
-    }
-    stream.seekg(packet.filePosition);
-    out->resize(static_cast<std::size_t>(packet.sizeBytes));
-    stream.read(out->data(), static_cast<std::streamsize>(out->size()));
-    return stream.gcount() == static_cast<std::streamsize>(out->size());
-}
+
+private:
+    std::ifstream file_;
+    std::streamoff size_;
+    std::int64_t position_ = -1;
+};
 
 /// True when every NAL unit of `part` also appears in `merged`, and the units
 /// that are only in `merged` are parameter sets (SPS/PPS/SEI for H.264, the
@@ -455,6 +463,9 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     std::int64_t extendedPackets = 0;
     std::int64_t extendedBytes = 0;
     if (passed && mergedPacketsKnown) {
+        PacketReader mergedFile(temporaryPath);
+        std::string expectedBytes;
+        std::string actualBytes;
         for (const StreamPacketTrack& mergedTrack : mergedPackets.tracks()) {
             if (!passed) {
                 break;
@@ -465,7 +476,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                 if (track == nullptr) {
                     continue;
                 }
-                const std::string& inputPath = request.inputs[inputIndex];
+                PacketReader inputFile(request.inputs[inputIndex]);
                 for (std::size_t i = 0; i < track->packets().size() && passed; ++i) {
                     if (mergedPosition >= mergedTrack.packets().size()) {
                         passed = false;
@@ -475,13 +486,16 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     const PacketRecord& expectedPacket = track->packets()[i];
                     const PacketRecord& actualPacket = mergedTrack.packets()[mergedPosition];
                     ++mergedPosition;
-                    ++packetsCompared;
-                    std::string expectedBytes;
-                    std::string actualBytes;
-                    if (!readPacketBytes(inputPath, expectedPacket, &expectedBytes) ||
-                        !readPacketBytes(temporaryPath, actualPacket, &actualBytes)) {
+                    if (expectedPacket.filePosition < 0 || actualPacket.filePosition < 0) {
                         continue;   // no byte offsets in the container: the count check is all that is possible
                     }
+                    if (!inputFile.read(expectedPacket, expectedBytes) ||
+                        !mergedFile.read(actualPacket, actualBytes)) {
+                        passed = false;
+                        outcome.findings.push_back("A packet could not be read at its reported file offset.");
+                        break;
+                    }
+                    ++packetsCompared;
                     if (expectedBytes == actualBytes) {
                         continue;
                     }
