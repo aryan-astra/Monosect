@@ -46,12 +46,7 @@ std::string UiModel::constraintHeadline(const UserConstraint& constraint) {
     if (!constraint.hasAnyHardLimit() && !constraint.splitAtSeconds.has_value()) {
         return "no limits set";
     }
-    std::string text = describeConstraint(constraint);
-    text.append("; ");
-    text.append(preservationModeName(constraint.preservation));
-    text.append(", ");
-    text.append(precisionPolicyName(constraint.precision));
-    return text;
+    return describeConstraint(constraint);
 }
 
 std::string UiModel::limitExplanation(const UserConstraint& constraint) {
