@@ -116,6 +116,7 @@ MergeRunner::MergeRunner(FFprobeService& prober, IProcessRunner& runner, std::st
     : prober_(prober), runner_(runner), ffmpegPath_(std::move(ffmpegPath)) {}
 
 Result<MergePlan> MergeRunner::planOnly(const MergeJobRequest& request, const JobEvents& events) {
+    prober_.clearCache();
     const auto output = validateOutputPath(request.outputDirectory, request.outputFileName);
     if (!output.has_value()) {
         return failure<MergePlan>(output.error());
@@ -154,6 +155,7 @@ Result<MergeOutcome> MergeRunner::run(const MergeJobRequest& request, const JobE
     // history too, and a history that only contains successes cannot be used to
     // tell what was already done.
     auto outcome = runInternal(request, events);
+    prober_.clearCache();
     if (outcome.has_value()) {
         recordJob(request, events, outcome.value());
     } else {

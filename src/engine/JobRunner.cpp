@@ -60,6 +60,18 @@ JobRunner::JobRunner(FFprobeService& prober, IProcessRunner& runner, std::string
     : prober_(prober), runner_(runner), ffmpegPath_(std::move(ffmpegPath)) {}
 
 Result<SplitPlan> JobRunner::planOnly(const JobRequest& request, const JobEvents& events) {
+    auto plan = preparePlan(request, events);
+    releaseSource();
+    return plan;
+}
+
+void JobRunner::releaseSource() {
+    source_ = {};
+    sourceValid_ = false;
+    prober_.clearCache();
+}
+
+Result<SplitPlan> JobRunner::preparePlan(const JobRequest& request, const JobEvents& events) {
     if (request.verification.contentHashCheck &&
         request.constraint.preservation != PreservationMode::StreamCopy &&
         request.constraint.preservation != PreservationMode::KeyframeAligned) {
@@ -713,6 +725,7 @@ Result<JobOutcome> JobRunner::run(const JobRequest& request, const JobEvents& ev
     } else {
         recordFailure(request, events, outcome.error());
     }
+    releaseSource();
     return outcome;
 }
 
@@ -808,7 +821,7 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
 
     setState(JobState::Planning, "Reading the source");
     const auto planningStart = std::chrono::steady_clock::now();
-    auto planResult = planOnly(request, events);
+    auto planResult = preparePlan(request, events);
     outcome.planningSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - planningStart).count();
     if (!planResult.has_value()) {
         outcome.canceled = planResult.error().code == ErrorCode::ProcessCanceled || canceled();

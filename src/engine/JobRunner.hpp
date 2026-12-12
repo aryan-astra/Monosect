@@ -94,6 +94,9 @@ public:
 
     [[nodiscard]] Result<JobOutcome> run(const JobRequest& request, const JobEvents& events);
 private:
+    [[nodiscard]] Result<SplitPlan> preparePlan(const JobRequest& request, const JobEvents& events);
+    void releaseSource();
+
     /// The job itself.  `run` wraps it so that the job record is written on every
     /// exit path, including the failure ones.
     [[nodiscard]] Result<JobOutcome> runInternal(const JobRequest& request, const JobEvents& events);
