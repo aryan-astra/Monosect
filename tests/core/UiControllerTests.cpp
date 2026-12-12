@@ -35,6 +35,7 @@ public:
     std::string failureMessage = "the limit cannot be met";
     SyntheticSource source;
     std::thread::id probeThread;
+    std::thread::id planThread;
     int probeCalls = 0;
     int planCalls = 0;
     int runCalls = 0;
@@ -53,6 +54,8 @@ public:
 
     Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) override {
         ++planCalls;
+        planThread = std::this_thread::get_id();
+        if (events.onLog) { events.onLog("planning the test split"); }
         if (planMode == PlanMode::Failure) {
             return Error(ErrorCode::ConstraintUnsatisfiable, failureMessage, "no boundary fits");
         }
@@ -258,13 +261,49 @@ MONOSECT_TEST(source_reads_lock_the_selection_until_the_ui_consumes_the_result) 
     CHECK(controller.snapshot().statusHeadline.find("cancelled") != std::string::npos);
 }
 
+MONOSECT_TEST(split_previews_publish_once_and_reject_concurrent_work) {
+    FakeEngine engine;
+    UiController controller(engine);
+    controller.addSource("first.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.previewPlanAsync("out");
+    CHECK(controller.jobRunning());
+    CHECK(controller.preparing());
+    CHECK(controller.snapshot().phase == SessionPhase::Planning);
+    CHECK(!controller.preview());
+    controller.previewPlanAsync("other");
+    controller.start("other");
+    controller.probeSelectedAsync();
+    controller.setSizeLimitBytes(120000);
+    controller.waitForJob();
+    CHECK(engine.planThread != std::this_thread::get_id());
+    CHECK_EQ(1, engine.planCalls);
+    CHECK_EQ(1, engine.probeCalls);
+    CHECK_EQ(0, engine.runCalls);
+    CHECK_EQ(std::string("out"), controller.outputDirectory());
+    CHECK(controller.preview().has_value());
+    CHECK(controller.previewIsStale());
+    CHECK_EQ(std::string("planning the test split"), controller.snapshot().log.back());
+
+    controller.previewPlanAsync("out");
+    controller.requestCancel();
+    controller.waitForJob();
+    controller.poll();
+    CHECK(!controller.preview());
+    CHECK(!controller.previewIsStale());
+    CHECK(controller.snapshot().phase == SessionPhase::Ready);
+    CHECK(controller.validate().valid);
+}
+
 MONOSECT_TEST(source_changes_discard_old_plans_and_require_a_fresh_read) {
     FakeEngine engine;
     UiController controller(engine);
     const int first = controller.addSource("first.mkv");
     readSource(controller);
     controller.constraint() = sizeLimit(200000);
-    controller.previewPlan("out");
+    controller.previewPlanAsync("out");
+    controller.waitForJob();
     controller.select(first);
     CHECK(controller.validate().valid);
     CHECK(controller.preview().has_value());
@@ -323,7 +362,8 @@ MONOSECT_TEST(output_folder_changes_invalidate_the_preview) {
     controller.addSource("first.mkv");
     readSource(controller);
     controller.constraint() = sizeLimit(200000);
-    controller.previewPlan("out");
+    controller.previewPlanAsync("out");
+    controller.waitForJob();
     controller.setOutputDirectory("another-folder");
     CHECK(controller.previewIsStale());
     controller.poll();
@@ -420,7 +460,8 @@ MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     controller.addSource("C:/media/movie.mkv");
     readSource(controller);
     controller.constraint() = sizeLimit(200000);
-    controller.previewPlan(directory.path.string());
+    controller.previewPlanAsync(directory.path.string());
+    controller.waitForJob();
 
     CHECK(controller.preview().has_value());
     CHECK(!controller.previewIsStale());
@@ -441,7 +482,8 @@ MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     CHECK(controller.snapshot().phase == SessionPhase::Planned);
     CHECK(controller.snapshot().statusHeadline.find("out of date") != std::string::npos);
 
-    controller.previewPlan(directory.path.string());
+    controller.previewPlanAsync(directory.path.string());
+    controller.waitForJob();
     CHECK(!controller.previewIsStale());
     CHECK(controller.snapshot().statusHeadline.find("out of date") == std::string::npos);
 }
@@ -456,14 +498,16 @@ MONOSECT_TEST(a_refused_plan_is_explained_and_never_shown_as_ready) {
 
     engine.planMode = FakeEngine::PlanMode::Failure;
     engine.failureMessage = "The limits need 5 parts but at most 2 were allowed";
-    controller.previewPlan(directory.path.string());
+    controller.previewPlanAsync(directory.path.string());
+    controller.waitForJob();
     CHECK(!controller.preview().has_value());
     CHECK(controller.snapshot().phase == SessionPhase::Failed);
     CHECK(controller.snapshot().statusDetail.find("5 parts") != std::string::npos);
 
     // A plan that exists but is not usable is also not "ready".
     engine.planMode = FakeEngine::PlanMode::Refusal;
-    controller.previewPlan(directory.path.string());
+    controller.previewPlanAsync(directory.path.string());
+    controller.waitForJob();
     CHECK(controller.snapshot().phase == SessionPhase::Failed);
     CHECK(controller.snapshot().statusDetail.find("5 parts") != std::string::npos);
     engine.planMode = FakeEngine::PlanMode::Success;
@@ -713,7 +757,8 @@ MONOSECT_TEST(progress_is_reported_by_parts_and_has_no_eta_before_the_first_one)
     controller.addSource("C:/media/movie.mkv");
     readSource(controller);
     controller.constraint() = sizeLimit(200000);
-    controller.previewPlan(directory.path.string());
+    controller.previewPlanAsync(directory.path.string());
+    controller.waitForJob();
 
     const ProgressView before = controller.progressView();
     CHECK_EQ(0, before.partsDone);

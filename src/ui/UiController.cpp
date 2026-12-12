@@ -285,9 +285,7 @@ void UiController::finishProbe(Result<MediaModel> probed) {
 // Constraint
 
 void UiController::invalidatePreview() {
-    if (snapshot_.plan.has_value()) {
-        previewStale_ = true;
-    }
+    if (snapshot_.plan || operation_ == Operation::SplitPreview) { previewStale_ = true; }
 }
 
 void UiController::setSizeLimitBytes(ByteCount bytes) {
@@ -389,13 +387,10 @@ JobRequest UiController::makeRequest() const {
     return request;
 }
 
-void UiController::previewPlan(const std::string& outputDirectory) {
-    if (jobRunning() || mergeRunning()) {
-        return;
-    }
-    poll();
+void UiController::previewPlanAsync(const std::string& outputDirectory) {
+    if (jobRunning() || mergeRunning()) { return; }
     outputDirectory_ = outputDirectory;
-    discardPreview();
+    resetSplit();
     const ConstraintReport report = validate();
     if (!report.valid) {
         previewStale_ = false;
@@ -419,10 +414,20 @@ void UiController::previewPlan(const std::string& outputDirectory) {
     snapshot_.statusDetail = "Finding boundaries that respect the limits.";
     snapshot_.tone = StatusTone::Working;
 
-    // A synchronous preview returns its plan directly. Only the worker queues plans.
-    JobEvents events;
-    events.onLog = [this](const std::string& line) { pushLog(line); };
-    auto planned = engine_.plan(makeRequest(), events);
+    launch(Operation::SplitPreview, [this, request = makeRequest()](const JobEvents& events) {
+        return engine_.plan(request, events);
+    }, &UiController::finishPreview);
+}
+
+void UiController::finishPreview(Result<SplitPlan> planned) {
+    if (cancelRequested_) {
+        previewStale_ = false;
+        snapshot_.phase = SessionPhase::Ready;
+        snapshot_.tone = StatusTone::Warning;
+        snapshot_.statusHeadline = "Preview cancelled";
+        snapshot_.statusDetail = "No files were written.";
+        return;
+    }
     if (!planned.has_value()) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
@@ -436,8 +441,6 @@ void UiController::previewPlan(const std::string& outputDirectory) {
     }
     snapshot_.plan = std::move(planned.value());
     snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
-    snapshot_.parts.clear();
-    snapshot_.jobState = JobState::Planned;
     if (!snapshot_.plan->planned) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
@@ -446,6 +449,7 @@ void UiController::previewPlan(const std::string& outputDirectory) {
         return;
     }
     snapshot_.phase = SessionPhase::Planned;
+    snapshot_.jobState = JobState::Planned;
     snapshot_.tone = StatusTone::Neutral;
     snapshot_.statusHeadline = std::to_string(snapshot_.plan->segments.size()) + " part(s) planned";
     snapshot_.statusDetail = UiModel::planSummary(*snapshot_.plan);
