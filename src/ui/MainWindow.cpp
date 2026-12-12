@@ -1106,7 +1106,7 @@ private:
             if (mergeOutputBuffer_[0] == '\0') {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s",
                               controller_->outputDirectory().c_str());
-                controller_->merge().outputDirectory = mergeOutputBuffer_;
+                controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
             }
         }
     }
@@ -1453,7 +1453,7 @@ private:
     /// reason the split panel does: a merge of files whose codecs differ fails
     /// seconds later, and a plan states that up front with the actual difference.
     void drawMergePanel() {
-        MergeSession& merge = controller_->merge();
+        const MergeSession& merge = controller_->merge();
         const bool busy = controller_->mergeRunning() || controller_->jobRunning();
         ImGui::BeginDisabled(busy);
 
@@ -1506,30 +1506,18 @@ private:
         ImGui::SeparatorText("Output");
         ImGui::TextUnformatted("Folder:");
         ImGui::SetNextItemWidth(-1.0f);
-        // Written back only when the field actually changed, or when the folder button
-        // below chose one.  Writing every frame meant the buffer was the single source
-        // of truth and silently undid any other code path that set these values - and
-        // the "Choose a folder..." result, assigned to the buffer here, did not reach
-        // the controller until the next frame drew.
         const bool typedFolder = ImGui::InputText("##mergeout", mergeOutputBuffer_, sizeof(mergeOutputBuffer_));
         ImGui::TextUnformatted("File name with extension");
         ImGui::SetNextItemWidth(-1.0f);
         const bool typedName = ImGui::InputText("##mergename", mergeNameBuffer_, sizeof(mergeNameBuffer_));
         if (typedFolder || typedName) {
-            merge.outputDirectory = mergeOutputBuffer_;
-            merge.outputName = mergeNameBuffer_;
-            merge.planned = false;
-            merge.planSummary.clear();
+            controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
         }
         if (ImGui::Button("Choose a folder...")) {
             const std::string folder = chooseFolderDialog(L"Write the merged file here", nativeWindow());
             if (!folder.empty()) {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s", folder.c_str());
-                // Pushed immediately rather than waiting for the next frame's typedFolder,
-                // which would never be true for a value the user did not type.
-                merge.outputDirectory = mergeOutputBuffer_;
-                merge.planned = false;
-                merge.planSummary.clear();
+                controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
             }
         }
 
