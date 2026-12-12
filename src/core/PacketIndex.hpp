@@ -22,6 +22,9 @@
 
 namespace monosect::core {
 
+struct ContainerModel;
+class JsonValue;
+
 enum class PacketFlag : std::uint8_t {
     None = 0,
     Keyframe = 1u << 0,
@@ -136,19 +139,38 @@ public:
     [[nodiscard]] std::int64_t totalPayloadBytesInRange(const Rational& t0, const Rational& t1) const;
     [[nodiscard]] std::size_t totalPacketCount() const noexcept;
     [[nodiscard]] std::size_t untimedPacketCount() const noexcept;
+    /// The first video packet in demux order across all streams, before any
+    /// timestamp or discard filtering. Empty when the scan saw no video packets.
+    [[nodiscard]] std::optional<bool> firstVideoPacketIsKeyframe() const noexcept {
+        return firstVideoPacketIsKeyframe_;
+    }
     /// Lowest packet position, or -1.  Used to compute how much container
     /// structure precedes the first packet.
     [[nodiscard]] std::int64_t lowestFilePosition() const;
 
 private:
+    friend class PacketIndexBuilder;
     std::vector<StreamPacketTrack> tracks_;
+    std::optional<bool> firstVideoPacketIsKeyframe_;
+};
+
+/// Incrementally builds the same index for streamed and in-memory JSON.
+/// The container model must outlive the builder.
+class PacketIndexBuilder {
+public:
+    explicit PacketIndexBuilder(const ContainerModel& model);
+    [[nodiscard]] Status append(const JsonValue& packet);
+    [[nodiscard]] PacketIndex finish();
+
+private:
+    const ContainerModel& model_;
+    PacketIndex index_;
+    std::int64_t totalBytes_ = 0;
 };
 
 /// Parses the `packets` array of an ffprobe run and builds an index.
-/// `timebaseFor` resolves a stream index to its timebase; when it returns an
-/// invalid rational the packet cannot be placed in time and is reported.
 [[nodiscard]] Result<PacketIndex> buildPacketIndex(
-    const class JsonValue& packetsArray, const class ContainerModel& model,
+    const JsonValue& packetsArray, const ContainerModel& model,
     std::size_t* packetsWithoutTimestamp = nullptr);
 
 } // namespace monosect::core

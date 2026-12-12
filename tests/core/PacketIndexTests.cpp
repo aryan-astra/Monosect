@@ -57,8 +57,21 @@ MONOSECT_TEST(packets_without_timestamps_are_counted_not_guessed) {
     auto index = parsePacketSection(root.value(), model, &without);
     CHECK(index.has_value());
     CHECK_EQ(2u, without);
+    CHECK_EQ(true, index.value().firstVideoPacketIsKeyframe().value_or(false));
     const StreamPacketTrack* track = index.value().track(0);
     CHECK(track != nullptr);
     CHECK_EQ(2u, track->untimedPacketCount());
     CHECK_EQ(0, track->packetsInRange((Rational{0, 1}), (Rational{1, 1})));
+}
+
+MONOSECT_TEST(packet_index_rejects_invalid_rows_instead_of_silently_skipping_them) {
+    const auto source = makeSyntheticSource(3);
+    for (const auto* row : {R"([null])", R"([{"size":10}])", R"([{"stream_index":72,"size":1}])",
+                            R"([{"stream_index":0,"size":-1}])", R"([{"stream_index":0}])",
+                            R"([{"stream_index":0,"size":"9223372036854775807"},{"stream_index":0,"size":1}])"}) {
+        auto packets = parseJson(row);
+        CHECK(packets.has_value());
+        const auto result = buildPacketIndex(packets.value(), source.model);
+        CHECK(!result && result.error().code == ErrorCode::ProbeFailed);
+    }
 }

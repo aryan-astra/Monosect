@@ -4,7 +4,7 @@
 #include "core/MediaModel.hpp"
 
 #include <algorithm>
-#include <numeric>
+#include <limits>
 
 namespace monosect::core {
 namespace {
@@ -296,6 +296,116 @@ std::int64_t PacketIndex::lowestFilePosition() const {
     return lowest;
 }
 
+PacketIndexBuilder::PacketIndexBuilder(const ContainerModel& model) : model_(model) {
+    // Keep an empty track for every stream, even if it never has a packet.
+    index_.tracks_.reserve(model.streams.size());
+    for (const auto& stream : model.streams) {
+        index_.tracks_.emplace_back(stream.index, stream.timebase);
+    }
+}
+
+Status PacketIndexBuilder::append(const JsonValue& element) {
+    const JsonValue* streamIndexValue = element.find("stream_index");
+    const auto streamIndex = streamIndexValue ? streamIndexValue->asInt64() : std::nullopt;
+    if (!streamIndex || *streamIndex < 0 || *streamIndex > std::numeric_limits<int>::max()) {
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet without a valid stream index.");
+    }
+
+    // ffprobe normally lists streams in index order. Retain support for sparse
+    // and reordered stream descriptions without allocating by a supplied index.
+    std::size_t position = static_cast<std::size_t>(*streamIndex);
+    if (position >= model_.streams.size() || model_.streams[position].index != *streamIndex) {
+        position = 0;
+        while (position < model_.streams.size() && model_.streams[position].index != *streamIndex) {
+            ++position;
+        }
+        if (position == model_.streams.size()) {
+            return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet for an unknown stream.",
+                             "stream " + std::to_string(*streamIndex));
+        }
+    }
+    const StreamModel& stream = model_.streams[position];
+    auto& track = index_.tracks_[position];
+    const JsonValue* size = element.find("size");
+    const auto bytes = size ? size->asInt64() : std::nullopt;
+    if (!bytes || *bytes < 0 || *bytes > std::numeric_limits<std::int64_t>::max() - totalBytes_ ||
+        track.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned an invalid packet size or too many packets.");
+    }
+    totalBytes_ += *bytes;
+    PacketRecord record;
+    record.streamIndex = stream.index;
+    record.sizeBytes = *bytes;
+    if (const JsonValue* pts = element.find("pts"); pts != nullptr) {
+        if (auto value = pts->asInt64(); value.has_value()) {
+            record.ptsTicks = *value;
+            record.hasPts = true;
+        }
+    }
+    if (const JsonValue* dts = element.find("dts"); dts != nullptr) {
+        if (auto value = dts->asInt64(); value.has_value()) {
+            record.dtsTicks = *value;
+            record.hasDts = true;
+        }
+    }
+    if (const JsonValue* duration = element.find("duration"); duration != nullptr) {
+        if (auto value = duration->asInt64(); value.has_value()) {
+            record.durationTicks = *value;
+            record.hasDuration = true;
+        }
+    }
+    if (const JsonValue* positionValue = element.find("pos"); positionValue != nullptr) {
+        if (auto value = positionValue->asInt64(); value.has_value()) {
+            record.filePosition = *value;
+        }
+    }
+    if (const JsonValue* flags = element.find("flags"); flags != nullptr) {
+        if (auto text = flags->asString(); text.has_value()) {
+            record.flags = parseFlagsText(*text);
+        }
+    }
+
+    if (stream.isVideo() && !index_.firstVideoPacketIsKeyframe_.has_value()) {
+        index_.firstVideoPacketIsKeyframe_ = record.isKeyframe();
+    }
+
+    const bool haveTimestamp = record.hasPts || record.hasDts;
+    const std::int64_t referenceTicks = record.hasPts ? record.ptsTicks : record.dtsTicks;
+    std::optional<Rational> seconds;
+    if (haveTimestamp && stream.timebaseKnown) {
+        seconds = ticksToSeconds(referenceTicks, stream.timebase);
+    }
+    if (!seconds.has_value()) {
+        // The packet keeps its byte count but is marked as unplaceable so no
+        // time range ever counts it.  The caller reports the number.
+        record.presentationSeconds = Rational{0, 0};
+        record.endSeconds = Rational{0, 0};
+        track.add(std::move(record));
+        return Status::success();
+    }
+
+    record.presentationSeconds = *seconds;
+    record.endSeconds = *seconds;
+    if (record.hasDuration && record.durationTicks > 0) {
+        if (auto durationSeconds = ticksToSeconds(record.durationTicks, stream.timebase);
+            durationSeconds.has_value()) {
+            if (auto end = addRational(*seconds, *durationSeconds); end.has_value()) {
+                record.endSeconds = end.value();
+            }
+        }
+    }
+    if (!record.endSeconds.isValid() || record.endSeconds.denominator == 0) {
+        record.endSeconds = *seconds;
+    }
+    track.add(std::move(record));
+    return Status::success();
+}
+
+PacketIndex PacketIndexBuilder::finish() {
+    index_.finalize();
+    return std::move(index_);
+}
+
 Result<PacketIndex> buildPacketIndex(const JsonValue& packetsArray, const ContainerModel& model,
                                      std::size_t* packetsWithoutTimestamp) {
     if (!packetsArray.isArray()) {
@@ -303,131 +413,16 @@ Result<PacketIndex> buildPacketIndex(const JsonValue& packetsArray, const Contai
                      "the `packets` member is missing or is not an array",
                      "This is a bug in MonoSect or an unexpected ffprobe version."};
     }
-    if (!packetsArray.items().empty() && model.streams.empty()) {
-        return Error{ErrorCode::ProbeFailed, "Packet data was returned for an unknown stream set.",
-                     "the media model has no streams",
-                     "This is a bug in MonoSect or an unexpected ffprobe version."};
-    }
-
-    // One track per stream: a stream without packets stays visible as an empty
-    // track, which is a fact the planner has to know about.
-    std::vector<StreamPacketTrack> tracks;
-    tracks.reserve(model.streams.size());
-    std::vector<std::size_t> trackPositionByStreamIndex;
-    for (const auto& stream : model.streams) {
-        tracks.emplace_back(stream.index, stream.timebase);
-    }
-    const auto positionOf = [&model](int streamIndex) -> std::optional<std::size_t> {
-        for (std::size_t i = 0; i < model.streams.size(); ++i) {
-            if (model.streams[i].index == streamIndex) {
-                return i;
-            }
-        }
-        return std::nullopt;
-    };
-
-    std::size_t withoutTimestamp = 0;
-    std::size_t unplaceable = 0;
-    std::size_t unknownStreamPackets = 0;
-
+    PacketIndexBuilder builder(model);
     for (const auto& element : packetsArray.items()) {
-        if (!element.isObject()) {
-            continue;
+        if (auto status = builder.append(element); !status.ok()) {
+            return status.error;
         }
-        const JsonValue* streamIndexValue = element.find("stream_index");
-        if (streamIndexValue == nullptr) {
-            continue;
-        }
-        const auto streamIndex = streamIndexValue->asInt64();
-        if (!streamIndex.has_value()) {
-            continue;
-        }
-        const auto position = positionOf(static_cast<int>(*streamIndex));
-        if (!position.has_value()) {
-            ++unknownStreamPackets;
-            continue;
-        }
-        const StreamModel& stream = model.streams[*position];
-
-        PacketRecord record;
-        record.streamIndex = static_cast<int>(*streamIndex);
-        if (const JsonValue* size = element.find("size"); size != nullptr) {
-            if (auto value = size->asInt64(); value.has_value()) {
-                record.sizeBytes = *value;
-            }
-        }
-        if (const JsonValue* pts = element.find("pts"); pts != nullptr) {
-            if (auto value = pts->asInt64(); value.has_value()) {
-                record.ptsTicks = *value;
-                record.hasPts = true;
-            }
-        }
-        if (const JsonValue* dts = element.find("dts"); dts != nullptr) {
-            if (auto value = dts->asInt64(); value.has_value()) {
-                record.dtsTicks = *value;
-                record.hasDts = true;
-            }
-        }
-        if (const JsonValue* duration = element.find("duration"); duration != nullptr) {
-            if (auto value = duration->asInt64(); value.has_value()) {
-                record.durationTicks = *value;
-                record.hasDuration = true;
-            }
-        }
-        if (const JsonValue* positionValue = element.find("pos"); positionValue != nullptr) {
-            if (auto value = positionValue->asInt64(); value.has_value()) {
-                record.filePosition = *value;
-            }
-        }
-        if (const JsonValue* flags = element.find("flags"); flags != nullptr) {
-            if (auto text = flags->asString(); text.has_value()) {
-                record.flags = parseFlagsText(*text);
-            }
-        }
-
-        const bool haveTimestamp = record.hasPts || record.hasDts;
-        const std::int64_t referenceTicks = record.hasPts ? record.ptsTicks : record.dtsTicks;
-        std::optional<Rational> seconds;
-        if (haveTimestamp && stream.timebaseKnown) {
-            seconds = ticksToSeconds(referenceTicks, stream.timebase);
-        }
-        if (!seconds.has_value()) {
-            ++withoutTimestamp;
-            // The packet keeps its byte count but is marked as unplaceable so no
-            // time range ever counts it.  The caller reports the number.
-            record.presentationSeconds = Rational{0, 0};
-            record.endSeconds = Rational{0, 0};
-            tracks[*position].add(std::move(record));
-            continue;
-        }
-
-        record.presentationSeconds = *seconds;
-        record.endSeconds = *seconds;
-        if (record.hasDuration && record.durationTicks > 0) {
-            if (auto durationSeconds = ticksToSeconds(record.durationTicks, stream.timebase);
-                durationSeconds.has_value()) {
-                if (auto end = addRational(*seconds, *durationSeconds); end.has_value()) {
-                    record.endSeconds = end.value();
-                }
-            }
-        }
-        if (!record.endSeconds.isValid() || record.endSeconds.denominator == 0) {
-            record.endSeconds = *seconds;
-        }
-        tracks[*position].add(std::move(record));
     }
-
-    PacketIndex index;
-    for (auto& track : tracks) {
-        index.addTrack(std::move(track));
-    }
-    index.finalize();
-
+    auto index = builder.finish();
     if (packetsWithoutTimestamp != nullptr) {
-        *packetsWithoutTimestamp = withoutTimestamp;
+        *packetsWithoutTimestamp = index.untimedPacketCount();
     }
-    (void)unplaceable;
-    (void)unknownStreamPackets;
     return index;
 }
 
