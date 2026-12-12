@@ -1018,6 +1018,7 @@ MONOSECT_TEST(merge_previews_lock_input_order_and_publish_only_on_the_ui_thread)
     controller.moveMergeInput(0, 1);
     controller.clearMergeInputs();
     controller.startMerge();
+    controller.setMergeDestination("other", "other.mp4");
     controller.previewMergeAsync("other", "other.mp4");
     controller.waitForMerge();
     CHECK(engine.planThread != std::this_thread::get_id());
@@ -1054,6 +1055,7 @@ MONOSECT_TEST(running_merge_blocks_split_actions_and_input_mutations) {
     CHECK_EQ(0, controller.addSource("source.mp4"));
     controller.clearMergeInputs();
     controller.moveMergeInput(0, 1);
+    controller.setMergeDestination("elsewhere", "changed.mp4");
     controller.previewMergeAsync("elsewhere", "changed.mp4");
     CHECK_EQ(2u, controller.merge().inputs.size());
     CHECK_EQ(std::string("first.mp4"), controller.merge().inputs.front());
@@ -1171,6 +1173,40 @@ MONOSECT_TEST(editing_merge_inputs_clears_the_previous_preview_and_output) {
     CHECK(controller.mergeVisible());
     CHECK_EQ(std::string("out"), controller.merge().outputDirectory);
     CHECK_EQ(std::string("joined.mp4"), controller.merge().outputName);
+}
+
+MONOSECT_TEST(changing_the_merge_destination_requires_a_fresh_preview) {
+    FakeMergeEngine engine;
+    UiController controller(engine);
+    controller.addMergeInput("first.mp4");
+    controller.addMergeInput("second.mp4");
+    controller.previewMergeAsync("out", "");
+    CHECK(!controller.mergeRunning());
+    CHECK(controller.merge().planProblem.find("name") != std::string::npos);
+    CHECK_EQ(0, engine.planCalls);
+
+    controller.setMergeDestination("out", "joined.mp4");
+    CHECK(controller.merge().planProblem.empty());
+    controller.previewMergeAsync("out", "joined.mp4");
+    controller.waitForMerge();
+    CHECK(!controller.merge().warnings.empty());
+    controller.setMergeDestination("other", "joined.mp4");
+    CHECK_EQ(std::string("other"), controller.merge().outputDirectory);
+    checkMergeInvalidated(controller.merge());
+    controller.startMerge();
+    CHECK_EQ(0, engine.runCalls);
+
+    controller.previewMergeAsync("other", "joined.mp4");
+    controller.waitForMerge();
+    controller.startMerge();
+    controller.waitForMerge();
+    controller.setMergeDestination("other", "joined.mp4");
+    CHECK(controller.merge().verified);
+    CHECK_EQ(std::string("other/joined.mp4"), controller.merge().path);
+
+    controller.setMergeDestination("other", "renamed.mp4");
+    CHECK_EQ(std::string("renamed.mp4"), controller.merge().outputName);
+    checkMergeInvalidated(controller.merge());
 }
 
 MONOSECT_TEST(a_merge_cannot_be_started_before_it_has_been_planned) {

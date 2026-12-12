@@ -919,6 +919,14 @@ void UiController::moveMergeInput(std::size_t index, int delta) {
     invalidateMergePreview();
 }
 
+void UiController::setMergeDestination(const std::string& outputDirectory, const std::string& outputName) {
+    if (jobRunning() || mergeRunning()) { return; }
+    if (merge_.outputDirectory == outputDirectory && merge_.outputName == outputName) { return; }
+    merge_.outputDirectory = outputDirectory;
+    merge_.outputName = outputName;
+    invalidateMergePreview();
+}
+
 void UiController::invalidateMergePreview() {
     // A preview, its diagnostics and the last result all describe the same request.
     merge_.planned = false;
@@ -954,6 +962,10 @@ void UiController::previewMergeAsync(const std::string& outputDirectory, const s
     }
     if (outputDirectory.empty()) {
         merge_.planProblem = "Choose the folder the merged file is written to.";
+        return;
+    }
+    if (outputName.empty()) {
+        merge_.planProblem = "Enter a name for the merged file.";
         return;
     }
 
