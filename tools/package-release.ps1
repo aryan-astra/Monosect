@@ -25,7 +25,7 @@ foreach ($tool in @('ffmpeg', 'ffprobe')) {
 foreach ($notice in @('FFmpeg-LICENSE.txt', 'FFmpeg-README.txt', 'ffmpeg-pin.json')) {
     Copy-Item -LiteralPath (Join-Path $ToolsDirectory $notice) -Destination $stage
 }
-foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'Monosect-icon-square.png', 'Monosect-full-logo.png')) {
+foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
 }
 Copy-Item -LiteralPath (Join-Path $repo 'docs/licenses') -Destination $stage -Recurse
