@@ -35,6 +35,11 @@ public:
         result.launched = true;
         result.exitCode = 0;
         if (spec.program == "ffprobe") {
+            if (std::find(spec.arguments.begin(), spec.arguments.end(), "-read_intervals") != spec.arguments.end()) {
+                result.canceled = cancel;
+                result.exitCode = 1;
+                return result;
+            }
             result.stdoutText = R"({"format":{"format_name":"wav","duration":"1"},"streams":[{"index":0,"codec_type":"audio","codec_name":"pcm_s16le","time_base":"1/48000","sample_rate":"48000","channels":1}]})";
             if (std::find(spec.arguments.begin(), spec.arguments.end(), "-show_packets") != spec.arguments.end()) {
                 result.stdoutText = "{\"packets\":[{\"stream_index\":0,\"pts\":0,\"duration\":" +
@@ -59,6 +64,22 @@ MONOSECT_TEST(an_unmeasurable_part_size_is_an_error_before_probing) {
     VerificationEngine verifier(probe, runner, "ffmpeg", {});
     CHECK(!verifier.measure(part.directory).has_value());
     CHECK_EQ(0, runner.calls);
+}
+
+MONOSECT_TEST(cancellation_before_and_during_keyframe_checks_stays_cancelled) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationEngine verifier(probe, runner, "ffmpeg", {});
+    const auto early = verifier.measure(part.file, [] { return true; });
+    CHECK(!early.has_value() && early.error().code == ErrorCode::ProcessCanceled);
+    CHECK_EQ(0, runner.calls);
+    runner.cancel = true;
+    const auto interrupted = verifier.measure(part.file);
+    CHECK(!interrupted.has_value() && interrupted.error().code == ErrorCode::ProcessCanceled);
+    runner.cancel = false;
+    const auto failed = verifier.measure(part.file);
+    CHECK(!failed.has_value() && failed.error().code == ErrorCode::VerificationFailed);
 }
 
 MONOSECT_TEST(a_requested_decode_failure_or_cancellation_cannot_verify) {
