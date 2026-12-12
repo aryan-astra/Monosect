@@ -23,6 +23,9 @@ Result<bool> VerificationEngine::firstVideoPacketIsKeyframe(const std::filesyste
     ProcessCallbacks callbacks;
     callbacks.shouldCancel = shouldCancel;
     const ProcessResult result = runner_.run(spec, callbacks);
+    if (result.canceled) {
+        return Error{ErrorCode::ProcessCanceled, "The keyframe check was cancelled."};
+    }
     if (!result.launched || result.exitCode != 0) {
         return Error{ErrorCode::VerificationFailed, "The first video packet of the written part could not be read.",
                      joinForDisplay(result.stderrTail), "The part is written again."};
@@ -43,6 +46,9 @@ Result<bool> VerificationEngine::firstVideoPacketIsKeyframe(const std::filesyste
 
 Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::path& file,
                                                        const CancelCheck& shouldCancel) const {
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "Verification was cancelled."};
+    }
     SegmentMeasurement measurement;
     measurement.path = file.string();
 
