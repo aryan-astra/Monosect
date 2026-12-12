@@ -2,7 +2,6 @@
 
 #include "engine/FfmpegArgs.hpp"
 
-#include <chrono>
 #include <algorithm>
 #include <system_error>
 
@@ -11,38 +10,6 @@ namespace monosect::core {
 VerificationEngine::VerificationEngine(FFprobeService& prober, IProcessRunner& runner, std::string ffmpegPath,
                                        VerificationPolicy policy)
     : prober_(prober), runner_(runner), ffmpegPath_(std::move(ffmpegPath)), policy_(policy) {}
-
-Result<bool> VerificationEngine::firstVideoPacketIsKeyframe(const std::filesystem::path& file,
-                                                            const CancelCheck& shouldCancel) const {
-    ProcessSpec spec;
-    spec.program = prober_.path();
-    spec.arguments = {"-hide_banner", "-v", "error", "-print_format", "json", "-show_entries",
-                      "packet=stream_index,flags,pts", "-select_streams", "v", "-read_intervals", "%+#2",
-                      "-show_packets", "-i", file.string()};
-    spec.captureStdout = true;
-    ProcessCallbacks callbacks;
-    callbacks.shouldCancel = shouldCancel;
-    const ProcessResult result = runner_.run(spec, callbacks);
-    if (result.canceled) {
-        return Error{ErrorCode::ProcessCanceled, "The keyframe check was cancelled."};
-    }
-    if (!result.launched || result.exitCode != 0) {
-        return Error{ErrorCode::VerificationFailed, "The first video packet of the written part could not be read.",
-                     joinForDisplay(result.stderrTail), "The part is written again."};
-    }
-    auto document = parseJson(result.stdoutText);
-    if (!document.has_value()) {
-        return failure<bool>(document.error());
-    }
-    const JsonValue* packets = document.value().find("packets");
-    if (packets == nullptr || !packets->isArray() || packets->items().empty()) {
-        // No video packets at all: the part has no video, so a keyframe check
-        // does not apply.
-        return true;
-    }
-    const std::string flags = packets->items().front().stringOr("flags");
-    return flags.find('K') != std::string::npos;
-}
 
 Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::path& file,
                                                        const CancelCheck& shouldCancel) const {
@@ -103,13 +70,14 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
         }
     }
 
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "Verification was cancelled."};
+    }
     if (policy_.requireKeyframeStart) {
-        auto keyframe = firstVideoPacketIsKeyframe(file, shouldCancel);
-        if (!keyframe.has_value()) {
-            return failure<SegmentMeasurement>(keyframe.error());
-        }
+        // The scan captured the first video packet across streams in decode
+        // order, including untimed and discard packets. Audio-only parts pass.
         measurement.firstVideoPacketChecked = true;
-        measurement.firstVideoPacketIsKeyframe = keyframe.value();
+        measurement.firstVideoPacketIsKeyframe = packets.value().firstVideoPacketIsKeyframe().value_or(true);
     }
 
     if (policy_.decodeCheck) {
