@@ -7,7 +7,6 @@
 #include "engine/FFmpegBootstrap.hpp"
 #include "engine/ProcessRunners.hpp"
 #include "engine/WatchFolder.hpp"
-#include "ui/Branding.hpp"
 #include "ui/UiController.hpp"
 
 #include "imgui.h"
@@ -297,11 +296,6 @@ public:
         controller_.reset();
         engine_.reset();
         prober_.reset();
-        if (logoTexture_.valid()) {
-            // Freed while the GL context is still alive, which is the only time a
-            // texture can actually be deleted.
-            vsm::releaseTexture(logoTexture_);
-        }
         if (imguiReady_) {
             ImGui_ImplOpenGL3_Shutdown();
             ImGui_ImplGlfw_Shutdown();
@@ -459,7 +453,6 @@ public:
         ImGui_ImplGlfw_InitForOpenGL(window_, true);
         ImGui_ImplOpenGL3_Init("#version 330");
         imguiReady_ = true;
-        loadLogo();
 
         glfwSetWindowUserPointer(window_, this);
         glfwSetDropCallback(window_, [](GLFWwindow* window, int count, const char** paths) {
@@ -467,7 +460,11 @@ public:
             self->addFiles(std::vector<std::string>(paths, paths + count));
         });
 
-        executableDirectory_ = vsm::executableDirectory();
+        std::wstring exe(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!length || length >= exe.size()) { return false; }
+        exe.resize(length);
+        executableDirectory_ = std::filesystem::path(exe).parent_path();
         // utf8FromPath, not path::string(): a wide path converted with .string() comes
         // back in the ANSI code page, so a MonoSect installed under a folder with a
         // non-ASCII character was handed its own path back unreadable - as the default
@@ -778,61 +775,19 @@ private:
         }
     }
 
-    /// Loads the branding, once, after the GL context exists.
-    ///
-    /// The files are copied next to the executable by the build, so the paths are
-    /// derived from where the program is rather than from the working directory -
-    /// which is not the executable's directory when the user starts it from a
-    /// shortcut or a file manager, and a logo that only appears when launched from a
-    /// terminal is worse than none.
-    ///
-    /// A missing or unreadable file is not an error: the window draws without it and
-    /// the window icon falls back to whatever the system provides.  Branding should
-    /// never be the reason the product does not start.
-    void loadLogo() {
-        const std::filesystem::path here = vsm::executableDirectory();
-
-        // The title bar and the taskbar.  GLFW's own path to these is
-        // LoadImageW(hInstance, L"GLFW_ICON") (win32_window.c), which now resolves
-        // because resources/Monosect.rc declares the icon under that name as well as
-        // under a numeric id.  Setting it explicitly as well is deliberate: it does
-        // not depend on the resource script staying in step with GLFW's internals,
-        // and glfwSetWindowIcon is the documented way to change a window's icon.
-        const std::filesystem::path square = here / "Monosect-icon-square.png";
-        if (std::filesystem::exists(square)) {
-            vsm::ImageRgba squareImage;
-            if (vsm::loadPngAsRgba(square, squareImage) && window_ != nullptr) {
-                GLFWimage icon{};
-                icon.width = squareImage.width;
-                icon.height = squareImage.height;
-                icon.pixels = squareImage.pixels.data();
-                glfwSetWindowIcon(window_, 1, &icon);
-            }
-        }
-
-        // The mark in the left column.  Reversed to a light mark on transparency, so
-        // it sits on the dark theme without a white plate behind it.
-        const std::filesystem::path logo = here / "Monosect-full-logo.png";
-        if (!std::filesystem::exists(logo)) {
-            return;
-        }
-        if (!vsm::loadMarkAsTexture(logo, logoTexture_, 0xEC, 0xEC, 0xEF)) {
-            logoTexture_ = vsm::TextureHandle{};
-        }
-    }
-
     void drawLogo() {
-        if (!logoTexture_.valid()) {
-            return;
-        }
-        const float available = ImGui::GetContentRegionAvail().x;
-        const float ratio = static_cast<float>(logoTexture_.width) / logoTexture_.height;
-        const float width = std::min(available, ratio * ImGui::GetFontSize() * 10.0f);
-        if (width <= 0.0f) { return; }
-        const float height = width / ratio;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (available - width) * 0.5f);
-        ImGui::Image(static_cast<ImTextureID>(static_cast<intptr_t>(logoTexture_.id)), ImVec2(width, height));
-        ImGui::Spacing();
+        const float unit = ImGui::GetFontSize();
+        const float x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x * 0.5f;
+        const float y = ImGui::GetCursorScreenPos().y;
+        auto* draw = ImGui::GetWindowDrawList();
+        const float half = 1.56f * unit;
+        draw->AddRectFilled({x - half, y}, {x - 0.09f * unit, y + 2 * half}, IM_COL32(227, 237, 255, 255), 3);
+        draw->AddRectFilled({x + 0.09f * unit, y}, {x + half, y + 2 * half}, IM_COL32(104, 191, 248, 255), 3);
+        const char* name = "M O N O S E C T";
+        const float w = ImGui::CalcTextSize(name).x * 1.2f;
+        draw->AddText(ImGui::GetFont(), unit * 1.2f, {x - w / 2, y + 3.7f * unit},
+                      ImGui::GetColorU32(ImGuiCol_Text), name);
+        ImGui::Dummy({0, 6.3f * unit});
     }
 
     void dragColumnSplitter(const char* id, float& width, float direction) {
@@ -2192,9 +2147,6 @@ private:
     std::unique_ptr<FFprobeService> prober_;
     std::unique_ptr<EngineUiEngine> engine_;
     std::unique_ptr<UiController> controller_;
-    /// The logo, loaded once the GL context exists.  Absent is fine; the window
-    /// draws without it.
-    vsm::TextureHandle logoTexture_;
     std::unique_ptr<BackgroundHardwareProbe> hardware_;
     std::unique_ptr<WatchFolder> watcher_;
     std::unique_ptr<WatchFolderSource> watchSource_;
