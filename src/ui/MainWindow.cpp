@@ -292,8 +292,8 @@ public:
         }
         // The probe outlives this body unless it is reaped here: its worker captures
         // `this` and touches the mutex and result, and its thread object is a member.
-        hardware_.reset();
         controller_.reset();
+        hardware_.reset();
         engine_.reset();
         prober_.reset();
         if (imguiReady_) {
@@ -516,12 +516,6 @@ public:
             }
         }
 
-        // The window is closing: a running job is cancelled honestly (finished
-        // parts stay on disk) and the worker is joined before the process exits.
-        if (controller_) {
-            controller_->requestCancel();
-            controller_->waitForJob();
-        }
         return 0;
     }
 
@@ -533,7 +527,7 @@ public:
             for (const auto& path : paths) { controller_->addMergeInput(path); }
         } else {
             for (const auto& path : paths) { controller_->addSource(path); }
-            controller_->probeSelected();
+            controller_->probeSelectedAsync();
         }
     }
 
@@ -603,7 +597,6 @@ private:
         watcher_ = std::make_unique<WatchFolder>();
         watchSource_ = std::make_unique<EngineWatchFolder>(*watcher_, watchQueueMutex_, watchedFiles_);
         controller_ = std::make_unique<UiController>(*engine_, hardware_.get());
-        controller_->setDatabasePath(databaseBuffer_);
         applySettingsToController();
         controller_->setOutputDirectory(outputDirectoryBuffer_);
     }
@@ -620,8 +613,7 @@ private:
                 bootstrapRunning_ = false;
                 continue;
             }
-            bootstrapStatus_ = line;
-            logLines_.push_back(std::move(line));
+            bootstrapStatus_ = std::move(line);
         }
     }
 
@@ -681,9 +673,9 @@ private:
         }
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Enter)) {
             if (controller_->mergeVisible()) {
-                controller_->previewMerge(mergeOutputBuffer_, mergeNameBuffer_);
+                controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_);
             } else {
-                controller_->previewPlan(controller_->outputDirectory());
+                controller_->previewPlanAsync(controller_->outputDirectory());
             }
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F5)) {
@@ -725,21 +717,22 @@ private:
             }
             if (ImGui::BeginMenu("Job")) {
                 const bool running = controller_ && controller_->jobRunning();
-                const bool canSplit = controller_ && !running && !controller_->mergeRunning() && !controller_->mergeVisible();
+                const bool pausable = running && !controller_->preparing();
+                const bool canSplit = controller_ && controller_->selected() && !running && !controller_->mergeRunning() && !controller_->mergeVisible();
                 if (ImGui::MenuItem("Read the selected source", nullptr, false, canSplit)) {
-                    controller_->probeSelected();
+                    controller_->probeSelectedAsync();
                 }
                 if (ImGui::MenuItem("Preview plan", "Ctrl+Enter", false, canSplit)) {
-                    controller_->previewPlan(controller_->outputDirectory());
+                    controller_->previewPlanAsync(controller_->outputDirectory());
                 }
                 if (ImGui::MenuItem("Start", "F5", false, canSplit)) {
                     controller_->start(controller_->outputDirectory());
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem("Pause at the next part boundary", nullptr, false, running)) {
+                if (ImGui::MenuItem("Pause at the next part boundary", nullptr, false, pausable && controller_->snapshot().phase != SessionPhase::Paused)) {
                     controller_->requestPause();
                 }
-                if (ImGui::MenuItem("Resume", nullptr, false, running)) {
+                if (ImGui::MenuItem("Resume", nullptr, false, pausable && controller_->snapshot().phase == SessionPhase::Paused)) {
                     controller_->requestResume();
                 }
                 if (ImGui::MenuItem("Cancel", "Esc", false, running || (controller_ && controller_->mergeRunning()))) {
@@ -956,7 +949,7 @@ private:
         }
         ImGui::SameLine();
         if (ImGui::Button("Read")) {
-            controller_->probeSelected();
+            controller_->probeSelectedAsync();
         }
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -1136,10 +1129,17 @@ private:
         if (!controller_->selected()) { return; }
         const float buttonWidth = std::max(80.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
+        if (controller_->preparing()) {
+            const auto& state = controller_->snapshot();
+            ImGui::TextWrapped("%s", state.statusHeadline.c_str());
+            ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Checking media");
+            if (ImGui::Button("Cancel", ImVec2(buttonWidth, 0))) { controller_->requestCancel(); }
+            return;
+        }
         if (!running) {
             ImGui::BeginDisabled(!controller_->validate().valid);
             if (ImGui::Button("Preview plan", ImVec2(buttonWidth, 0))) {
-                controller_->previewPlan(controller_->outputDirectory());
+                controller_->previewPlanAsync(controller_->outputDirectory());
             }
             ImGui::SameLine();
             if (ImGui::Button("Start split", ImVec2(buttonWidth, 0))) {
@@ -1533,13 +1533,13 @@ private:
         ImGui::EndDisabled();
         if (controller_->mergeRunning()) {
             ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f), merge.headline.c_str());
-            if (ImGui::Button("Cancel the merge")) {
+            if (ImGui::Button(controller_->preparing() ? "Cancel preview" : "Cancel merge")) {
                 controller_->requestMergeCancel();
             }
         } else {
             ImGui::BeginDisabled(busy || merge.inputs.size() < 2 || !mergeOutputBuffer_[0] || !mergeNameBuffer_[0]);
             if (ImGui::Button("Preview")) {
-                controller_->previewMerge(mergeOutputBuffer_, mergeNameBuffer_);
+                controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!merge.planned);
@@ -2175,7 +2175,6 @@ private:
     std::mutex bootstrapMutex_;
     std::string ffmpegPath_;
     std::string ffprobePath_;
-    std::vector<std::string> logLines_;
 
     // Paths are held in 32768-byte buffers, not 512.  A 512-byte buffer is enough for
     // MAX_PATH and the folder dialog will happily fill it - but every one of these is
