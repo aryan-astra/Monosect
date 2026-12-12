@@ -303,7 +303,6 @@ public:
     void showMerge();
     void hideMerge();
     [[nodiscard]] bool mergeVisible() const noexcept { return merge_.active; }
-    [[nodiscard]] MergeSession& merge() noexcept { return merge_; }
     [[nodiscard]] const MergeSession& merge() const noexcept { return merge_; }
 
     /// Adds a file to the merge, at the end.  Probes nothing: the merge plan needs
@@ -315,6 +314,8 @@ public:
     /// Moves an input up or down.  The order is the join order and is not cosmetic:
     /// a concatenation plays in the order given.
     void moveMergeInput(std::size_t index, int delta);
+    /// Changing either field invalidates the preview and any result for the old destination.
+    void setMergeDestination(const std::string& outputDirectory, const std::string& outputName);
     /// Plans the merge without writing.  Refuses (and says why) with fewer than two
     /// inputs, or while a split job is running.
     void previewMergeAsync(const std::string& outputDirectory, const std::string& outputName);
