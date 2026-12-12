@@ -17,6 +17,19 @@ MONOSECT_TEST(index_reports_keyframes_and_reordering) {
     CHECK_EQ(0u, video->untimedPacketCount());
 }
 
+MONOSECT_TEST(packet_indexes_share_snapshots_and_detach_before_writing) {
+    const auto source = makeSyntheticSource(3, 1, 25, 2);
+    PacketIndex copy = source.index;
+    CHECK(copy.track(0) == source.index.track(0));
+    copy.addTrack(StreamPacketTrack(5, Rational{1, 25}));
+    copy.finalize();
+    CHECK_EQ(2u, source.index.streamCount());
+    CHECK_EQ(3u, copy.streamCount());
+    CHECK(source.index.track(5) == nullptr);
+    CHECK(copy.track(5) != nullptr);
+    CHECK_EQ(source.index.totalPayloadBytes(), copy.totalPayloadBytes());
+}
+
 MONOSECT_TEST(keyframe_lookup_is_inclusive_at_or_before) {
     const SyntheticSource source = makeSyntheticSource(250, 50, 25, 432);
     const StreamPacketTrack* video = source.index.track(0);

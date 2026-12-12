@@ -214,21 +214,36 @@ bool StreamPacketTrack::isKeyframeAt(const Rational& t) const {
     return false;
 }
 
+const std::vector<StreamPacketTrack>& PacketIndex::tracks() const noexcept {
+    static const std::vector<StreamPacketTrack> emptyTracks;
+    return tracks_ ? *tracks_ : emptyTracks;
+}
+
+std::vector<StreamPacketTrack>& PacketIndex::writableTracks() {
+    if (!tracks_) {
+        tracks_ = std::make_shared<std::vector<StreamPacketTrack>>();
+    } else if (tracks_.use_count() != 1) {
+        tracks_ = std::make_shared<std::vector<StreamPacketTrack>>(*tracks_);
+    }
+    return *tracks_;
+}
+
 void PacketIndex::addTrack(StreamPacketTrack track) {
-    tracks_.push_back(std::move(track));
+    writableTracks().push_back(std::move(track));
 }
 
 void PacketIndex::finalize() {
-    for (auto& track : tracks_) {
+    auto& entries = writableTracks();
+    for (auto& track : entries) {
         track.finalize();
     }
-    std::sort(tracks_.begin(), tracks_.end(), [](const StreamPacketTrack& a, const StreamPacketTrack& b) {
+    std::sort(entries.begin(), entries.end(), [](const StreamPacketTrack& a, const StreamPacketTrack& b) {
         return a.streamIndex() < b.streamIndex();
     });
 }
 
 const StreamPacketTrack* PacketIndex::track(int streamIndex) const {
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         if (track.streamIndex() == streamIndex) {
             return &track;
         }
@@ -241,7 +256,7 @@ std::vector<const StreamPacketTrack*> PacketIndex::tracksOfKind(bool wantVideo) 
     // tracks out by looking at the model-independent heuristics the caller passed
     // in.  The planner uses the media model instead.
     std::vector<const StreamPacketTrack*> out;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         if (wantVideo == (track.streamIndex() >= 0 && track.hasReordering())) {
             out.push_back(&track);
         }
@@ -251,7 +266,7 @@ std::vector<const StreamPacketTrack*> PacketIndex::tracksOfKind(bool wantVideo) 
 
 std::int64_t PacketIndex::totalPayloadBytes() const noexcept {
     std::int64_t total = 0;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         total += track.totalPayloadBytes();
     }
     return total;
@@ -259,7 +274,7 @@ std::int64_t PacketIndex::totalPayloadBytes() const noexcept {
 
 std::int64_t PacketIndex::totalPayloadBytesInRange(const Rational& t0, const Rational& t1) const {
     std::int64_t total = 0;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         total += track.bytesInRange(t0, t1);
     }
     return total;
@@ -267,7 +282,7 @@ std::int64_t PacketIndex::totalPayloadBytesInRange(const Rational& t0, const Rat
 
 std::size_t PacketIndex::totalPacketCount() const noexcept {
     std::size_t count = 0;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         count += track.size();
     }
     return count;
@@ -275,7 +290,7 @@ std::size_t PacketIndex::totalPacketCount() const noexcept {
 
 std::size_t PacketIndex::untimedPacketCount() const noexcept {
     std::size_t count = 0;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         count += track.untimedPacketCount();
     }
     return count;
@@ -283,7 +298,7 @@ std::size_t PacketIndex::untimedPacketCount() const noexcept {
 
 std::int64_t PacketIndex::lowestFilePosition() const {
     std::int64_t lowest = -1;
-    for (const auto& track : tracks_) {
+    for (const auto& track : tracks()) {
         for (const auto& packet : track.packets()) {
             if (packet.filePosition < 0) {
                 continue;
@@ -298,9 +313,10 @@ std::int64_t PacketIndex::lowestFilePosition() const {
 
 PacketIndexBuilder::PacketIndexBuilder(const ContainerModel& model) : model_(model) {
     // Keep an empty track for every stream, even if it never has a packet.
-    index_.tracks_.reserve(model.streams.size());
+    auto& tracks = index_.writableTracks();
+    tracks.reserve(model.streams.size());
     for (const auto& stream : model.streams) {
-        index_.tracks_.emplace_back(stream.index, stream.timebase);
+        tracks.emplace_back(stream.index, stream.timebase);
     }
 }
 
@@ -325,7 +341,7 @@ Status PacketIndexBuilder::append(const JsonValue& element) {
         }
     }
     const StreamModel& stream = model_.streams[position];
-    auto& track = index_.tracks_[position];
+    auto& track = index_.writableTracks()[position];
     const JsonValue* size = element.find("size");
     const auto bytes = size ? size->asInt64() : std::nullopt;
     if (!bytes || *bytes < 0 || *bytes > std::numeric_limits<std::int64_t>::max() - totalBytes_ ||
