@@ -436,7 +436,7 @@ void UiController::finishPreview(Result<SplitPlan> planned) {
     snapshot_.phase = SessionPhase::Planned;
     snapshot_.jobState = JobState::Planned;
     snapshot_.tone = StatusTone::Neutral;
-    snapshot_.statusHeadline = std::to_string(snapshot_.plan->segments.size()) + " part(s) planned";
+    snapshot_.statusHeadline = std::to_string(snapshot_.partsTotal) + (snapshot_.partsTotal == 1 ? " part planned" : " parts planned");
     snapshot_.statusDetail = UiModel::planSummary(*snapshot_.plan);
 }
 
@@ -850,7 +850,7 @@ JobStatusLine UiController::verificationLine() const {
         }
     }
     result.summary = std::to_string(verified) + " of " + std::to_string(snapshot_.parts.size()) +
-                     " written part(s) verified";
+                     (snapshot_.parts.size() == 1 ? " part verified" : " parts verified");
     return UiModel::verificationLine(result);
 }
 
