@@ -1,4 +1,5 @@
 #include "TestSupport.hpp"
+#include "engine/JobRunner.hpp"
 #include "engine/JobStore.hpp"
 #include "engine/VerificationEngine.hpp"
 
@@ -230,4 +231,24 @@ MONOSECT_TEST(split_verification_releases_each_attempt_and_keeps_the_source_inde
     CHECK(probe.probeAll(plan.sourcePath).has_value());
     CHECK_EQ(3, probe.stats().containerProbes);
     CHECK_EQ(3, probe.stats().packetProbes);
+}
+
+MONOSECT_TEST(refused_split_previews_and_jobs_release_the_probed_source) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    JobRunner split(probe, runner, "ffmpeg");
+    JobRequest request;
+    request.sourcePath = part.file.string();
+    request.outputDirectory = part.directory.string();
+    request.recordHistory = false;
+    request.constraint.duration = DurationLimit{Rational{-1, 1}};
+
+    CHECK(!split.planOnly(request, {}).has_value());
+    CHECK(probe.probeAll(part.file).has_value());
+    CHECK_EQ(2, probe.stats().packetProbes);
+    const auto outcome = split.run(request, {});
+    CHECK(outcome && !outcome.value().succeeded);
+    CHECK(probe.probeAll(part.file).has_value());
+    CHECK_EQ(4, probe.stats().packetProbes);
 }
