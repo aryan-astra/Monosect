@@ -29,12 +29,18 @@ public:
     bool emptyHash = false;
     bool mismatch = false;
     int packetDuration = 48000;
-    ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks&) override {
+    int cancelProbeCall = 0;
+    ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
         ++calls;
         ProcessResult result;
         result.launched = true;
         result.exitCode = 0;
         if (spec.program == "ffprobe") {
+            if (calls == cancelProbeCall && callbacks.shouldCancel) {
+                result.canceled = true;
+                result.exitCode = 1;
+                return result;
+            }
             if (std::find(spec.arguments.begin(), spec.arguments.end(), "-read_intervals") != spec.arguments.end()) {
                 result.canceled = cancel;
                 result.exitCode = 1;
@@ -64,6 +70,25 @@ MONOSECT_TEST(an_unmeasurable_part_size_is_an_error_before_probing) {
     VerificationEngine verifier(probe, runner, "ffmpeg", {});
     CHECK(!verifier.measure(part.directory).has_value());
     CHECK_EQ(0, runner.calls);
+}
+
+MONOSECT_TEST(cancelled_probes_never_cache_incomplete_results_or_mark_parts_unreadable) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationEngine verifier(probe, runner, "ffmpeg", {});
+    const auto active = [] { return false; };
+    runner.cancelProbeCall = 1;
+    const auto container = verifier.measure(part.file, active);
+    CHECK(!container && container.error().code == ErrorCode::ProcessCanceled);
+    runner.cancelProbeCall = 3;
+    const auto packets = probe.probeAll(part.file, active);
+    CHECK(!packets && packets.error().code == ErrorCode::ProcessCanceled);
+    CHECK(probe.probeAll(part.file, active).has_value());
+    CHECK_EQ(4, runner.calls);
+    const auto cached = probe.probeAll(part.file, [] { return true; });
+    CHECK(!cached && cached.error().code == ErrorCode::ProcessCanceled);
+    CHECK_EQ(4, runner.calls);
 }
 
 MONOSECT_TEST(cancellation_before_and_during_keyframe_checks_stays_cancelled) {

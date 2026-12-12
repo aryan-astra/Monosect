@@ -63,8 +63,11 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
                      file.string() + ": " + error.message(), "The part was not published."};
     }
 
-    auto model = prober_.probe(file);
+    auto model = prober_.probe(file, shouldCancel);
     if (!model.has_value()) {
+        if (model.error().code == ErrorCode::ProcessCanceled) {
+            return failure<SegmentMeasurement>(model.error());
+        }
         return measurement;  // readable == false; the error is reported by the caller
     }
     measurement.readable = true;
@@ -73,7 +76,7 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
         measurement.duration = *model.value().durationResolved.seconds;
         measurement.durationKnown = true;
     }
-    auto packets = prober_.packetIndex(file);
+    auto packets = prober_.packetIndex(file, shouldCancel);
     if (!packets.has_value()) {
         return failure<SegmentMeasurement>(packets.error());
     }
@@ -167,7 +170,7 @@ Result<VerificationResult> VerificationEngine::verifyPart(const SplitPlan& plan,
         if (segment.method != SegmentMethod::Copy) {
             return Error{ErrorCode::UnsupportedOperation, "Source hash comparison requires stream-copy mode."};
         }
-        auto source = prober_.probeAll(plan.sourcePath);
+        auto source = prober_.probeAll(plan.sourcePath, shouldCancel);
         if (!source.has_value()) {
             return failure<VerificationResult>(source.error());
         }
