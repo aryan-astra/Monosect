@@ -497,10 +497,10 @@ public:
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
+            pumpBootstrapLog();
             createControllerIfReady();
             if (controller_) {
                 controller_->poll();
-                pumpBootstrapLog();
                 if (showResources_) { sampleResources(); }
                 handleShortcuts();
             }
@@ -1016,11 +1016,11 @@ private:
             chooseFiles();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Remove") && controller_->selected() != nullptr) {
+        ImGui::BeginDisabled(!controller_->selected());
+        if (ImGui::Button("Remove")) {
             controller_->removeSource(controller_->selectedId());
         }
         ImGui::SameLine();
-        ImGui::BeginDisabled(controller_->jobRunning() || controller_->selected() == nullptr);
         if (ImGui::Button("Read")) {
             controller_->probeSelected();
         }
@@ -1054,7 +1054,6 @@ private:
             }
             ImGui::EndTable();
         }
-        ImGui::TextDisabled("Drop files onto the window to queue them.");
         ImGui::EndDisabled();
     }
 
@@ -1153,10 +1152,12 @@ private:
         if (controller_->selected() && !report.valid) {
             for (const ConstraintIssue& issue : report.issues) {
                 if (issue.severity == ConstraintIssue::Severity::Error) {
-                    ImGui::TextColored(toneColor(StatusTone::Bad), "%s", issue.message.c_str());
+                    ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
+                    ImGui::TextWrapped("%s", issue.message.c_str());
+                    ImGui::PopStyleColor();
                 }
                 if (!issue.remedy.empty()) {
-                    ImGui::TextDisabled("  %s", issue.remedy.c_str());
+                    ImGui::TextWrapped("%s", issue.remedy.c_str());
                 }
             }
         }
@@ -1534,7 +1535,7 @@ private:
             chooseFiles();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Clear") && !controller_->mergeRunning()) {
+        if (ImGui::Button("Clear")) {
             controller_->clearMergeInputs();
         }
 
@@ -1547,7 +1548,7 @@ private:
         // the "Choose a folder..." result, assigned to the buffer here, did not reach
         // the controller until the next frame drew.
         const bool typedFolder = ImGui::InputText("##mergeout", mergeOutputBuffer_, sizeof(mergeOutputBuffer_));
-        ImGui::TextUnformatted("File name:");
+        ImGui::TextUnformatted("File name with extension");
         ImGui::SetNextItemWidth(-1.0f);
         const bool typedName = ImGui::InputText("##mergename", mergeNameBuffer_, sizeof(mergeNameBuffer_));
         if (typedFolder || typedName) {
@@ -1583,13 +1584,13 @@ private:
                 controller_->requestMergeCancel();
             }
         } else {
-            ImGui::BeginDisabled(busy || merge.inputs.size() < 2 || merge.outputDirectory.empty());
+            ImGui::BeginDisabled(busy || merge.inputs.size() < 2 || !mergeOutputBuffer_[0] || !mergeNameBuffer_[0]);
             if (ImGui::Button("Preview")) {
                 controller_->previewMerge(mergeOutputBuffer_, mergeNameBuffer_);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!merge.planned);
-            if (ImGui::Button("Join the files") && !controller_->jobRunning()) {
+            if (ImGui::Button("Join the files")) {
                 controller_->startMerge();
             }
             ImGui::EndDisabled();
@@ -1722,7 +1723,7 @@ private:
         if (watchSource_ == nullptr) {
             return;
         }
-        if (!watchEnabled_ || watchFolder_[0] == '\0') {
+        if (!watchEnabled_ || watchFolder_.empty()) {
             watchSource_->stopWatch();
             watchProblem_.clear();
             return;
@@ -1882,15 +1883,9 @@ private:
         drawHardwarePanel();
 
         ImGui::Separator();
-        ResourcePolicyInput input = controller_->resourceInput();
-        const ResourcePolicy policy = deriveResourcePolicy(input);
+        ImGui::TextUnformatted("Processing");
         helpMarker(HelpContent::find(HelpTopicId::ResourceModes), [this](HelpTopicId id) { controller_->showHelp(id); });
-        // Same reasoning as the provenance paragraph above: this is a paragraph, and a
-        // paragraph in a 380 px column is a wall.  It describes a policy the user chose
-        // two controls below, so it belongs behind a disclosure rather than above them.
-        if (ImGui::CollapsingHeader("What this schedule does")) {
-            ImGui::TextWrapped("%s", UiModel::resourcePolicySummary(policy).c_str());
-        }
+        ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
         if (ImGui::Checkbox("Low priority", &lowPriority_)) {
             applySettingsToController();
         }
@@ -1905,6 +1900,7 @@ private:
                 applySettingsToController();
             }
         }
+        ImGui::EndDisabled();
     }
 
     /// "2026-10-04T09:18:32" -> "10-04 09:18".
