@@ -648,7 +648,11 @@ private:
             return;
         }
         controller_->setNamingPattern(namingBuffer_);
-        controller_->setSizeLimitBytes(sizeLimitEnabled_ ? parseSizeBytes(sizeValueBuffer_, sizeUnitIndex_) : 0);
+        if (sizeLimitEnabled_) {
+            controller_->setSizeLimitBytes(parseSizeBytes(sizeValueBuffer_, sizeUnitIndex_));
+        } else {
+            controller_->clearSizeLimit();
+        }
         if (durationLimitEnabled_) {
             controller_->setDurationLimit(parseDurationSeconds(durationValueBuffer_));
         } else {
