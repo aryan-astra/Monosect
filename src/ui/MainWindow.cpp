@@ -51,15 +51,11 @@ namespace monosect::ui {
 
 using namespace monosect::core;
 
-class MainWindow;
-
 namespace {
 
 #ifndef MONOSECT_VERSION_STR
 #define MONOSECT_VERSION_STR "dev"
 #endif
-
-MainWindow* g_window = nullptr;   // for the GLFW drop callback
 
 /// A line the toolchain thread uses to report its own failure; drained by the UI
 /// thread, so no string crosses the thread boundary outside the queue's mutex.
@@ -272,9 +268,7 @@ std::vector<std::string> openFileDialogMulti(const wchar_t* title, HWND owner) {
 /// the application only needs `runApplicationWindow`.
 class MainWindow {
 public:
-    explicit MainWindow(std::string version) : version_(std::move(version)) {
-        g_window = this;
-    }
+    explicit MainWindow(std::string version) : version_(std::move(version)) {}
 
     ~MainWindow() {
         // Every worker this object owns has to be stopped and joined *before* the
@@ -321,7 +315,6 @@ public:
             CoUninitialize();
             comInitialized_ = false;
         }
-        g_window = nullptr;
     }
 
     /// Makes the process per-monitor DPI aware, before any window exists.
@@ -468,15 +461,9 @@ public:
         loadLogo();
 
         glfwSetWindowUserPointer(window_, this);
-        glfwSetDropCallback(window_, [](GLFWwindow*, int count, const char** paths) {
-            if (g_window == nullptr) {
-                return;
-            }
-            for (int index = 0; index < count; ++index) {
-                if (paths[index] != nullptr) {
-                    g_window->addDroppedPath(paths[index]);
-                }
-            }
+        glfwSetDropCallback(window_, [](GLFWwindow* window, int count, const char** paths) {
+            auto* self = static_cast<MainWindow*>(glfwGetWindowUserPointer(window));
+            self->addFiles(std::vector<std::string>(paths, paths + count));
         });
 
         executableDirectory_ = vsm::executableDirectory();
@@ -539,9 +526,14 @@ public:
         return 0;
     }
 
-    void addDroppedPath(const std::string& path) {
-        if (controller_) {
-            controller_->addSource(path);
+    void addFiles(const std::vector<std::string>& paths) {
+        if (!controller_ || paths.empty() || controller_->jobRunning() || controller_->mergeRunning()) {
+            return;
+        }
+        if (controller_->mergeVisible()) {
+            for (const auto& path : paths) { controller_->addMergeInput(path); }
+        } else {
+            for (const auto& path : paths) { controller_->addSource(path); }
             controller_->probeSelected();
         }
     }
@@ -681,17 +673,12 @@ private:
         return parseDuration(text).value_or(Rational{0, 1});
     }
 
-    void addSourceFromDialog() {
+    void chooseFiles() {
         if (!controller_ || controller_->jobRunning() || controller_->mergeRunning()) {
             return;
         }
-        const std::vector<std::string> paths = openFileDialogMulti(L"Add source files", nativeWindow());
-        for (const std::string& path : paths) {
-            controller_->addSource(path);
-        }
-        if (!paths.empty()) {
-            controller_->probeSelected();
-        }
+        addFiles(openFileDialogMulti(controller_->mergeVisible() ? L"Choose files to merge" : L"Add source files",
+                                     nativeWindow()));
     }
 
     void handleShortcuts() {
@@ -700,7 +687,7 @@ private:
             return;
         }
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
-            addSourceFromDialog();
+            chooseFiles();
         }
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Enter)) {
             if (controller_->mergeVisible()) {
@@ -727,10 +714,11 @@ private:
     void drawMenuBar() {
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("File")) {
-                if (ImGui::MenuItem("Add source...", "Ctrl+O")) {
-                    addSourceFromDialog();
+                const bool idle = controller_ && !controller_->jobRunning() && !controller_->mergeRunning();
+                if (ImGui::MenuItem("Add files...", "Ctrl+O", false, idle)) {
+                    chooseFiles();
                 }
-                if (ImGui::MenuItem("Choose output folder...")) {
+                if (ImGui::MenuItem("Choose output folder...", nullptr, false, idle && !controller_->mergeVisible())) {
                     const std::string folder = chooseFolderDialog(L"Output folder for the parts", nativeWindow());
                     if (!folder.empty()) {
                         std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", folder.c_str());
@@ -1058,7 +1046,7 @@ private:
     void drawFirstRunPanel() {
         createControllerIfReady();
         if (controller_) {
-            drainWatchedFiles();
+            if (!controller_->jobRunning() && !controller_->mergeRunning()) { drainWatchedFiles(); }
             return;
         }
         ImGui::SeparatorText("First run");
@@ -1104,8 +1092,8 @@ private:
             return;
         }
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
-        if (ImGui::Button("Add file...")) {
-            addSourceFromDialog();
+        if (ImGui::Button("Add files...")) {
+            chooseFiles();
         }
         ImGui::SameLine();
         if (ImGui::Button("Remove") && controller_->selected() != nullptr) {
@@ -1132,13 +1120,14 @@ private:
                     controller_->select(item.id);
                 }
                 ImGui::TableSetColumnIndex(1);
+                ImGui::PushID(item.id);
                 if (ImGui::Selectable(item.displayName.c_str(), isSelected)) {
                     controller_->select(item.id);
                 }
+                ImGui::PopID();
                 if (!item.problem.empty()) {
                     ImGui::TextColored(toneColor(StatusTone::Bad), "  %s", item.problem.c_str());
-                } else if (item.probed) {
-                    ImGui::TextDisabled("  %s", item.status.c_str());
+
                 } else {
                     ImGui::TextDisabled("  %s", item.status.c_str());
                 }
@@ -1649,9 +1638,7 @@ private:
         }
 
         if (ImGui::Button("Add files...")) {
-            for (const std::string& path : openFileDialogMulti(L"Choose files to merge", nativeWindow())) {
-                controller_->addMergeInput(path);
-            }
+            chooseFiles();
         }
         ImGui::SameLine();
         if (ImGui::Button("Clear") && !controller_->mergeRunning()) {
@@ -1783,7 +1770,7 @@ private:
             }
         }
 
-        if (ImGui::Checkbox("Watch this folder and split what appears", &watchEnabled_)) {
+        if (ImGui::Checkbox("Queue new files from this folder", &watchEnabled_)) {
             applyWatchSettings();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -1861,14 +1848,6 @@ private:
             arrived.swap(watchedFiles_);
         }
         for (const std::string& path : arrived) {
-            // A job already running must not be pre-empted by a watched file: the
-            // user asked for one job, and silently starting another would leave the
-            // first one's parts in an unknown state.  The file stays queued, so it is
-            // picked up when the user starts the next one.
-            if (controller_->jobRunning()) {
-                controller_->addSource(path);
-                continue;
-            }
             controller_->addSource(path);
         }
     }
