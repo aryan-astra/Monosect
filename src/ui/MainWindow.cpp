@@ -910,13 +910,20 @@ private:
     void drawStatusLine() {
         const JobStatusLine line = controller_->statusLine();
         ImGui::TextColored(toneColor(line.tone), "%s", line.headline.c_str());
-        if (!line.detail.empty()) {
-            ImGui::SameLine();
-            ImGui::TextUnformatted(line.detail.c_str());
-        }
         if (controller_->previewIsStale()) {
             ImGui::SameLine();
             ImGui::TextColored(toneColor(StatusTone::Warning), "(the plan is out of date)");
+        } else if (controller_->snapshot().phase == SessionPhase::Planned) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Preview only. No files written.");
+        } else if (!line.detail.empty()) {
+            ImGui::SameLine();
+            if (ImGui::CalcTextSize(line.detail.c_str()).x <= ImGui::GetContentRegionAvail().x) {
+                ImGui::TextUnformatted(line.detail.c_str());
+            } else {
+                ImGui::TextDisabled("Details...");
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.detail.c_str()); }
+            }
         }
     }
 
@@ -2047,7 +2054,7 @@ private:
         ImGui::Checkbox("Follow", &logFollow_);
         ImGui::BeginChild("##loglines", ImVec2(0.0f, 150.0f), ImGuiChildFlags_Border);
         for (const std::string& line : controller_->snapshot().log) {
-            ImGui::TextUnformatted(line.c_str());
+            ImGui::TextWrapped("%s", line.c_str());
         }
         if (logFollow_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) {
             ImGui::SetScrollHereY(1.0f);
