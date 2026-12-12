@@ -48,6 +48,9 @@ public:
     /// changed behind MonoSect's back is seen.
     void clearCache();
 
+    /// Drops every version of a file, even if it has already been moved or deleted.
+    void forget(const std::filesystem::path& path);
+
     [[nodiscard]] const ProbeCacheStats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& path() const noexcept { return ffprobePath_; }
 

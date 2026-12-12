@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <system_error>
 
 namespace monosect::core {
@@ -275,6 +276,14 @@ Result<ProbeSnapshot> FFprobeService::probeAll(const std::filesystem::path& path
 
 void FFprobeService::clearCache() {
     cache_.clear();
+}
+
+void FFprobeService::forget(const std::filesystem::path& path) {
+    const CacheKey first{path.string(), 0, std::numeric_limits<std::int64_t>::min()};
+    auto entry = cache_.lower_bound(first);
+    while (entry != cache_.end() && entry->first.path == first.path) {
+        entry = cache_.erase(entry);
+    }
 }
 
 } // namespace monosect::core

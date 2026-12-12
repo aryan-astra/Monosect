@@ -205,3 +205,29 @@ MONOSECT_TEST(packet_duration_cannot_be_hidden_by_shorter_container_metadata) {
     CHECK(measured.value().durationKnown);
     CHECK_EQ((Rational{2, 1}), measured.value().duration);
 }
+
+MONOSECT_TEST(split_verification_releases_each_attempt_and_keeps_the_source_index) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationPolicy policy;
+    policy.checkStreamSignatures = false;
+    VerificationEngine verifier(probe, runner, "ffmpeg", policy);
+    SplitPlan plan;
+    plan.sourcePath = (part.directory / "source.wav").string();
+    std::ofstream(plan.sourcePath).put('s');
+    CHECK(probe.probeAll(plan.sourcePath).has_value());
+    SegmentPlan segment;
+    segment.endSeconds = Rational{1, 1};
+    segment.endsAtSourceEnd = true;
+
+    const auto first = verifier.verifyPart(plan, segment, part.file, nullptr);
+    CHECK(first && first.value().passed);
+    // A retry can reuse the name, size and timestamp of the previous attempt.
+    runner.packetJson = R"({"packets":[]})";
+    const auto retry = verifier.verifyPart(plan, segment, part.file, nullptr);
+    CHECK(!retry && retry.error().code == ErrorCode::ProbeFailed);
+    CHECK(probe.probeAll(plan.sourcePath).has_value());
+    CHECK_EQ(3, probe.stats().containerProbes);
+    CHECK_EQ(3, probe.stats().packetProbes);
+}

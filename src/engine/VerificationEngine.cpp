@@ -130,6 +130,9 @@ Result<VerificationResult> VerificationEngine::verifyPart(const SplitPlan& plan,
                                                           std::vector<SegmentMeasurement>* measurements,
                                                           const CancelCheck& shouldCancel) const {
     auto measurement = measure(file, shouldCancel);
+    // A split attempt is published, discarded or rewritten after this check.
+    // Only the source index is reused for later parts and hash comparisons.
+    prober_.forget(file);
     if (!measurement.has_value()) {
         return failure<VerificationResult>(measurement.error());
     }
