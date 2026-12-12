@@ -235,11 +235,9 @@ void UiController::probeSelected() {
 // Constraint
 
 void UiController::invalidatePreview() {
-    if (preview_.has_value()) {
+    if (snapshot_.plan.has_value()) {
         previewStale_ = true;
     }
-    snapshot_.plan = preview_;
-    snapshot_.partsTotal = preview_.has_value() ? static_cast<int>(preview_->segments.size()) : 0;
 }
 
 void UiController::setSizeLimitBytes(ByteCount bytes) {
@@ -314,7 +312,7 @@ ConstraintReport UiController::validate() const {
     }
     context.extension = "mkv";
     context.index = 1;
-    context.total = preview_.has_value() ? static_cast<int>(preview_->segments.size()) : 1;
+    context.total = snapshot_.plan.has_value() ? static_cast<int>(snapshot_.plan->segments.size()) : 1;
     context.startSeconds = Rational{0, 1};
     context.endSeconds = Rational{1, 1};
     context.duration = Rational{1, 1};
@@ -367,7 +365,6 @@ void UiController::previewPlan(const std::string& outputDirectory) {
     discardPreview();
     const ConstraintReport report = validate();
     if (!report.valid) {
-        preview_.reset();
         previewStale_ = false;
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
@@ -389,10 +386,11 @@ void UiController::previewPlan(const std::string& outputDirectory) {
     snapshot_.statusDetail = "Finding boundaries that respect the limits.";
     snapshot_.tone = StatusTone::Working;
 
-    JobEvents events = makeEvents();
+    // A synchronous preview returns its plan directly. Only the worker queues plans.
+    JobEvents events;
+    events.onLog = [this](const std::string& line) { pushLog(line); };
     auto planned = engine_.plan(makeRequest(), events);
     if (!planned.has_value()) {
-        preview_.reset();
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "The plan was refused";
@@ -403,38 +401,24 @@ void UiController::previewPlan(const std::string& outputDirectory) {
         pushLog("planning failed: " + planned.error().toString());
         return;
     }
-    preview_ = planned.value();
-    previewStale_ = false;
-    snapshot_.plan = preview_;
-    snapshot_.partsTotal = static_cast<int>(preview_->segments.size());
+    snapshot_.plan = std::move(planned.value());
+    snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
     snapshot_.parts.clear();
     snapshot_.jobState = JobState::Planned;
-    if (!preview_->planned) {
+    if (!snapshot_.plan->planned) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "The plan is not usable";
-        snapshot_.statusDetail = preview_->failureExplanation;
+        snapshot_.statusDetail = snapshot_.plan->failureExplanation;
         return;
     }
     snapshot_.phase = SessionPhase::Planned;
     snapshot_.tone = StatusTone::Neutral;
-    snapshot_.statusHeadline = std::to_string(preview_->segments.size()) + " part(s) planned";
-    snapshot_.statusDetail = UiModel::planSummary(*preview_);
-    for (const SegmentPlan& segment : preview_->segments) {
-        SegmentOutcome outcome;
-        outcome.index = segment.index;
-        outcome.startSeconds = segment.startSeconds;
-        outcome.endSeconds = segment.endSeconds;
-        outcome.method = segment.method;
-        outcome.fileSizeBytes = segment.predictedFileBytes;
-        outcome.duration = subtractRational(segment.endSeconds, segment.startSeconds).value_or(Rational{0, 1});
-        outcome.verificationSummary = "planned only";
-        snapshot_.parts.push_back(outcome);
-    }
+    snapshot_.statusHeadline = std::to_string(snapshot_.plan->segments.size()) + " part(s) planned";
+    snapshot_.statusDetail = UiModel::planSummary(*snapshot_.plan);
 }
 
 void UiController::discardPreview() {
-    preview_.reset();
     previewStale_ = false;
     snapshot_.plan.reset();
     snapshot_.parts.clear();
@@ -470,7 +454,7 @@ JobEvents UiController::makeEvents() {
         std::lock_guard<std::mutex> lock(eventMutex_);
         PendingEvent event;
         event.kind = PendingEvent::Kind::Plan;
-        event.plan = plan;
+        event.plan = std::make_unique<SplitPlan>(plan);
         events_.push_back(std::move(event));
     };
     events.onProgress = [this](int partIndex, int partCount, double fraction, const std::string& stage) {
@@ -620,10 +604,9 @@ void UiController::poll() {
                 pushLog(event.text);
                 break;
             case PendingEvent::Kind::Plan:
-                preview_ = event.plan;
+                snapshot_.plan = std::move(*event.plan);
                 previewStale_ = false;
-                snapshot_.plan = preview_;
-                snapshot_.partsTotal = static_cast<int>(event.plan.segments.size());
+                snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
                 break;
             case PendingEvent::Kind::Progress:
                 snapshot_.partsDone = event.partIndex;
@@ -783,10 +766,10 @@ ResourcePolicyInput UiController::resourceInput() const {
 bool UiController::jobWillEncode() const noexcept {
     // A stream copy needs no encoder at all, so GPU settings only come into play
     // when the plan has to re-encode a boundary.
-    if (!preview_.has_value()) {
+    if (!snapshot_.plan.has_value()) {
         return false;
     }
-    for (const SegmentPlan& segment : preview_->segments) {
+    for (const SegmentPlan& segment : snapshot_.plan->segments) {
         if (!segment.reencodedStreamIndexes.empty()) {
             return true;
         }
@@ -917,15 +900,12 @@ std::vector<UiModel::PartLine> UiController::partLines() const {
 JobStatusLine UiController::verificationLine() const {
     if (snapshot_.parts.empty()) {
         JobStatusLine line;
-        line.headline = "Nothing has been written yet";
-        line.detail = "Each part is verified after it is written; results appear here.";
-        return line;
-    }
-    if (std::none_of(snapshot_.parts.begin(), snapshot_.parts.end(),
-                     [](const SegmentOutcome& part) { return part.wrote; })) {
-        JobStatusLine line;
-        line.headline = "Preview only";
-        line.detail = "No files have been written. Verification runs after each part is written.";
+        if (snapshot_.phase == SessionPhase::Planned) {
+            line.headline = "Preview only";
+            line.detail = "No files have been written.";
+        } else {
+            line.headline = "Nothing has been written yet";
+        }
         return line;
     }
     VerificationResult result;
