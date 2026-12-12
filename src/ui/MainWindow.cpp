@@ -885,6 +885,8 @@ private:
         if (controller_ && controller_->mergeVisible()) {
             const auto& merge = controller_->merge();
             ImGui::Text("Merge   |   %zu files", merge.inputs.size());
+        } else if (controller_ && !controller_->selected() && !controller_->jobRunning()) {
+            ImGui::TextUnformatted("Ready   |   Files are processed on this computer");
         } else if (controller_) {
             drawStatusLine();
         } else {
