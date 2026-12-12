@@ -334,5 +334,5 @@ set_target_properties(Monosect PROPERTIES WIN32_EXECUTABLE ON VERSION "${PROJECT
 
 foreach (asset IN ITEMS Monosect-icon-square.png Monosect-full-logo.png)
     add_custom_command(TARGET Monosect POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${asset}" "$<TARGET_FILE_DIR:Monosect>/${asset>")
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${asset}" "$<TARGET_FILE_DIR:Monosect>/${asset}")
 endforeach ()
