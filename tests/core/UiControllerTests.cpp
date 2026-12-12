@@ -372,7 +372,8 @@ MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     CHECK(controller.preview().has_value());
     CHECK(!controller.previewIsStale());
     CHECK(controller.snapshot().phase == SessionPhase::Planned);
-    CHECK(controller.snapshot().parts.size() == controller.preview()->segments.size());
+    CHECK(controller.snapshot().parts.empty());
+    CHECK(controller.snapshot().partsTotal == static_cast<int>(controller.preview()->segments.size()));
     CHECK(controller.snapshot().partsTotal > 0);
     CHECK(!controller.partLines().empty());
     CHECK_EQ(std::string("Preview only"), controller.verificationLine().headline);

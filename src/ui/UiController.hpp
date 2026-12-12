@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -246,7 +247,7 @@ public:
     /// constraint; on refusal the reason is kept in the snapshot.
     void previewPlan(const std::string& outputDirectory);
     void discardPreview();
-    [[nodiscard]] const std::optional<SplitPlan>& preview() const noexcept { return preview_; }
+    [[nodiscard]] const std::optional<SplitPlan>& preview() const noexcept { return snapshot_.plan; }
 
     // ---- running ---------------------------------------------------------------------
     /// Starts the job on a worker thread.  Refuses (and says why) when the source
@@ -387,7 +388,7 @@ private:
         enum class Kind { State, Log, Plan, Progress } kind = Kind::Log;
         JobState state = JobState::Idle;
         std::string text;
-        SplitPlan plan;
+        std::unique_ptr<SplitPlan> plan;
         int partIndex = 0;
         int partCount = 0;
         double fraction = 0.0;
@@ -420,7 +421,6 @@ private:
     std::string outputDirectory_;
     int ffmpegThreads_ = 0;
     bool lowPriority_ = false;
-    std::optional<SplitPlan> preview_;
     bool previewStale_ = false;
     SessionSnapshot snapshot_;
     SystemMonitor monitor_;
