@@ -496,18 +496,9 @@ void UiController::start(const std::string& outputDirectory) {
         return;
     }
 
-    reapFinishedWorker();
     cancelRequested_ = false;
     pauseRequested_ = false;
-    workerVerified_ = false;
-    workerWarnings_.clear();
-    workerCanceled_ = false;
-    {
-        std::lock_guard<std::mutex> lock(workerMutex_);
-        workerParts_.clear();
-        workerJobId_.clear();
-    }
-    snapshot_.parts.clear();
+    discardPreview();
     snapshot_.warnings.clear();
     snapshot_.verified = false;
     snapshot_.canceled = false;
@@ -524,35 +515,13 @@ void UiController::start(const std::string& outputDirectory) {
     jobStartSeconds_ = steadyNow();
 
     const JobRequest request = makeRequest();
-    workerResultPending_ = true;
-    workerFinished_ = false;
     worker_ = std::thread([this, request]() {
         const JobEvents events = makeEvents();
-        Result<JobOutcome> result = engine_.run(request, events);
-        {
-            std::lock_guard<std::mutex> lock(workerMutex_);
-            if (result.has_value()) {
-                workerParts_ = result.value().parts;
-                workerJobId_ = result.value().jobId;
-                workerVerified_ = result.value().succeeded && !result.value().parts.empty() &&
-                                  std::all_of(result.value().parts.begin(), result.value().parts.end(),
-                                              [](const SegmentOutcome& part) { return part.verified; });
-                workerCanceled_ = result.value().canceled;
-                workerWarnings_ = result.value().warnings;
-            }
-        }
-        std::lock_guard<std::mutex> lock(eventMutex_);
         PendingEvent event;
         event.kind = PendingEvent::Kind::State;
-        if (result.has_value()) {
-            event.state = result.value().finalState;
-            event.text = result.value().message;
-        } else {
-            event.state = JobState::Failed;
-            event.text = result.error().toString();
-        }
+        event.completion = std::make_unique<Result<JobOutcome>>(engine_.run(request, events));
+        std::lock_guard<std::mutex> lock(eventMutex_);
         events_.push_back(std::move(event));
-        workerFinished_ = true;
     });
 }
 
@@ -591,7 +560,6 @@ void UiController::requestResume() {
 }
 
 void UiController::poll() {
-    reapFinishedWorker();
     reapFinishedMergeWorker();
     std::deque<PendingEvent> drained;
     {
@@ -615,6 +583,28 @@ void UiController::poll() {
                 snapshot_.stage = event.stage;
                 break;
             case PendingEvent::Kind::State:
+                if (event.completion) {
+                    if (worker_.joinable()) { worker_.join(); }
+                    if (event.completion->has_value()) {
+                        auto& outcome = event.completion->value();
+                        event.state = outcome.finalState;
+                        event.text = std::move(outcome.message);
+                        snapshot_.parts = std::move(outcome.parts);
+                        snapshot_.jobId = std::move(outcome.jobId);
+                        snapshot_.warnings = std::move(outcome.warnings);
+                        snapshot_.canceled = outcome.canceled;
+                        snapshot_.verified = outcome.succeeded && !snapshot_.parts.empty();
+                        snapshot_.partsDone = 0;
+                        for (const auto& part : snapshot_.parts) {
+                            if (part.wrote) { ++snapshot_.partsDone; }
+                            if (part.committed) { snapshot_.bytesWritten += part.fileSizeBytes; }
+                            snapshot_.verified &= part.verified;
+                        }
+                    } else {
+                        event.state = JobState::Failed;
+                        event.text = event.completion->error().toString();
+                    }
+                }
                 snapshot_.jobState = event.state;
                 if (!event.text.empty()) {
                     snapshot_.statusDetail = event.text;
@@ -673,33 +663,6 @@ void UiController::poll() {
         }
     }
 
-    // Results arrive from the worker; copy them once the worker is done so the
-    // tables cannot show a half-written list.
-    if (workerResultPending_ && workerFinished_.load()) {
-        std::lock_guard<std::mutex> lock(workerMutex_);
-        if (!workerParts_.empty()) {
-            snapshot_.parts = workerParts_;
-            snapshot_.partsDone = static_cast<int>(
-                std::count_if(workerParts_.begin(), workerParts_.end(),
-                              [](const SegmentOutcome& part) { return part.wrote; }));
-            ByteCount written = 0;
-            for (const SegmentOutcome& part : workerParts_) {
-                if (part.committed) {
-                    written += part.fileSizeBytes;
-                }
-            }
-            snapshot_.bytesWritten = written;
-        }
-        if (!workerJobId_.empty()) {
-            snapshot_.jobId = workerJobId_;
-        }
-        snapshot_.verified = workerVerified_;
-        snapshot_.warnings = workerWarnings_;
-        if (workerCanceled_) {
-            snapshot_.canceled = true;
-        }
-        workerResultPending_ = false;
-    }
     if (jobStartSeconds_ > 0.0) {
         snapshot_.elapsedSeconds = steadyNow() - jobStartSeconds_;
         if (!jobRunning()) { jobStartSeconds_ = 0.0; }
@@ -711,16 +674,9 @@ void UiController::poll() {
     }
 }
 
-void UiController::reapFinishedWorker() {
-    if (worker_.joinable() && workerFinished_.load()) {
-        worker_.join();
-    }
-}
-
 void UiController::waitForJob() {
     if (worker_.joinable()) {
         worker_.join();
-        workerFinished_ = true;
     }
     poll();
 }
@@ -1020,7 +976,8 @@ void UiController::previewMerge(const std::string& outputDirectory, const std::s
     }
 
     MergeJobRequest request = makeMergeRequest();
-    const JobEvents events = makeEvents();
+    JobEvents events;
+    events.onLog = [this](const std::string& line) { pushLog(line); };
     const Result<MergePlan> plan = engine_.planMerge(request, events);
     if (!plan.has_value()) {
         // The refusal is shown as the plan's own problem rather than thrown away:
@@ -1074,7 +1031,6 @@ void UiController::startMerge() {
 
     mergeCancelRequested_ = false;
     mergeWorkerFinished_ = false;
-    mergeBusy_ = true;
     merge_.running = true;
     merge_.succeeded = false;
     merge_.verified = false;
@@ -1088,6 +1044,7 @@ void UiController::startMerge() {
     const MergeJobRequest request = makeMergeRequest();
     mergeWorker_ = std::thread([this, request, completed = merge_]() mutable {
         JobEvents events = makeEvents();
+        events.onState = {}; // Merge state belongs to the merge panel.
         events.shouldCancel = [this] { return mergeCancelRequested_.load(); };
         const Result<MergeOutcome> result = engine_.runMerge(request, events);
         {
@@ -1146,7 +1103,6 @@ void UiController::reapFinishedMergeWorker() {
     if (mergeResult_.has_value()) {
         merge_ = std::move(*mergeResult_);
         mergeResult_.reset();
-        mergeBusy_ = false;
     }
 }
 

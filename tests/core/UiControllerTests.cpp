@@ -839,6 +839,7 @@ struct FakeMergeEngine final : UiEngine {
         while (waitForCancel && events.shouldCancel && !events.shouldCancel()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
+        if (events.onState) { events.onState(JobState::Completed, "merged"); }
         lastInputs = request.inputs;
         MergeOutcome outcome;
         outcome.succeeded = true;
@@ -880,6 +881,8 @@ MONOSECT_TEST(running_merge_blocks_split_actions_and_input_mutations) {
     CHECK_EQ(std::string("joined.mp4"), controller.merge().outputName);
     controller.requestMergeCancel();
     controller.waitForMerge();
+    controller.poll();
+    CHECK(controller.snapshot().phase != SessionPhase::Completed);
 }
 
 MONOSECT_TEST(a_merge_needs_two_files_and_says_so_rather_than_asking_the_engine) {
