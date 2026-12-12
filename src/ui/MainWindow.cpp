@@ -405,9 +405,7 @@ public:
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
-        if (smokeTest) {
-            io.IniFilename = nullptr;
-        }
+        io.IniFilename = nullptr; // Do not litter the launch folder with imgui.ini.
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         applyTheme();
         float xscale = 1.0f;
@@ -489,14 +487,31 @@ public:
     }
 
     int run(bool smokeTest = false) {
-        while (glfwWindowShouldClose(window_) == 0) {
-            glfwPollEvents();
+        // Wake on input immediately. A bounded wait keeps worker progress and
+        // tooltips live without continuously redrawing an idle window.
+        bool first = true;
+        while (!glfwWindowShouldClose(window_)) {
+            const bool active = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
+            if (first || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput) {
+                glfwPollEvents();
+            } else {
+                glfwWaitEventsTimeout(active ? 0.05 : 0.2);
+            }
+            first = false;
+            if (glfwWindowShouldClose(window_)) { break; }
+            if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED)) {
+                if (controller_) { controller_->poll(); }
+                glfwWaitEventsTimeout(0.25);
+                continue;
+            }
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
-            pumpBootstrapLog();
-            createControllerIfReady();
+            if (!controller_) {
+                pumpBootstrapLog();
+                createControllerIfReady();
+            }
             if (controller_) {
                 controller_->poll();
                 if (showResources_) { sampleResources(); }
