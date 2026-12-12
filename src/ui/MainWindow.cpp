@@ -228,7 +228,7 @@ std::vector<std::string> openFileDialogMulti(const wchar_t* title, HWND owner) {
     info.lpstrFile = buffer.data();
     info.nMaxFile = static_cast<DWORD>(buffer.size());
     info.lpstrTitle = title;
-    info.lpstrFilter = L"Media files\0*.mkv;*.mp4;*.mov;*.m4v;*.ts;*.m2ts;*.webm;*.avi;*.flv;*.wmv;*.mpg;*.mpeg\0"
+    info.lpstrFilter = L"Media files\0*.mkv;*.mp4;*.mov;*.m4v;*.ts;*.m2ts;*.webm;*.avi;*.flv;*.wmv;*.mpg;*.mpeg;*.m4a;*.mp3;*.opus;*.ogg;*.wav;*.flac;*.aac\0"
                        L"All files\0*.*\0";
     info.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR;
     const BOOL ok = GetOpenFileNameW(&info);
@@ -236,26 +236,12 @@ std::vector<std::string> openFileDialogMulti(const wchar_t* title, HWND owner) {
     if (!ok) {
         return paths;
     }
-    // Multi-select returns "folder\0name1\0name2\0\0" or a single full path.
-    const wchar_t* cursor = buffer.data();
-    const std::wstring first(cursor);
-    cursor += first.size() + 1;
-    if (*cursor == L'\0') {
-        const int length = static_cast<int>(first.size());
-        const int utf8 = WideCharToMultiByte(CP_UTF8, 0, first.c_str(), length, nullptr, 0, nullptr, nullptr);
-        std::string path(static_cast<std::size_t>(utf8), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, first.c_str(), length, path.data(), utf8, nullptr, nullptr);
-        paths.push_back(std::move(path));
-        return paths;
-    }
-    while (*cursor != L'\0') {
+    const std::wstring first(buffer.data());
+    const wchar_t* cursor = buffer.data() + first.size() + 1;
+    if (!*cursor) { return {utf8FromWide(first)}; }
+    while (*cursor) {
         const std::wstring name(cursor);
-        std::wstring full = first + L"\\" + name;
-        const int length = static_cast<int>(full.size());
-        const int utf8 = WideCharToMultiByte(CP_UTF8, 0, full.c_str(), length, nullptr, 0, nullptr, nullptr);
-        std::string path(static_cast<std::size_t>(utf8), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, full.c_str(), length, path.data(), utf8, nullptr, nullptr);
-        paths.push_back(std::move(path));
+        paths.push_back(utf8FromWide(first + L"\\" + name));
         cursor += name.size() + 1;
     }
     return paths;
