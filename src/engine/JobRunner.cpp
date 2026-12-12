@@ -77,10 +77,10 @@ Result<SplitPlan> JobRunner::planOnly(const JobRequest& request, const JobEvents
         sourceValid_ = false;
         return failure<SplitPlan>(snapshot.error());
     }
-    source_ = snapshot.value();
+    source_ = std::move(snapshot.value());
     sourceValid_ = true;
 
-    const ConstraintReport report = validateConstraint(request.constraint, snapshot.value().container);
+    const ConstraintReport report = validateConstraint(request.constraint, source_.container);
     if (!report.valid) {
         std::string message = "This split cannot be planned:";
         std::string remedy;
@@ -94,14 +94,14 @@ Result<SplitPlan> JobRunner::planOnly(const JobRequest& request, const JobEvents
             }
         }
         return Error{ErrorCode::ConstraintInvalid, std::move(message),
-                     describeConstraint(request.constraint) + "; " + snapshot.value().container.describe(), remedy};
+                     describeConstraint(request.constraint) + "; " + source_.container.describe(), remedy};
     }
 
     SizeModel sizeModel;
-    sizeModel.seedFromSource(snapshot.value().container.formatNames, snapshot.value().container.fileSize,
-                             snapshot.value().packets.totalPayloadBytes());
+    sizeModel.seedFromSource(source_.container.formatNames, source_.container.fileSize,
+                             source_.packets.totalPayloadBytes());
 
-    SplitPlanner planner(snapshot.value().container, snapshot.value().packets, request.constraint, request.naming,
+    SplitPlanner planner(source_.container, source_.packets, request.constraint, request.naming,
                          sizeModel, request.plannerSettings);
     auto plan = planner.plan(request.outputDirectory);
     if (!plan.has_value()) {
@@ -125,7 +125,7 @@ Result<SplitPlan> JobRunner::planOnly(const JobRequest& request, const JobEvents
             plan.value().warnings.push_back(issue.message);
         }
     }
-    for (const std::string& warning : snapshot.value().container.warnings) {
+    for (const std::string& warning : source_.container.warnings) {
         plan.value().warnings.push_back(warning);
     }
     if (planner.stats().candidateEvaluations > 0) {
@@ -819,8 +819,8 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
         setState(JobState::Failed, outcome.message);
         return outcome;
     }
-    SplitPlan plan = planResult.value();
-    outcome.plan = plan;
+    SplitPlan& plan = outcome.plan;
+    plan = std::move(planResult.value());
     outcome.warnings = plan.warnings;
     for (const std::string& warning : plan.warnings) {
         log("warning: " + warning);
@@ -1066,7 +1066,6 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                                         partOutcome = renderedRetry.value().outcome;
                                         plan = std::move(remaining.value());
                                         segment = plan.segments[index];
-                                        outcome.plan = plan;
                                         if (events.onPlanReady) {
                                             events.onPlanReady(plan);
                                         }
@@ -1216,8 +1215,7 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
             }
             log("part " + std::to_string(segment.index) + ": the next attempt ends at " +
                 formatDuration(corrected.endSeconds) + " instead of " + formatDuration(segment.endSeconds));
-            plan = replanned.value();
-            outcome.plan = plan;
+            plan = std::move(replanned.value());
             if (events.onPlanReady) {
                 events.onPlanReady(plan);
             }
@@ -1230,7 +1228,6 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
         std::chrono::duration<double>(std::chrono::steady_clock::now() - executionStart).count();
 
     // Sequence-level check: coverage, completeness and the sum of the durations.
-    outcome.plan = plan;
     {
         auto sequence = verifier.verifySequence(plan, measurements);
         if (sequence.has_value()) {
