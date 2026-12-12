@@ -74,58 +74,39 @@ ImVec4 toneColor(StatusTone tone) {
 
 void applyTheme() {
     ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 3.0f;
-    style.TabRounding = 4.0f;
-    style.ScrollbarRounding = 6.0f;
-    style.PopupRounding = 4.0f;
-    style.ChildRounding = 4.0f;
-    style.WindowPadding = ImVec2(12.0f, 12.0f);
-    style.FramePadding = ImVec2(8.0f, 5.0f);
-    style.ItemSpacing = ImVec2(8.0f, 6.0f);
-    style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
-    style.ScrollbarSize = 14.0f;
-    style.GrabMinSize = 12.0f;
-    style.WindowBorderSize = 1.0f;
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.90f, 1.0f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.50f, 0.50f, 1.0f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.10f, 0.10f, 0.10f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.09f, 0.09f, 0.09f, 0.96f);
-    c[ImGuiCol_Border] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.15f, 0.15f, 0.15f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.20f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.25f, 0.25f, 0.25f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.07f, 0.07f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.13f, 0.13f, 0.13f, 1.0f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.07f, 0.07f, 0.07f, 1.0f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.07f, 0.07f, 0.6f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.26f, 0.26f, 0.26f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.34f, 0.34f, 0.34f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.30f, 0.30f, 1.0f, 1.0f);
-    c[ImGuiCol_Separator] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_Tab] = ImVec4(0.14f, 0.14f, 0.14f, 1.0f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.30f, 0.30f, 0.30f, 0.80f);
-    c[ImGuiCol_PlotLines] = ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
-    c[ImGuiCol_PlotHistogram] = ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
-    c[ImGuiCol_TableHeaderBg] = ImVec4(0.13f, 0.13f, 0.13f, 1.0f);
-    c[ImGuiCol_TableBorderStrong] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_TableBorderLight] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
+    auto& style = ImGui::GetStyle();
+    style.WindowRounding = style.ChildRounding = style.PopupRounding = 8;
+    style.GrabRounding = style.FrameRounding = 5;
+    style.WindowPadding = {16, 14};
+    style.FramePadding = {10, 7};
+    style.ItemSpacing = {9, 8};
+    style.CellPadding = {7, 5};
+    style.ScrollbarSize = 12;
+    auto* c = style.Colors;
+    c[ImGuiCol_Text] = {0.93f, 0.95f, 0.98f, 1};
+    c[ImGuiCol_TextDisabled] = {0.64f, 0.70f, 0.78f, 1};
+    c[ImGuiCol_WindowBg] = {0.053f, 0.070f, 0.094f, 1};
+    c[ImGuiCol_ChildBg] = {0.078f, 0.098f, 0.13f, 1};
+    c[ImGuiCol_MenuBarBg] = c[ImGuiCol_WindowBg];
+    c[ImGuiCol_PopupBg] = {0.10f, 0.125f, 0.16f, 1};
+    c[ImGuiCol_Border] = c[ImGuiCol_Separator] = {0.19f, 0.235f, 0.29f, 1};
+    c[ImGuiCol_FrameBg] = c[ImGuiCol_TableHeaderBg] = {0.13f, 0.165f, 0.215f, 1};
+    c[ImGuiCol_Button] = {0.17f, 0.22f, 0.29f, 1};
+    c[ImGuiCol_ButtonHovered] = c[ImGuiCol_FrameBgHovered] = {0.23f, 0.32f, 0.43f, 1};
+    c[ImGuiCol_ButtonActive] = c[ImGuiCol_Header] = {0.15f, 0.31f, 0.47f, 1};
+    c[ImGuiCol_CheckMark] = c[ImGuiCol_PlotHistogram] = {0.38f, 0.76f, 1, 1};
 }
 
-/// A "(?)" that opens the help topic describing this control.  The tooltip is the
-/// topic's one-line summary; clicking it opens the topic in the help window.
-/// Draws the "(?)" that belongs to a control.  The tooltip is the help topic's
-/// one-line summary and clicking it opens the topic, so every control that has a
-/// rule behind it can explain the rule in the same words the help window uses.
+bool primaryButton(const char* label, ImVec2 size = {}) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.02f, 0.08f, 0.13f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.42f, 0.77f, 1, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.58f, 0.84f, 1, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.33f, 0.68f, 0.94f, 1));
+    const bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+    return clicked;
+}
+
 void helpMarker(const HelpTopic* topic, const std::function<void(HelpTopicId)>& open) {
     if (topic == nullptr) {
         return;
@@ -380,7 +361,14 @@ public:
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
         const std::string title = "MonoSect " + version_;
-        window_ = glfwCreateWindow(1500, 900, title.c_str(), nullptr, nullptr);
+        int width = 1280, height = 850;
+        if (auto* monitor = glfwGetPrimaryMonitor()) {
+            int w, h;
+            glfwGetMonitorWorkarea(monitor, nullptr, nullptr, &w, &h);
+            width = std::clamp(w - 80, 460, width);
+            height = std::clamp(h - 96, 400, height);
+        }
+        window_ = glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr);
         if (window_ == nullptr) {
             return false;
         }
@@ -397,24 +385,11 @@ public:
         float xscale = 1.0f;
         float yscale = 1.0f;
         glfwGetWindowContentScale(window_, &xscale, &yscale);
-        // The glyph ranges are the point of this call being written out rather than
-        // left at AddFontFromFileTTF's default.
-        //
-        // The default is GetGlyphRangesDefault(): Basic Latin plus Latin Supplement.  This
-        // product's whole reason for a core/Utf8Path.hpp is that it handles filenames in
-        // any language - and the end-to-end suite proves it on filenames like
-        // "video été ???.mp4" - yet the font had no glyphs for a Cyrillic or Greek
-        // letter, so such a filename was displayed as "???" in the results table and the
-        // job history.  The tool was correct and the display was lying about it.
-        //
-        // Latin, Latin-1 Supplement, Latin Extended-A and Cyrillic, built explicitly.
-        // CJK is not included: it would multiply the atlas size by an order of magnitude
-        // for filenames that are rare here, and a missing glyph is a visible "?" rather
-        // than a crash or a wrong path.
+        // Keep the atlas small, with Greek and Cyrillic coverage for filenames.
         static ImWchar glyphRanges[] = {
             0x0020, 0x00FF,   // Basic Latin + Latin-1 Supplement
             0x0100, 0x017F,   // Latin Extended-A
-            0x0400, 0x04FF,   // Cyrillic
+            0x0370, 0x04FF,   // Greek and Cyrillic
             0x2010, 0x2027,   // dashes and quotes used in filenames
             0,
         };
@@ -802,7 +777,7 @@ private:
 
     void drawDockspace() {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
-        const float statusBarHeight = ImGui::GetFrameHeightWithSpacing() + 8.0f;
+        const float statusBarHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().WindowPadding.y;
         ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x, viewport->WorkPos.y));
         ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, viewport->WorkSize.y - statusBarHeight));
         ImGui::Begin("##workspace", nullptr,
@@ -870,7 +845,7 @@ private:
 
     void drawStatusBar() {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
-        const float height = ImGui::GetFrameHeightWithSpacing() + 8.0f;
+        const float height = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().WindowPadding.y;
         ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x, viewport->WorkPos.y + viewport->WorkSize.y - height));
         ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, height));
         ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -1111,15 +1086,12 @@ private:
         drawLogo();
         ImGui::SetCursorPosX(x);
         const ImVec2 size(width, font * 2.7f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.34f, 0.59f, 1.0f));
-        const bool open = ImGui::Button("Choose a file to split", size);
-        ImGui::PopStyleColor();
-        if (open) { chooseFiles(); }
+        if (primaryButton("Choose a file to split", size)) { chooseFiles(); }
         ImGui::SetCursorPosX(x);
         drawMergeButton(size);
         const char* hint = "Drop a file to split it or press Ctrl+O";
         ImGui::SetCursorPosX(x + std::max(0.0f, (width - ImGui::CalcTextSize(hint).x) * 0.5f));
-        ImGui::TextDisabled("%s", hint);
+        ImGui::TextWrapped("%s", hint);
     }
 
     void drawRunPanel() {
@@ -1144,7 +1116,7 @@ private:
                 controller_->previewPlanAsync(controller_->outputDirectory());
             }
             ImGui::SameLine();
-            if (ImGui::Button("Start split", ImVec2(buttonWidth, 0))) {
+            if (primaryButton("Start split", ImVec2(buttonWidth, 0))) {
                 controller_->start(controller_->outputDirectory());
             }
             ImGui::EndDisabled();
@@ -1545,7 +1517,7 @@ private:
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!merge.planned);
-            if (ImGui::Button("Join the files")) {
+            if (primaryButton("Join files")) {
                 controller_->startMerge();
             }
             ImGui::EndDisabled();
