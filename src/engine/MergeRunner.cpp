@@ -394,22 +394,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         outcome.findings.push_back("The merged file's streams differ from the inputs': " + difference);
     }
 
-    std::vector<PacketIndex> inputPackets;
-    if (passed) {
-        for (const std::string& input : request.inputs) {
-            auto index = prober_.packetIndex(input, events.shouldCancel);
-            if (!index.has_value()) {
-                passed = false;
-                outcome.findings.push_back("The packets of " + input + " could not be read: " +
-                                           index.error().message);
-                break;
-            }
-            inputPackets.push_back(std::move(index.value()));
-        }
-    }
-
     PacketIndex mergedPackets;
-    bool mergedPacketsKnown = false;
     if (passed) {
         auto index = prober_.packetIndex(temporaryPath, events.shouldCancel);
         if (!index.has_value()) {
@@ -417,75 +402,57 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
             outcome.findings.push_back("The merged file's packets could not be read: " + index.error().message);
         } else {
             mergedPackets = std::move(index.value());
-            mergedPacketsKnown = true;
         }
     }
+    prober_.forget(temporaryPath);
 
+    // Compare in input order, retaining only the merged index and the current
+    // input. Each stream has its own cursor because packet interleaving can vary.
+    bool packetCheckCanceled = false;
     if (passed) {
-        std::map<int, std::int64_t> expectedCount;
-        std::map<int, std::int64_t> expectedPayload;
-        for (const PacketIndex& index : inputPackets) {
-            for (const StreamPacketTrack& track : index.tracks()) {
-                expectedCount[track.streamIndex()] += static_cast<std::int64_t>(track.size());
-                expectedPayload[track.streamIndex()] += track.totalPayloadBytes();
-            }
-        }
-        for (const StreamPacketTrack& track : mergedPackets.tracks()) {
-            const auto count = expectedCount.find(track.streamIndex());
-            if (count == expectedCount.end()) {
-                passed = false;
-                outcome.findings.push_back("The merged file has stream " +
-                                           std::to_string(track.streamIndex()) + ", which none of the inputs had.");
-                continue;
-            }
-            if (static_cast<std::int64_t>(track.size()) != count->second) {
-                passed = false;
-                outcome.findings.push_back("Stream " + std::to_string(track.streamIndex()) + " has " +
-                                           std::to_string(track.size()) +
-                                           " packet(s) in the merged file but " + std::to_string(count->second) +
-                                           " in the inputs together.");
-            }
-            expectedCount.erase(count);
-        }
-        for (const auto& missing : expectedCount) {
-            passed = false;
-            outcome.findings.push_back("Stream " + std::to_string(missing.first) +
-                                       " from the inputs is missing in the merged file.");
-        }
-        if (passed) {
-            log("packet counts match: every packet of every input is present in the merged file");
-        }
-    }
-
-    // Packet-by-packet payload comparison: exact, except that the first packet of
-    // each input after the first may carry additional parameter-set NAL units.
-    std::int64_t packetsCompared = 0;
-    std::int64_t extendedPackets = 0;
-    std::int64_t extendedBytes = 0;
-    if (passed && mergedPacketsKnown) {
+        std::map<int, std::size_t> positions;
+        std::int64_t packetsCompared = 0;
+        std::int64_t extendedPackets = 0;
+        std::int64_t extendedBytes = 0;
         PacketReader mergedFile(temporaryPath);
         std::string expectedBytes;
         std::string actualBytes;
-        for (const StreamPacketTrack& mergedTrack : mergedPackets.tracks()) {
-            if (!passed) {
+        for (const std::string& input : request.inputs) {
+            auto index = prober_.packetIndex(input, events.shouldCancel);
+            prober_.forget(input);
+            if (!index.has_value()) {
+                passed = false;
+                packetCheckCanceled = index.error().code == ErrorCode::ProcessCanceled;
+                outcome.findings.push_back("The packets of " + input + " could not be read: " +
+                                           index.error().message);
                 break;
             }
-            std::size_t mergedPosition = 0;
-            for (std::size_t inputIndex = 0; inputIndex < inputPackets.size() && passed; ++inputIndex) {
-                const StreamPacketTrack* track = inputPackets[inputIndex].track(mergedTrack.streamIndex());
-                if (track == nullptr) {
-                    continue;
+            PacketReader inputFile(input);
+            for (const StreamPacketTrack& track : index.value().tracks()) {
+                if (!passed) {
+                    break;
                 }
-                PacketReader inputFile(request.inputs[inputIndex]);
-                for (std::size_t i = 0; i < track->packets().size() && passed; ++i) {
-                    if (mergedPosition >= mergedTrack.packets().size()) {
+                const StreamPacketTrack* mergedTrack = mergedPackets.track(track.streamIndex());
+                if (mergedTrack == nullptr) {
+                    passed = false;
+                    outcome.findings.push_back("Stream " + std::to_string(track.streamIndex()) +
+                                               " from the inputs is missing in the merged file.");
+                    break;
+                }
+                auto& position = positions[track.streamIndex()];
+                if (track.size() > mergedTrack->size() - position) {
+                    passed = false;
+                    outcome.findings.push_back("The merged file ends before the inputs' packets do.");
+                    break;
+                }
+                for (std::size_t i = 0; i < track.size(); ++i) {
+                    if (i % 256 == 0 && canceled()) {
+                        packetCheckCanceled = true;
                         passed = false;
-                        outcome.findings.push_back("The merged file ends before the inputs' packets do.");
                         break;
                     }
-                    const PacketRecord& expectedPacket = track->packets()[i];
-                    const PacketRecord& actualPacket = mergedTrack.packets()[mergedPosition];
-                    ++mergedPosition;
+                    const PacketRecord& expectedPacket = track.packets()[i];
+                    const PacketRecord& actualPacket = mergedTrack->packets()[position++];
                     if (expectedPacket.filePosition < 0 || actualPacket.filePosition < 0) {
                         continue;   // no byte offsets in the container: the count check is all that is possible
                     }
@@ -499,28 +466,36 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     if (expectedBytes == actualBytes) {
                         continue;
                     }
-                    const bool firstOfInput = i == 0;
-                    if (!firstOfInput || !packetDiffersOnlyByParameterSets(actualBytes, expectedBytes)) {
+                    if (i != 0 || !packetDiffersOnlyByParameterSets(actualBytes, expectedBytes)) {
                         passed = false;
-                        outcome.findings.push_back("A packet of stream " +
-                                                   std::to_string(mergedTrack.streamIndex()) +
+                        outcome.findings.push_back("A packet of stream " + std::to_string(track.streamIndex()) +
                                                    " differs from the input's packet (" +
                                                    std::to_string(actualBytes.size()) + " against " +
                                                    std::to_string(expectedBytes.size()) + " bytes).");
-                        continue;
+                        break;
                     }
                     ++extendedPackets;
                     extendedBytes += static_cast<std::int64_t>(actualBytes.size()) -
                                      static_cast<std::int64_t>(expectedBytes.size());
                 }
             }
-            if (mergedPosition != mergedTrack.packets().size() && passed) {
+            if (!passed) {
+                break;
+            }
+        }
+        for (const auto& track : mergedPackets.tracks()) {
+            if (!passed) {
+                break;
+            }
+            const auto position = positions.find(track.streamIndex());
+            if (position == positions.end() || position->second != track.size()) {
                 passed = false;
                 outcome.findings.push_back("The merged file has more packets of stream " +
-                                           std::to_string(mergedTrack.streamIndex()) + " than the inputs together.");
+                                           std::to_string(track.streamIndex()) + " than the inputs together.");
             }
         }
         if (passed) {
+            log("packet counts match: every packet of every input is present in the merged file");
             log("compared " + std::to_string(packetsCompared) + " packet(s) byte for byte");
         }
         if (passed && extendedPackets > 0) {
@@ -531,8 +506,11 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         }
     }
 
+    // Close the packet readers before removing the temporary file on Windows.
+    if (packetCheckCanceled || canceled()) { return discardCancelled(); }
+
     // Duration: the sum of the parts, within one packet per junction.
-    if (passed && outcome.plan.expectedDurationKnown && measured.durationKnown && mergedPacketsKnown) {
+    if (passed && outcome.plan.expectedDurationKnown && measured.durationKnown) {
         Rational tolerance{1, 25};
         for (const StreamPacketTrack& track : mergedPackets.tracks()) {
             const Rational timebase = track.timebase();
@@ -569,28 +547,24 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         }
     }
 
+    mergedPackets = {};
+
     // Decoded video frames: the merged file must decode to exactly the frames of
     // the inputs, in order.  Audio is not compared this way on purpose: AAC and
     // other lossy audio decoders are stateful, so decoding a part on its own and
     // decoding it after the previous part give slightly different samples near a
     // junction even though the encoded packets are identical.  The packet checks
     // above already prove the encoded audio is present unchanged.
-    if (passed && request.verification.decodeCheck && mergedPacketsKnown) {
-        for (const StreamPacketTrack& mergedTrack : mergedPackets.tracks()) {
+    if (passed && request.verification.decodeCheck) {
+        for (const StreamSignature& signature : measured.signatures) {
             if (!passed) {
                 break;
             }
-            const StreamSignature* signature = nullptr;
-            for (const StreamSignature& candidate : measured.signatures) {
-                if (candidate.index == mergedTrack.streamIndex()) {
-                    signature = &candidate;
-                }
-            }
-            if (signature == nullptr || signature->kind != StreamKind::Video) {
+            if (signature.kind != StreamKind::Video) {
                 continue;
             }
             std::vector<std::string> mergedFrames;
-            if (!frameHashes(temporaryPath, mergedTrack.streamIndex(), &mergedFrames)) {
+            if (!frameHashes(temporaryPath, signature.index, &mergedFrames)) {
                 passed = false;
                 outcome.findings.push_back("The merged video stream could not be decoded for the frame check.");
                 break;
@@ -598,7 +572,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
             std::vector<std::string> inputFrames;
             for (const std::string& input : request.inputs) {
                 std::vector<std::string> frames;
-                if (!frameHashes(input, mergedTrack.streamIndex(), &frames)) {
+                if (!frameHashes(input, signature.index, &frames)) {
                     passed = false;
                     outcome.findings.push_back("The video stream of " + input + " could not be decoded for the "
                                                "frame check.");

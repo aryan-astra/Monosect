@@ -294,3 +294,39 @@ MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
     CHECK(std::filesystem::exists(output));
     CHECK_EQ(9, probe.stats().packetProbes);
 }
+
+MONOSECT_TEST(merge_verification_tracks_each_stream_across_interleaved_inputs) {
+    TemporaryPart part;
+    std::ofstream(part.file) << "ab";
+    const auto second = part.directory / "second.wav";
+    std::ofstream(second) << "cd";
+    VerificationRunner runner;
+    runner.containerJson = R"({"streams":[
+        {"index":0,"codec_type":"audio","codec_name":"aac","time_base":"1/48000"},
+        {"index":7,"codec_type":"audio","codec_name":"aac","time_base":"1/48000"}]})";
+    runner.packetJson = R"({"packets":[
+        {"stream_index":0,"pts":0,"size":1,"pos":0},
+        {"stream_index":7,"pts":0,"size":1,"pos":1}]})";
+    runner.mergedBytes = "acbd";
+    FFprobeService probe(runner, "ffprobe");
+    MergeRunner merge(probe, runner, "ffmpeg");
+    MergeJobRequest request;
+    request.inputs = {part.file.string(), second.string()};
+    request.outputDirectory = part.directory.string();
+    request.outputFileName = "joined.wav";
+    request.recordHistory = false;
+    const std::string rows = R"({"packets":[
+        {"stream_index":0,"pts":0,"size":1,"pos":0},
+        {"stream_index":0,"pts":1,"size":1,"pos":1},
+        {"stream_index":7,"pts":0,"size":1,"pos":2})";
+    runner.mergedPacketJson = rows + "]}";
+    const auto missing = merge.run(request, {});
+    CHECK(!missing && missing.error().code == ErrorCode::VerificationFailed);
+    const std::string complete = rows + R"(,{"stream_index":7,"pts":1,"size":1,"pos":3})";
+    runner.mergedPacketJson = complete + R"(,{"stream_index":7,"pts":2,"size":1}]})";
+    const auto extra = merge.run(request, {});
+    CHECK(!extra && extra.error().code == ErrorCode::VerificationFailed);
+    runner.mergedPacketJson = complete + "]}";
+    const auto correct = merge.run(request, {});
+    CHECK(correct && correct.value().verified && correct.value().succeeded);
+}
