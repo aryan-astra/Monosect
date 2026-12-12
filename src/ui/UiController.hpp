@@ -78,7 +78,7 @@ public:
     virtual ~UiEngine();
     /// The engine owns the packet index. Only the refined model is needed for display.
     virtual Result<MediaModel> probe(const std::string& path, const CancelCheck& shouldCancel) = 0;
-    /// Plan without writing.  Runs on the calling thread.
+    /// Plan without writing. Called on the controller worker.
     virtual Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) = 0;
     /// Execute.  Runs on the worker thread the controller starts.
     virtual Result<JobOutcome> run(const JobRequest& request, const JobEvents& events) = 0;
@@ -233,7 +233,7 @@ public:
     // ---- planning --------------------------------------------------------------------
     /// Plans and stores the preview.  Requires a probed source and a valid
     /// constraint; on refusal the reason is kept in the snapshot.
-    void previewPlan(const std::string& outputDirectory);
+    void previewPlanAsync(const std::string& outputDirectory);
     void discardPreview();
     [[nodiscard]] const std::optional<SplitPlan>& preview() const noexcept { return snapshot_.plan; }
 
@@ -248,9 +248,11 @@ public:
     void poll();
     /// Keep input locked until the UI consumes the final result.
     [[nodiscard]] bool jobRunning() const noexcept {
-        return operation_ == Operation::Probe || operation_ == Operation::Split;
+        return operation_ == Operation::Probe || operation_ == Operation::SplitPreview || operation_ == Operation::Split;
     }
-    [[nodiscard]] bool preparing() const noexcept { return operation_ == Operation::Probe; }
+    [[nodiscard]] bool preparing() const noexcept {
+        return operation_ == Operation::Probe || operation_ == Operation::SplitPreview;
+    }
     /// Waits for the worker to finish.  Used when the window closes and by tests.
     void waitForJob();
 
@@ -370,7 +372,8 @@ public:
     [[nodiscard]] JobStatusLine verificationLine() const;
 
 private:
-    enum class Operation { Idle, Probe, Split, Merge };
+    enum class Operation { Idle, Probe, SplitPreview, Split, Merge };
+    void finishPreview(Result<SplitPlan> planned);
     void resetSplit();
     void finishProbe(Result<MediaModel> result);
     template<class Work, class T>
