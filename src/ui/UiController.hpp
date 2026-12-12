@@ -175,6 +175,9 @@ struct SessionSnapshot {
     ByteCount bytesWritten = 0;
     std::string stage;
     std::optional<SplitPlan> plan;
+    std::string planSummary;
+    std::vector<std::string> planNotes;
+    void setPlan(SplitPlan value);
     std::vector<SegmentOutcome> parts;
     std::vector<std::string> log;
     std::vector<std::string> warnings;

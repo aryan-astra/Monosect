@@ -167,9 +167,6 @@ std::vector<std::string> UiModel::planCaveats(const SplitPlan& plan) {
                               "asked for it - " + segment.startBoundary.explanation);
         }
     }
-    for (const std::string& warning : plan.warnings) {
-        caveats.push_back(warning);
-    }
     return caveats;
 }
 

@@ -404,6 +404,13 @@ void UiController::previewPlanAsync(const std::string& outputDirectory) {
     }, &UiController::finishPreview);
 }
 
+void SessionSnapshot::setPlan(SplitPlan value) {
+    plan = std::move(value);
+    partsTotal = static_cast<int>(plan->segments.size());
+    planSummary = UiModel::planSummary(*plan);
+    planNotes = UiModel::planCaveats(*plan);
+}
+
 void UiController::finishPreview(Result<SplitPlan> planned) {
     if (cancelRequested_) {
         previewStale_ = false;
@@ -424,8 +431,7 @@ void UiController::finishPreview(Result<SplitPlan> planned) {
         pushLog("planning failed: " + planned.error().toString());
         return;
     }
-    snapshot_.plan = std::move(planned.value());
-    snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
+    snapshot_.setPlan(std::move(planned.value()));
     if (!snapshot_.plan->planned) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
@@ -437,12 +443,14 @@ void UiController::finishPreview(Result<SplitPlan> planned) {
     snapshot_.jobState = JobState::Planned;
     snapshot_.tone = StatusTone::Neutral;
     snapshot_.statusHeadline = std::to_string(snapshot_.partsTotal) + (snapshot_.partsTotal == 1 ? " part planned" : " parts planned");
-    snapshot_.statusDetail = UiModel::planSummary(*snapshot_.plan);
+    snapshot_.statusDetail = snapshot_.planSummary;
 }
 
 void UiController::discardPreview() {
     previewStale_ = false;
     snapshot_.plan.reset();
+    snapshot_.planNotes.clear();
+    snapshot_.planSummary.clear();
     snapshot_.parts.clear();
     snapshot_.partsTotal = 0;
     if (snapshot_.phase == SessionPhase::Planned) {
@@ -473,9 +481,8 @@ JobEvents UiController::makeEvents() {
     };
     events.onPlanReady = [this](const SplitPlan& plan) {
         post([this, plan = SplitPlan(plan)]() mutable {
-            snapshot_.plan = std::move(plan);
+            snapshot_.setPlan(std::move(plan));
             previewStale_ = false;
-            snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
         });
     };
     events.onProgress = [this](int index, int total, double fraction, const std::string& stage) {

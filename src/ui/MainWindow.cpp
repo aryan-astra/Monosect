@@ -1236,18 +1236,28 @@ private:
     void drawPlanPanel() {
         ImGui::SeparatorText("Plan");
         const auto& plan = controller_->preview();
-        ImGui::TextWrapped("%s", UiModel::planSummary(plan.value()).c_str());
+        const auto& state = controller_->snapshot();
+        ImGui::TextWrapped("%s", state.planSummary.c_str());
         if (controller_->previewIsStale()) {
             ImGui::TextColored(toneColor(StatusTone::Warning),
                                "These limits changed after this plan was made. Plan again before starting.");
         }
-        const std::vector<std::string> caveats = UiModel::planCaveats(plan.value());
-        if (!caveats.empty()) {
-            ImGui::TextColored(toneColor(StatusTone::Warning), "What this plan does not do:");
-            for (const std::string& caveat : caveats) {
-                ImGui::Bullet();
-                ImGui::TextWrapped("%s", caveat.c_str());
+        if (!state.planNotes.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
+            const bool open = ImGui::TreeNodeEx("Cut and encoding notes", state.planNotes.size() <= 3
+                                                     ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None,
+                                                "Cut and encoding notes (%zu)", state.planNotes.size());
+            ImGui::PopStyleColor();
+            if (open) {
+                for (const auto& note : state.planNotes) {
+                    ImGui::Bullet();
+                    ImGui::TextWrapped("%s", note.c_str());
+                }
+                ImGui::TreePop();
             }
+        }
+        for (const auto& warning : plan->warnings) {
+            ImGui::TextWrapped("%s", warning.c_str());
         }
         if (plan->segments.empty()) { return; }
         drawPartTable("##parts", plan->segments,
@@ -2027,7 +2037,9 @@ private:
             for (const auto& warning : media->warnings) { ImGui::TextWrapped("%s", warning.c_str()); }
             if (const auto& plan = controller_->preview(); plan && !controller_->previewIsStale()) {
                 ImGui::SeparatorText("Boundaries");
-                ImGui::TextWrapped("%s", UiModel::planSummary(*plan).c_str());
+                if (!controller_->snapshot().parts.empty()) {
+                    ImGui::TextWrapped("%s", controller_->snapshot().planSummary.c_str());
+                }
                 if (ImGui::Button("Copy plan as JSON")) { ImGui::SetClipboardText(plan->toJson().c_str()); }
                 if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Includes local paths and stream details."); }
             }
