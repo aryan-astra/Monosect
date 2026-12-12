@@ -952,6 +952,7 @@ struct FakeMergeEngine final : UiEngine {
         MergePlan plan;
         plan.planned = true;
         plan.containerFormat = "mp4";
+        plan.warnings.emplace_back("preview warning");
         return plan;
     }
 
@@ -970,6 +971,9 @@ struct FakeMergeEngine final : UiEngine {
         outcome.duration = Rational{10, 1};
         outcome.durationMeasured = true;
         outcome.message = "joined 2 file(s)";
+        outcome.jobId = "test-merge";
+        outcome.warnings.emplace_back("output warning");
+        outcome.findings.emplace_back("streams matched");
         return outcome;
     }
 
@@ -980,6 +984,23 @@ struct FakeMergeEngine final : UiEngine {
     int runCalls = 0;
     std::vector<std::string> lastInputs;
 };
+
+void checkMergeInvalidated(const MergeSession& merge) {
+    CHECK(!merge.planned);
+    CHECK(merge.planSummary.empty());
+    CHECK(merge.planProblem.empty());
+    CHECK(!merge.succeeded);
+    CHECK(!merge.canceled);
+    CHECK(!merge.verified);
+    CHECK(merge.message.empty());
+    CHECK(merge.path.empty());
+    CHECK(merge.jobId.empty());
+    CHECK_EQ(0, merge.fileSizeBytes);
+    CHECK(!merge.durationKnown);
+    CHECK(merge.duration.isZero());
+    CHECK(merge.findings.empty());
+    CHECK(merge.warnings.empty());
+}
 
 } // namespace
 
@@ -1108,6 +1129,48 @@ MONOSECT_TEST(a_merge_that_cannot_be_planned_shows_the_actual_reason) {
     CHECK(!controller.merge().planned);
     CHECK(controller.merge().planProblem.find("hevc") != std::string::npos);
     CHECK(controller.merge().planProblem.find("h264") != std::string::npos);
+
+    controller.removeMergeInput(0);
+    CHECK(controller.merge().planProblem.empty());
+}
+
+MONOSECT_TEST(editing_merge_inputs_clears_the_previous_preview_and_output) {
+    FakeMergeEngine engine;
+    UiController controller(engine);
+    controller.showMerge();
+    controller.addMergeInput("first.mp4");
+    controller.addMergeInput("second.mp4");
+    const auto runMerge = [&] {
+        controller.previewMergeAsync("out", "joined.mp4");
+        controller.waitForMerge();
+        controller.startMerge();
+        controller.waitForMerge();
+        CHECK(controller.merge().verified);
+        CHECK(!controller.merge().warnings.empty());
+    };
+
+    runMerge();
+    controller.moveMergeInput(0, 0);
+    controller.addMergeInput("");
+    controller.removeMergeInput(2);
+    CHECK(controller.merge().verified);
+    controller.moveMergeInput(0, 1);
+    checkMergeInvalidated(controller.merge());
+
+    runMerge();
+    controller.addMergeInput("third.mp4");
+    checkMergeInvalidated(controller.merge());
+
+    runMerge();
+    controller.removeMergeInput(1);
+    checkMergeInvalidated(controller.merge());
+
+    runMerge();
+    controller.clearMergeInputs();
+    checkMergeInvalidated(controller.merge());
+    CHECK(controller.mergeVisible());
+    CHECK_EQ(std::string("out"), controller.merge().outputDirectory);
+    CHECK_EQ(std::string("joined.mp4"), controller.merge().outputName);
 }
 
 MONOSECT_TEST(a_merge_cannot_be_started_before_it_has_been_planned) {
