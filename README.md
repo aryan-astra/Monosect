@@ -4,7 +4,7 @@
 
 # MonoSect
 
-**Split any media file into pieces that never exceed the limits you set — Windows 10/11, C++23, offline.**
+**Split media under a size or time limit, or join compatible files on Windows.**
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Language](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=c%2B%2B&logoColor=white)
@@ -15,61 +15,32 @@
 
 ---
 
-## What MonoSect is
+## First launch
 
-MonoSect takes one media file and writes it out as parts that respect **hard
-limits** you choose:
+Extract the [portable ZIP](https://github.com/aryan-astra/Monosect/releases/latest)
+to a writable folder. Open `Monosect.exe` with internet access so it can download
+and verify FFmpeg and FFprobe. After setup, media processing works offline.
 
-* **a maximum size per part, in exact bytes** — `2 GiB` means `2,147,483,648
-  bytes`, and no part is ever published one byte above it;
-* **a maximum duration per part, in exact rational seconds** — the same "never
-  exceeded, not even by one frame" rule;
-* while getting as close to the limit as it can, and telling you honestly how
-  close it got.
+1. **Split** by dropping a file or pressing Ctrl+O. Set the limits and check
+   the destination. Ctrl+Enter previews the cuts. F5 starts the job.
+2. **Merge** by choosing Merge files. Add at least two compatible files in
+   playback order, enter an output filename with its extension, preview the
+   merge and choose Join the files.
+3. **Check the results** for warnings. Keyframe cuts can overlap even when
+   each part meets its limits. Esc cancels work and keeps published parts.
 
-Every written part is verified before it is reported, and every job is recorded
-in a local history you can revisit.
+## Limits and verification
 
-MonoSect is not a video editor. It does not filter, grade, transcode for fun or
-upload anything. It cuts, it verifies, it remembers.
+A 2 GiB limit means exactly 2,147,483,648 bytes. Set a duration as well to
+enforce both limits. MonoSect checks each temporary file before publishing.
+If it is too large or too long, the job retries or fails.
 
-## What MonoSect guarantees, and what it does not
+The default copies streams and cuts at available keyframes. Smart cut can
+re-encode around boundaries. Full re-encode processes the whole stream.
+For an additional check, enable decoding before starting a split.
 
-| Mode | What it does | What it does **not** promise |
-|---|---|---|
-| **Stream copy** | Every packet is copied unchanged; cuts land on existing keyframes. | That the cut is where you asked: it is at the nearest keyframe. |
-| **Keyframe-aligned copy** (default) | Copied packets, boundary chosen as close to the request as the keyframes allow. | Exact boundaries. |
-| **Smart cut** | The body of each part is copied; a short region around each boundary is re-encoded so the boundary can be exact. | Bit-identical output — the re-encoded regions are not. |
-| **Full re-encode** | Everything is encoded again; used when the container or codec must change. | Any kind of losslessness. |
-
-The words *lossless*, *exact*, *frame accurate* and *verified* are used in
-MonoSect only where they are literally true. A part that a verification step
-could not check is shown as **not verified**, never as "verified".
-
-The size and duration limits are separate from all of this: they are hard, and a
-part that breaks one is rewritten smaller or the job fails. Nothing is ever
-published oversized, and a plan that cannot fit inside the limits is refused
-with the number of parts it would need.
-
-## Features
-
-* **Splitting** by size, by duration, or at one exact position, with optional
-  per-stream preservation.
-* **Post-write verification** — size, container and packet duration, stream
-  signatures and the first video keyframe. Optional decoding checks for errors;
-  the harness also compares copied stream hashes. Requested check failures stop
-  publication, and sequence failures report an incomplete job with retained parts.
-* **Transactional output** — parts are written into a working folder on the
-  destination volume and renamed into place; a part is either absent or complete.
-* **Real cancel and pause** — cancel stops FFmpeg, discards the unfinished part and
-  keeps published parts (the log says exactly how many); pause takes effect at the next
-  part boundary, which is stated in the interface rather than implied.
-* **Job history** — every job that reaches a terminal state is appended to a
-  local NDJSON database with the plan, the parts, the versions and the outcome.
-* **Merging** — joining parts back with copy semantics, refusing inputs whose
-  streams do not match, and verifying the result per stream.
-* **A help system** — topics, each with a one-line summary, the full rule
-  and a worked example; the same text is used for the tooltips.
+**Pause** waits for the current part. **View** opens history, logs, or
+resources. Watching a folder queues files for you to select and process.
 
 ## Building
 
@@ -92,45 +63,13 @@ directory or clear the `MONOSECT_FFMPEG_*` CMake cache entries.
 Developer cache overrides with empty digests use trust on first use and are not
 suitable for release packaging.
 
-## Verification
+## Tests
 
-The unit, harness-safety and real-media suites run in CI:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-```
-
-* `monosect-tests` — the rules that must never regress: exact byte arithmetic,
-  rational time arithmetic, packet indexing, planning against a packet index,
-  size and duration limits, naming, verification and the UI's wording.
-* `end-to-end` (`tests/harness/end_to_end.py`) — drives the real FFmpeg tools
-  through `monosect-cli` and checks the written files with an **independent**
-  Python checker (`tests/harness/check_parts.py`) that parses the parts rather
-  than trusting MonoSect's own report. It is pure Python, so the same suite runs
-  with the same digest-checked FFmpeg binaries used by the Windows package.
-
-Checks that need Windows — the GUI, the job-object process runner, the pinned
-toolchain download, DXGI and PDH telemetry, and the hardware encoder probe —
-cannot be covered by the portable suites and are exercised by hand on a Windows
-machine.
-
-## Repository layout
-
-```
-src/core/      platform-neutral rules: bytes, rational time, media model,
-               packet index, constraints, planning, verification, job state,
-               UTF-8 path handling
-src/engine/    process runners (POSIX/Windows), ffprobe front end, argument
-               construction, output commit, job runner, merge, folder watch,
-               tool bootstrap
-src/ui/        UiController (tested state machine), UiModel (all wording),
-               HelpContent, Branding (window icon and the mark), MainWindow
-               (Windows drawing only)
-src/monitor/   measured resource telemetry (n/a rather than zero when unknown)
-tests/         unit tests, the CLI harness and the end-to-end suite
-```
+CTest registers the harness safety checks when Python is available. The
+real-media suite also needs FFmpeg and FFprobe on PATH at configure time.
+Use `ctest --test-dir build -N` to confirm all three suites are registered.
+The [media harness](tests/harness/end_to_end.py) drives the CLI and
+[checks outputs independently](tests/harness/check_parts.py).
 
 ## Release candidates
 
