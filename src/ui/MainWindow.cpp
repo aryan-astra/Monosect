@@ -987,7 +987,7 @@ private:
         }
 
         if (ImGui::BeginTable("##queue", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-            ImGui::TableSetupColumn("##selected", ImGuiTableColumnFlags_WidthFixed, 18.0f);
+            ImGui::TableSetupColumn("##selected", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
             ImGui::TableSetupColumn("source", ImGuiTableColumnFlags_WidthStretch);
             for (const QueueItem& item : controller_->queue()) {
                 ImGui::TableNextRow();
@@ -1261,7 +1261,7 @@ private:
         }
         if (plan->segments.empty()) { return; }
         drawPartTable("##parts", plan->segments,
-                      {{"Part", 3}, {"Time range", 10}, {"Estimated size", 15}, {"Method", 8}, {"Boundary", 28}},
+                      {{"Part", 2}, {"Time range", 10}, {"Estimate", 5.5f}, {"Method", 5}, {"Boundary", 28}},
                       [](const SegmentPlan& segment) {
             const auto line = UiModel::partLine(segment);
             ImGui::TableSetColumnIndex(0);
@@ -1269,7 +1269,8 @@ private:
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(line.range.c_str());
             ImGui::TableSetColumnIndex(2);
-            ImGui::TextUnformatted(line.size.c_str());
+            ImGui::TextUnformatted(formatBytesShort(segment.predictedFileBytes).c_str());
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.size.c_str()); }
             ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(line.method.c_str());
             ImGui::TableSetColumnIndex(4);
@@ -1280,7 +1281,7 @@ private:
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.boundary.c_str()); }
         });
-        ImGui::TextDisabled("Sizes are predictions until a part has been written and measured.");
+        ImGui::TextWrapped("Actual sizes are checked after each part is written.");
     }
 
     void drawResultsPanel() {
