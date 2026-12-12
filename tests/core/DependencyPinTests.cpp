@@ -57,6 +57,17 @@ DependencyPin pinWith(const std::string& hash, PinSubject subject = PinSubject::
 
 } // namespace
 
+MONOSECT_TEST(file_hash_matches_the_portable_digest_across_read_boundaries) {
+    const TempDir directory;
+    const auto file = directory.path / "binary.dat";
+    for (const auto length : {0, 131071, 131072, 131073, 400000}) {
+        std::string data(length, '\0');
+        for (int i = 0; i < length; ++i) { data[i] = static_cast<char>(i % 251); }
+        writeFile(file, data);
+        CHECK_EQ(sha256Hex(data), sha256HexOfFile(file));
+    }
+}
+
 MONOSECT_TEST(the_file_hash_is_the_sha256_of_the_bytes) {
     const TempDir directory;
     const std::filesystem::path file = directory.path / "tool.bin";
