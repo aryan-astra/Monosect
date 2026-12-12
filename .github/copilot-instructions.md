@@ -19,7 +19,7 @@ cmake --build build
 - `CMAKE_BUILD_TYPE` defaults to `Release`.
 - The GUI target is `Monosect`; there are also `monosect-cli` (a headless harness that
   drives the same engine) and `monosect-tests`. `cmake --build build` builds all three.
-- The release flags are `-O2 -march=x86-64-v2 -mtune=generic` on the GUI target.
+- The MinGW GCC release GUI uses `-Os -march=x86-64-v2 -mtune=generic` and links the compiler runtimes statically.
   There is **no LTO**; an earlier version of this file claimed `-O3 -flto`, which
   was never true of this CMakeLists.
 
@@ -137,8 +137,8 @@ the rest.
 
 Use `tools/prepare-ffmpeg.ps1` and `tools/package-release.ps1`; do not duplicate pin
 values in workflows. Package only after unit, harness-safety and real-media checks
-pass. `Monosect.exe --smoke-test` renders one frame without starting jobs or
-network bootstrap. The release workflow creates a draft for human review.
+pass. `Monosect.exe --smoke-test` renders the home, Technical and merge views in a hidden
+window without starting jobs or downloading tools. The release workflow creates a draft for human review.
 Do not infer GPU job acceleration from the hardware probe: jobs currently use
 software encoders. The end-to-end harness only removes directories carrying its
 ownership marker and redirects job history away from the real user profile.
