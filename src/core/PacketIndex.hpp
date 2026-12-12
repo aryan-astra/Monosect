@@ -16,6 +16,7 @@
 #include "core/Rational.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -125,15 +126,15 @@ private:
 
 class PacketIndex {
 public:
-    [[nodiscard]] bool empty() const noexcept { return tracks_.empty(); }
-    [[nodiscard]] std::size_t streamCount() const noexcept { return tracks_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return tracks().empty(); }
+    [[nodiscard]] std::size_t streamCount() const noexcept { return tracks().size(); }
 
     void addTrack(StreamPacketTrack track);
     void finalize();
 
     [[nodiscard]] const StreamPacketTrack* track(int streamIndex) const;
     [[nodiscard]] std::vector<const StreamPacketTrack*> tracksOfKind(bool wantVideo) const;
-    [[nodiscard]] const std::vector<StreamPacketTrack>& tracks() const noexcept { return tracks_; }
+    [[nodiscard]] const std::vector<StreamPacketTrack>& tracks() const noexcept;
 
     [[nodiscard]] std::int64_t totalPayloadBytes() const noexcept;
     [[nodiscard]] std::int64_t totalPayloadBytesInRange(const Rational& t0, const Rational& t1) const;
@@ -150,7 +151,10 @@ public:
 
 private:
     friend class PacketIndexBuilder;
-    std::vector<StreamPacketTrack> tracks_;
+    // Cached results and job snapshots share the packet tables. All mutation
+    // goes through writableTracks() to preserve independent value semantics.
+    [[nodiscard]] std::vector<StreamPacketTrack>& writableTracks();
+    std::shared_ptr<std::vector<StreamPacketTrack>> tracks_;
     std::optional<bool> firstVideoPacketIsKeyframe_;
 };
 
