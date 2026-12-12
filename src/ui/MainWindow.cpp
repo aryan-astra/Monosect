@@ -7,6 +7,7 @@
 #include "engine/FFmpegBootstrap.hpp"
 #include "engine/ProcessRunners.hpp"
 #include "engine/WatchFolder.hpp"
+#include "ui/Branding.hpp"
 #include "ui/UiController.hpp"
 
 #include "imgui.h"
@@ -277,6 +278,7 @@ public:
         hardware_.reset();
         engine_.reset();
         prober_.reset();
+        vsm::releaseTexture(logoTexture_);
         if (imguiReady_) {
             ImGui_ImplOpenGL3_Shutdown();
             ImGui_ImplGlfw_Shutdown();
@@ -438,6 +440,8 @@ public:
         if (!length || length >= exe.size()) { return false; }
         exe.resize(length);
         executableDirectory_ = std::filesystem::path(exe).parent_path();
+        const bool branded = loadLogo();
+        if (smokeTest && !branded) { return false; }
         // utf8FromPath, not path::string(): a wide path converted with .string() comes
         // back in the ANSI code page, so a MonoSect installed under a folder with a
         // non-ASCII character was handed its own path back unreadable - as the default
@@ -764,19 +768,29 @@ private:
         }
     }
 
+    bool loadLogo() {
+        vsm::ImageRgba square;
+        const bool iconReady = vsm::loadPngAsRgba(executableDirectory_ / "Monosect-icon-square.png", square);
+        if (iconReady) {
+            const GLFWimage icon{square.width, square.height, square.pixels.data()};
+            glfwSetWindowIcon(window_, 1, &icon);
+        }
+        return vsm::loadMarkAsTexture(executableDirectory_ / "Monosect-full-logo.png",
+                                      logoTexture_, 0xEC, 0xEC, 0xEF) && iconReady;
+    }
+
     void drawLogo() {
-        const float unit = ImGui::GetFontSize();
-        const float x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x * 0.5f;
-        const float y = ImGui::GetCursorScreenPos().y;
-        auto* draw = ImGui::GetWindowDrawList();
-        const float half = 1.56f * unit;
-        draw->AddRectFilled({x - half, y}, {x - 0.09f * unit, y + 2 * half}, IM_COL32(227, 237, 255, 255), 3);
-        draw->AddRectFilled({x + 0.09f * unit, y}, {x + half, y + 2 * half}, IM_COL32(104, 191, 248, 255), 3);
-        const char* name = "M O N O S E C T";
-        const float w = ImGui::CalcTextSize(name).x * 1.2f;
-        draw->AddText(ImGui::GetFont(), unit * 1.2f, {x - w / 2, y + 3.7f * unit},
-                      ImGui::GetColorU32(ImGuiCol_Text), name);
-        ImGui::Dummy({0, 6.3f * unit});
+        if (!logoTexture_.valid()) {
+            return;
+        }
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float ratio = static_cast<float>(logoTexture_.width) / logoTexture_.height;
+        const float width = std::min(available, ratio * ImGui::GetFontSize() * 10.0f);
+        if (width <= 0.0f) { return; }
+        const float height = width / ratio;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (available - width) * 0.5f);
+        ImGui::Image(static_cast<ImTextureID>(static_cast<intptr_t>(logoTexture_.id)), ImVec2(width, height));
+        ImGui::Spacing();
     }
 
     void dragColumnSplitter(const char* id, float& width, float direction) {
@@ -2195,6 +2209,7 @@ private:
     std::unique_ptr<FFprobeService> prober_;
     std::unique_ptr<EngineUiEngine> engine_;
     std::unique_ptr<UiController> controller_;
+    vsm::TextureHandle logoTexture_;
     std::unique_ptr<BackgroundHardwareProbe> hardware_;
     std::unique_ptr<WatchFolder> watcher_;
     std::unique_ptr<WatchFolderSource> watchSource_;
