@@ -741,6 +741,11 @@ private:
                 ImGui::MenuItem("About MonoSect", nullptr, &showAbout_);
                 ImGui::EndMenu();
             }
+            if (controller_) {
+                const float width = ImGui::CalcTextSize("Technical").x + ImGui::GetFrameHeight() + 32;
+                ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - width));
+                ImGui::Checkbox("Technical", &technical_);
+            }
             ImGui::EndMainMenuBar();
         }
     }
@@ -796,7 +801,7 @@ private:
         const bool home = !merging && !controller_->selected() && !controller_->jobRunning();
         const float total = ImGui::GetContentRegionAvail().x;
         const float minLeft = merging || home ? 0.0f : kMinLeftWidth + kSplitterWidth;
-        const bool sidebar = (showResources_ || showHistory_) &&
+        const bool sidebar = (technical_ || showResources_ || showHistory_) &&
                              total >= minLeft + kMinMiddleWidth + kMinRightWidth + kSplitterWidth;
         const float reserve = sidebar ? kMinRightWidth + kSplitterWidth : 0.0f;
         const bool stacked = !merging && !home && total < minLeft + kMinMiddleWidth;
@@ -831,12 +836,13 @@ private:
                 drawResultsPanel();
             }
         }
-        if (showLog_) { drawLogPanel(); }
+        if (showLog_ && !technical_) { drawLogPanel(); }
         if (!stacked && sidebar) { ImGui::EndChild(); }
         if (sidebar) {
             dragColumnSplitter("##splitterRight", rightWidth_, -1.0f);
             ImGui::BeginChild("##right", ImVec2(0, 0), ImGuiChildFlags_Border);
         }
+        if (technical_) { drawTechnicalPanel(); }
         if (showResources_) { drawResourcesPanel(); }
         if (showHistory_) { drawHistoryPanel(); }
         if (!stacked) { ImGui::EndChild(); }
@@ -1939,6 +1945,57 @@ private:
         ImGui::TextDisabled("Stored at %s", databaseBuffer_);
     }
 
+    void drawTechnicalPanel() {
+        ImGui::SeparatorText("Technical details");
+        if (controller_->mergeVisible()) {
+            const auto& merge = controller_->merge();
+            ImGui::TextWrapped("Stream copy   /   %zu inputs", merge.inputs.size());
+            if (merge.succeeded) {
+                ImGui::TextWrapped("%s", formatBytesExact(merge.fileSizeBytes).c_str());
+                if (merge.durationKnown) { ImGui::Text("Duration  %s s", rationalToString(merge.duration).c_str()); }
+            }
+        } else if (const auto* media = controller_->probedSource()) {
+            ImGui::TextWrapped("%s", media->describe().c_str());
+            if (media->durationResolved.known()) {
+                ImGui::TextWrapped("Duration  %s s (%s)", rationalToString(*media->durationResolved.seconds).c_str(),
+                                   durationSourceName(media->durationResolved.source));
+            }
+            if (media->bitRate) { ImGui::Text("Bit rate  %lld bit/s", static_cast<long long>(*media->bitRate)); }
+            for (const auto& stream : media->streams) {
+                ImGui::PushID(stream.index);
+                ImGui::Separator();
+                ImGui::TextWrapped("%s", stream.describe().c_str());
+                if (stream.timebaseKnown) { ImGui::Text("Time base  %s", rationalToString(stream.timebase).c_str()); }
+                if (stream.isVideo() && stream.averageFrameRate.isPositive()) {
+                    ImGui::Text("Frame rate  %s fps", rationalToString(stream.averageFrameRate).c_str());
+                }
+                if (!stream.pixelFormat.empty()) { ImGui::Text("Pixels  %s", stream.pixelFormat.c_str()); }
+                if (!stream.tags.empty() && ImGui::TreeNode("Metadata")) {
+                    for (const auto& [name, value] : stream.tags) {
+                        ImGui::TextWrapped("%s  %s", name.c_str(), value.c_str());
+                    }
+                    ImGui::TreePop();
+                }
+                ImGui::PopID();
+            }
+            for (const auto& warning : media->warnings) { ImGui::TextWrapped("%s", warning.c_str()); }
+            if (const auto& plan = controller_->preview(); plan && !controller_->previewIsStale()) {
+                ImGui::SeparatorText("Boundaries");
+                ImGui::TextWrapped("%s", UiModel::planSummary(*plan).c_str());
+                if (ImGui::Button("Copy plan as JSON")) { ImGui::SetClipboardText(plan->toJson().c_str()); }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Includes local paths and stream details."); }
+            }
+        } else {
+            ImGui::TextWrapped("Open a file to inspect its streams, time bases and metadata.");
+        }
+        if (ImGui::CollapsingHeader("Media tools")) {
+            ImGui::TextWrapped("%s", pinnedFfmpeg().version.c_str());
+            ImGui::TextWrapped("%s", ffmpegPath_.c_str());
+            ImGui::TextWrapped("%s", ffprobePath_.c_str());
+        }
+        drawLogPanel();
+    }
+
     void drawLogPanel() {
         ImGui::SeparatorText("Log");
         if (!controller_) {
@@ -2180,6 +2237,7 @@ private:
     bool lowPriority_ = false;
     bool threadOverride_ = false;
     int threads_ = 4;
+    bool technical_ = false;
     bool showResources_ = false;
     bool showHistory_ = false;
     bool showLog_ = false;
