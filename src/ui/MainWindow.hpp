@@ -21,7 +21,7 @@ namespace monosect::ui {
 
 /// Opens the window, runs the message/draw loop and returns the process exit
 /// code (0 = the window closed normally).
-/// smokeTest renders one frame without downloading tools or starting jobs.
+/// smokeTest renders the home, Technical and merge views offline in a hidden window.
 [[nodiscard]] int runApplicationWindow(std::string appVersion, bool smokeTest = false);
 
 } // namespace monosect::ui
