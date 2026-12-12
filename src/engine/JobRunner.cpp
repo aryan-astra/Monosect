@@ -72,7 +72,7 @@ Result<SplitPlan> JobRunner::planOnly(const JobRequest& request, const JobEvents
         }
     };
     prober_.clearCache();
-    auto snapshot = prober_.probeAll(request.sourcePath);
+    auto snapshot = prober_.probeAll(request.sourcePath, events.shouldCancel);
     if (!snapshot.has_value()) {
         sourceValid_ = false;
         return failure<SplitPlan>(snapshot.error());
@@ -811,12 +811,13 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
     auto planResult = planOnly(request, events);
     outcome.planningSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - planningStart).count();
     if (!planResult.has_value()) {
-        outcome.finalState = JobState::Failed;
+        outcome.canceled = planResult.error().code == ErrorCode::ProcessCanceled || canceled();
+        outcome.finalState = outcome.canceled ? JobState::Cancelled : JobState::Failed;
         outcome.message = planResult.error().message;
         if (!planResult.error().detail.empty()) {
             outcome.message += " (" + planResult.error().detail + ")";
         }
-        setState(JobState::Failed, outcome.message);
+        setState(outcome.finalState, outcome.message);
         return outcome;
     }
     SplitPlan& plan = outcome.plan;
