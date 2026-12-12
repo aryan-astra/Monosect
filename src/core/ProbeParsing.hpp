@@ -48,6 +48,26 @@ struct ProbeSnapshot {
 [[nodiscard]] Result<PacketIndex> parsePacketSection(const JsonValue& root, const MediaModel& model,
                                                      std::size_t* packetsWithoutTimestamp = nullptr);
 
+/// Reads the packet-only ffprobe JSON document in arbitrary byte chunks. Only
+/// one object and the outer document (minus packet rows) are buffered.
+class PacketStreamParser {
+public:
+    explicit PacketStreamParser(const ContainerModel& model) : builder_(model) {}
+    void feed(std::string_view bytes);
+    [[nodiscard]] Result<PacketIndex> finish();
+
+private:
+    enum class State { Header, FirstPacket, NextPacket, Object, Separator, Footer };
+    PacketIndexBuilder builder_;
+    State state_ = State::Header;
+    std::string envelope_;
+    std::string packet_;
+    std::size_t depth_ = 0;
+    bool quoted_ = false;
+    bool escaped_ = false;
+    Error error_;
+};
+
 /// "30000/1001" -> 30000/1001; "0/0" and "N/A" -> an invalid rational (unknown).
 [[nodiscard]] Rational parseFfprobeRational(const std::string& text);
 

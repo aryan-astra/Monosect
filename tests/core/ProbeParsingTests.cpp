@@ -4,6 +4,8 @@
 
 #include "core/ProbeParsing.hpp"
 
+#include <algorithm>
+
 using namespace monosect::core;
 using namespace monosect::test;
 
@@ -74,8 +76,54 @@ MONOSECT_TEST(argument_lists_are_built_without_a_shell) {
     CHECK_EQ(std::string("C:\\videos\\a file.mp4"), container.back());
 
     const auto packets = packetIndexArguments("C:\\videos\\a file.mp4");
+    CHECK(std::find(packets.begin(), packets.end(), "-show_packets") <
+          std::find(packets.begin(), packets.end(), "-show_entries"));
+    CHECK(std::find(packets.begin(), packets.end(), "packet=stream_index,pts,dts,duration,size,pos,flags") !=
+          packets.end());
     CHECK_EQ(std::string("C:\\videos\\a file.mp4"), packets.back());
     for (const std::string& argument : packets) {
         CHECK(argument.find(';') == std::string::npos);   // no shell metacharacters are needed
+    }
+}
+
+MONOSECT_TEST(streamed_packet_json_handles_arbitrary_splits_nested_side_data_and_escaped_braces) {
+    const auto source = makeSyntheticSource(3, 1, 25, 2);
+    constexpr std::string_view text = R"({
+        "packets": [
+            {"flags":"K__","stream_index":1,"size":"13","dts":0,
+             "side_data_list":[{"text":"escaped \" } ], { and \\"}]},
+            {"stream_index":0,"size":71,"pts":512,"dts":-512,"flags":"K__"},
+            {"stream_index":0,"pts":0,"size":33,"flags":"___"},
+            {"stream_index":1,"size":8}
+        ]
+    })";
+    for (const std::size_t step : {1u, 7u, 64u, 8192u}) {
+        PacketStreamParser reader(source.model);
+        for (std::size_t offset = 0; offset < text.size(); offset += step) {
+            reader.feed(text.substr(offset, step));
+        }
+        const auto parsed = reader.finish();
+        CHECK(parsed.has_value());
+        CHECK_EQ(4u, parsed.value().totalPacketCount());
+        CHECK_EQ(125, parsed.value().totalPayloadBytes());
+        CHECK_EQ(1u, parsed.value().untimedPacketCount());
+        CHECK(parsed.value().firstVideoPacketIsKeyframe().value_or(false));
+        CHECK(parsed.value().track(0)->hasReordering());
+        CHECK_EQ(33, parsed.value().track(0)->bytesBefore(Rational{1, 25}));
+    }
+}
+
+MONOSECT_TEST(streamed_packet_json_rejects_missing_truncated_and_malformed_records) {
+    const auto source = makeSyntheticSource(3, 1, 25, 2);
+    for (const auto* text : {"", R"({"packets":[{"stream_index":0,"size":10})",
+                             R"({"packets":[{"stream_index":0,"size":10}])",
+                             R"({"packets":[{"stream_index":0,"size":10},]})",
+                             R"({"packets":[{"stream_index":0,"size":10}{}]})",
+                             R"({"packets":[{"stream_index":0,"size":10},null]})",
+                             R"({"packets":[{"stream_index":0,"size":10,"flags":}]})",
+                             R"({"packets":[]}junk)", R"({"other":[]})"}) {
+        PacketStreamParser reader(source.model);
+        reader.feed(text);
+        CHECK(!reader.finish().has_value());
     }
 }

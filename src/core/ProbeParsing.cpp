@@ -120,19 +120,101 @@ std::vector<std::string> probeArguments(const std::string& path, bool wantChapte
 }
 
 std::vector<std::string> packetIndexArguments(const std::string& path, int streamIndex) {
+    // A later -show_packets would re-enable every field, including decimal
+    // timestamps we never read. Keep the exact integer ticks and flags only.
     std::vector<std::string> arguments{
-        "-hide_banner", "-v", "error", "-print_format", "json",
-        "-show_entries",
-        "packet=stream_index,pts,pts_time,dts,dts_time,duration,duration_time,size,pos,flags",
+        "-hide_banner", "-v", "error", "-print_format", "json=compact=1",
+        "-show_packets", "-show_entries", "packet=stream_index,pts,dts,duration,size,pos,flags",
     };
     if (streamIndex >= 0) {
         arguments.push_back("-select_streams");
         arguments.push_back(std::to_string(streamIndex));
     }
-    arguments.push_back("-show_packets");
     arguments.push_back("-i");
     arguments.push_back(path);
     return arguments;
+}
+
+void PacketStreamParser::feed(std::string_view bytes) {
+    // Only frame complete objects here. The strict JSON parser still validates
+    // each object, nested side data and the surrounding document.
+    constexpr std::size_t maxObjectBytes = 1024 * 1024;
+    for (const char c : bytes) {
+        if (!error_.empty()) {
+            return;
+        }
+        if (packet_.size() >= maxObjectBytes || envelope_.size() >= maxObjectBytes) {
+            error_ = Error{ErrorCode::ProbeFailed, "ffprobe returned an oversized packet description."};
+            return;
+        }
+        if (state_ == State::Header || state_ == State::Footer) {
+            envelope_.push_back(c);
+            if (state_ == State::Header && c == '[') {
+                state_ = State::FirstPacket;
+            }
+            continue;
+        }
+        if (state_ != State::Object) {
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+                continue;
+            }
+            if (c == ']' && state_ != State::NextPacket) {
+                envelope_.push_back(c);
+                state_ = State::Footer;
+            } else if (c == ',' && state_ == State::Separator) {
+                state_ = State::NextPacket;
+            } else if (c == '{' && state_ != State::Separator) {
+                packet_.push_back(c);
+                depth_ = 1;
+                state_ = State::Object;
+            } else {
+                error_ = Error{ErrorCode::ProbeFailed, "ffprobe returned a malformed packet list."};
+            }
+            continue;
+        }
+
+        packet_.push_back(c);
+        if (quoted_) {
+            if (escaped_) {
+                escaped_ = false;
+            } else if (c == '\\') {
+                escaped_ = true;
+            } else if (c == '"') {
+                quoted_ = false;
+            }
+        } else if (c == '"') {
+            quoted_ = true;
+        } else if (c == '{') {
+            ++depth_;
+        } else if (c == '}' && --depth_ == 0) {
+            const auto parsed = parseJson(packet_);
+            if (!parsed) {
+                error_ = parsed.error();
+                return;
+            }
+            if (auto status = builder_.append(parsed.value()); !status.ok()) {
+                error_ = std::move(status.error);
+                return;
+            }
+            packet_.clear();
+            state_ = State::Separator;
+        }
+    }
+}
+
+Result<PacketIndex> PacketStreamParser::finish() {
+    if (!error_.empty()) {
+        return error_;
+    }
+    if (state_ != State::Footer) {
+        return Error{ErrorCode::ProbeFailed, "ffprobe returned an incomplete packet list."};
+    }
+    const auto root = parseJson(envelope_);
+    const auto* packets = root ? root.value().find("packets") : nullptr;
+    if (!packets || !packets->isArray() || root.value().size() != 1) {
+        return Error{ErrorCode::ProbeFailed, "ffprobe returned an invalid packet document."};
+    }
+    return builder_.finish();
 }
 
 Result<MediaModel> parseContainerModel(const JsonValue& root, const std::string& path, ByteCount fileSize) {

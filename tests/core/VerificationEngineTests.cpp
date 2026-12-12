@@ -53,6 +53,10 @@ public:
                 if (!packetJson.empty()) {
                     result.stdoutText = packetJson;
                 }
+                if (spec.onStdoutBytes) {
+                    spec.onStdoutBytes(result.stdoutText.data(), result.stdoutText.size());
+                    result.stdoutText.clear();
+                }
             }
         } else {
             result.exitCode = checkExitCode;

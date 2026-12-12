@@ -1,6 +1,7 @@
 #include "engine/FFprobeService.hpp"
 
 #include <chrono>
+#include <exception>
 #include <system_error>
 
 namespace monosect::core {
@@ -163,10 +164,24 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
         model = probed.value();
     }
 
+    PacketStreamParser parser(model);
+    bool streamed = false;
+    bool parseFailed = false;
     ProcessSpec spec;
     spec.program = ffprobePath_;
     spec.arguments = packetIndexArguments(path.string());
-    spec.captureStdout = true;
+    // The stdout reader runs on its own thread. Drain it even on failure and
+    // inspect the parser only after run() has joined that thread.
+    spec.onStdoutBytes = [&](const char* data, std::size_t count) {
+        streamed = true;
+        if (!parseFailed) {
+            try {
+                parser.feed(std::string_view(data, count));
+            } catch (const std::exception&) {
+                parseFailed = true;
+            }
+        }
+    };
     ProcessCallbacks callbacks;
     callbacks.shouldCancel = shouldCancel;
     const auto start = std::chrono::steady_clock::now();
@@ -180,12 +195,13 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
         return failure<PacketIndex>(interpretProbeFailure(result, path));
     }
 
-    auto document = parseJson(result.stdoutText);
-    if (!document.has_value()) {
-        return failure<PacketIndex>(document.error());
+    if (parseFailed) {
+        return Error{ErrorCode::ProbeFailed, "The packet index could not be built in memory."};
     }
-    std::size_t withoutTimestamp = 0;
-    auto index = parsePacketSection(document.value(), model, &withoutTimestamp);
+    if (!streamed) {
+        parser.feed(result.stdoutText);
+    }
+    auto index = parser.finish();
     if (shouldCancel && shouldCancel()) {
         return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
     }
