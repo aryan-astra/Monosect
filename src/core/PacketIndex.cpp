@@ -69,22 +69,26 @@ void StreamPacketTrack::add(PacketRecord record) {
 }
 
 void StreamPacketTrack::finalize() {
+    if (finalized_) {
+        return;
+    }
     order_.clear();
     order_.reserve(packets_.size());
+    bool sorted = true;
     for (std::uint32_t i = 0; i < packets_.size(); ++i) {
         const PacketRecord& packet = packets_[i];
         if (packet.presentationSeconds.isValid() && packet.presentationSeconds.denominator != 0) {
+            if (sorted && !order_.empty() && packet.presentationSeconds < packets_[order_.back()].presentationSeconds) {
+                sorted = false;
+            }
             order_.push_back(i);
         }
     }
-    std::stable_sort(order_.begin(), order_.end(), [this](std::uint32_t a, std::uint32_t b) {
-        const int comparison =
-            compareRational(packets_[a].presentationSeconds, packets_[b].presentationSeconds);
-        if (comparison != 0) {
-            return comparison < 0;
-        }
-        return a < b;
-    });
+    if (!sorted) {
+        std::stable_sort(order_.begin(), order_.end(), [this](std::uint32_t a, std::uint32_t b) {
+            return packets_[a].presentationSeconds < packets_[b].presentationSeconds;
+        });
+    }
 
     cumulativeBytes_.assign(order_.size() + 1, 0);
     for (std::size_t i = 0; i < order_.size(); ++i) {
@@ -129,6 +133,9 @@ std::int64_t StreamPacketTrack::bytesInRange(const Rational& t0, const Rational&
 }
 
 std::int64_t StreamPacketTrack::packetsInRange(const Rational& t0, const Rational& t1) const {
+    if (t1 <= t0) {
+        return 0;
+    }
     const std::size_t first = lowerBoundByPresentationTime(t0);
     const std::size_t last = lowerBoundByPresentationTime(t1);
     return static_cast<std::int64_t>(last - first);
@@ -179,39 +186,26 @@ std::vector<std::int64_t> StreamPacketTrack::keyframeTicks() const {
 }
 
 std::optional<Rational> StreamPacketTrack::keyframeAtOrBefore(const Rational& t) const {
-    std::optional<Rational> best;
-    for (const std::uint32_t index : keyframesSorted_) {
-        const Rational& time = packets_[index].presentationSeconds;
-        if (compareRational(time, t) <= 0) {
-            best = time;
-        } else {
-            break;  // keyframesSorted_ is in presentation order
-        }
+    const auto after = std::upper_bound(keyframesSorted_.begin(), keyframesSorted_.end(), t,
+        [this](const Rational& time, std::uint32_t index) { return time < packets_[index].presentationSeconds; });
+    if (after == keyframesSorted_.begin()) {
+        return std::nullopt;
     }
-    return best;
+    return packets_[*(after - 1)].presentationSeconds;
 }
 
 std::optional<Rational> StreamPacketTrack::keyframeAtOrAfter(const Rational& t) const {
-    for (const std::uint32_t index : keyframesSorted_) {
-        const Rational& time = packets_[index].presentationSeconds;
-        if (compareRational(time, t) >= 0) {
-            return time;
-        }
+    const auto at = std::lower_bound(keyframesSorted_.begin(), keyframesSorted_.end(), t,
+        [this](std::uint32_t index, const Rational& time) { return packets_[index].presentationSeconds < time; });
+    if (at == keyframesSorted_.end()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return packets_[*at].presentationSeconds;
 }
 
 bool StreamPacketTrack::isKeyframeAt(const Rational& t) const {
-    for (const std::uint32_t index : keyframesSorted_) {
-        const int comparison = compareRational(packets_[index].presentationSeconds, t);
-        if (comparison == 0) {
-            return true;
-        }
-        if (comparison > 0) {
-            break;
-        }
-    }
-    return false;
+    const auto at = keyframeAtOrAfter(t);
+    return at && *at == t;
 }
 
 const std::vector<StreamPacketTrack>& PacketIndex::tracks() const noexcept {

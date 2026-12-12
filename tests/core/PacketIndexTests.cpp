@@ -38,6 +38,10 @@ MONOSECT_TEST(keyframe_lookup_is_inclusive_at_or_before) {
     CHECK(compareRational(video->keyframeAtOrAfter((Rational{5, 1})).value(), Rational{6, 1}) == 0);
     CHECK(video->isKeyframeAt((Rational{4, 1})));
     CHECK(!video->isKeyframeAt((Rational{5, 1})));
+    CHECK(!video->keyframeAtOrBefore(Rational{-1, 1}));
+    CHECK(!video->keyframeAtOrAfter(Rational{9, 1}));
+    CHECK(video->isKeyframeAt(Rational{0, 1}));
+    CHECK(video->isKeyframeAt(Rational{8, 1}));
 }
 
 MONOSECT_TEST(ranges_are_half_open) {
@@ -46,6 +50,7 @@ MONOSECT_TEST(ranges_are_half_open) {
     // [2 s, 4 s) contains 50 frames: 2.00 ... 3.96, not 4.00.
     CHECK_EQ(50, video->packetsInRange((Rational{2, 1}), (Rational{4, 1})));
     CHECK_EQ(0, video->packetsInRange((Rational{0, 1}), (Rational{0, 1})));
+    CHECK_EQ(0, video->packetsInRange((Rational{2, 1}), (Rational{0, 1})));
     CHECK_EQ(250, video->packetsInRange((Rational{0, 1}), (Rational{10, 1})));
     const std::int64_t bytes = video->bytesInRange(Rational{2, 1}, Rational{4, 1});
     CHECK(bytes > 0);
