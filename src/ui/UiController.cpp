@@ -15,15 +15,12 @@ HardwareCapabilitySource::~HardwareCapabilitySource() = default;
 EngineUiEngine::EngineUiEngine(FFprobeService& prober, IProcessRunner& runner, std::string ffmpegPath)
     : prober_(prober), runner_(runner), ffmpegPath_(std::move(ffmpegPath)) {}
 
-Result<ProbedSource> EngineUiEngine::probe(const std::string& path) {
-    auto snapshot = prober_.probeAll(path);
+Result<MediaModel> EngineUiEngine::probe(const std::string& path, const CancelCheck& shouldCancel) {
+    auto snapshot = prober_.probeAll(path, shouldCancel);
     if (!snapshot.has_value()) {
         return snapshot.error();
     }
-    ProbedSource source;
-    source.model = std::move(snapshot.value().container);
-    source.index = std::move(snapshot.value().packets);
-    return source;
+    return std::move(snapshot.value().container);
 }
 
 Result<SplitPlan> EngineUiEngine::plan(const JobRequest& request, const JobEvents& events) {
@@ -193,7 +190,7 @@ void UiController::probeSelected() {
     snapshot_.tone = StatusTone::Working;
     pushLog("probing " + path);
 
-    auto probed = engine_.probe(path);
+    auto probed = engine_.probe(path, {});
     auto& mutableItem = *std::find_if(queue_.begin(), queue_.end(),
                                       [this](const QueueItem& entry) { return entry.id == selectedId_; });
     if (!probed.has_value()) {
@@ -214,13 +211,12 @@ void UiController::probeSelected() {
     probed_ = std::move(probed.value());
     mutableItem.probed = true;
     mutableItem.problem.clear();
-    mutableItem.sizeBytes = probed_->model.fileSize;
-    const DurationTruth truth = probed_->model.durationTruth();
+    mutableItem.sizeBytes = probed_->fileSize;
+    const DurationTruth truth = probed_->durationTruth();
     mutableItem.duration = truth.seconds.value_or(Rational{0, 1});
-    mutableItem.streamCount = static_cast<int>(probed_->model.streams.size());
-    mutableItem.summary = probed_->model.videoStream() != nullptr
-                              ? probed_->model.videoStream()->parameterSummary()
-                              : std::string("no video stream");
+    mutableItem.streamCount = static_cast<int>(probed_->streams.size());
+    const auto* video = probed_->videoStream();
+    mutableItem.summary = video ? video->parameterSummary() : "no video stream";
     mutableItem.status = "read";
     snapshot_.phase = SessionPhase::Ready;
     snapshot_.statusHeadline = "Source ready";
@@ -278,7 +274,7 @@ void UiController::setOutputDirectory(const std::string& directory) {
 ConstraintReport UiController::validate() const {
     ConstraintReport report;
     if (probed_.has_value()) {
-        report = validateConstraint(constraint_, probed_->model);
+        report = validateConstraint(constraint_, *probed_);
     } else {
         report.valid = false;
         ConstraintIssue issue;

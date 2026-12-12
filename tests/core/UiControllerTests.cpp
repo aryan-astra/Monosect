@@ -40,16 +40,13 @@ public:
 
     FakeEngine() : source(makeSyntheticSource()) {}
 
-    Result<ProbedSource> probe(const std::string&) override {
+    Result<MediaModel> probe(const std::string&, const CancelCheck&) override {
         ++probeCalls;
         if (probeFails) {
             return Error(ErrorCode::ProbeFailed, "the file is not a media file",
                          "ffprobe could not identify any stream");
         }
-        ProbedSource probed;
-        probed.model = source.model;
-        probed.index = source.index;
-        return probed;
+        return source.model;
     }
 
     Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) override {
@@ -305,6 +302,8 @@ MONOSECT_TEST(reading_a_source_fills_the_list_and_the_status) {
 
     CHECK_EQ(1, engine.probeCalls);
     CHECK(controller.snapshot().phase == SessionPhase::Ready);
+    CHECK(controller.probedSource() != nullptr);
+    CHECK_EQ(2u, controller.probedSource()->streams.size());
     const QueueItem* item = controller.selected();
     CHECK(item != nullptr);
     if (item != nullptr) {
@@ -324,6 +323,7 @@ MONOSECT_TEST(reading_a_source_fills_the_list_and_the_status) {
     item = controller.selected();
     CHECK(item != nullptr);
     CHECK(!item->probed);
+    CHECK(controller.probedSource() == nullptr);
     CHECK(!item->problem.empty());
     CHECK(controller.snapshot().phase == SessionPhase::Failed);
     CHECK(!controller.validate().valid);
@@ -834,7 +834,7 @@ namespace {
 /// A merge engine with scripted answers, so the merge session can be tested without
 /// touching a disk or a video codec.
 struct FakeMergeEngine final : UiEngine {
-    Result<ProbedSource> probe(const std::string&) override { return Error{ErrorCode::UnsupportedOperation, "no", {}, {}}; }
+    Result<MediaModel> probe(const std::string&, const CancelCheck&) override { return Error{ErrorCode::UnsupportedOperation, "no", {}, {}}; }
     Result<SplitPlan> plan(const JobRequest&, const JobEvents&) override { return Error{ErrorCode::UnsupportedOperation, "no", {}, {}}; }
     Result<JobOutcome> run(const JobRequest&, const JobEvents&) override { return Error{ErrorCode::UnsupportedOperation, "no", {}, {}}; }
 
