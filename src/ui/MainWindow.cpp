@@ -497,10 +497,11 @@ public:
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
+            createControllerIfReady();
             if (controller_) {
                 controller_->poll();
                 pumpBootstrapLog();
-                sampleResources();
+                if (showResources_) { sampleResources(); }
                 handleShortcuts();
             }
             drawMenuBar();
@@ -604,16 +605,9 @@ private:
         watcher_ = std::make_unique<WatchFolder>();
         watchSource_ = std::make_unique<EngineWatchFolder>(*watcher_, watchQueueMutex_, watchedFiles_);
         controller_ = std::make_unique<UiController>(*engine_, hardware_.get());
-        // Started once the window exists, not here: the probe runs real FFmpeg
-        // processes - one `ffmpeg -encoders` plus one encode per listed candidate -
-        // and doing that on the UI thread would freeze the window for as long as it
-        // takes, which is exactly the number of seconds the user is waiting to find
-        // out about.
-        hardware_->startProbe();
         controller_->setDatabasePath(databaseBuffer_);
         applySettingsToController();
         controller_->setOutputDirectory(outputDirectoryBuffer_);
-        controller_->refreshHistory();
     }
 
     void pumpBootstrapLog() {
@@ -758,9 +752,13 @@ private:
                 }
                 ImGui::EndMenu();
             }
-            if (ImGui::BeginMenu("View")) {
-                ImGui::MenuItem("Resources", nullptr, &showResources_);
-                ImGui::MenuItem("Job history", nullptr, &showHistory_);
+            if (ImGui::BeginMenu("View", controller_ != nullptr)) {
+                if (ImGui::MenuItem("Resources and watch folder", nullptr, &showResources_) && showResources_) {
+                    if (hardware_) { hardware_->startProbe(); }
+                }
+                if (ImGui::MenuItem("Job history", nullptr, &showHistory_) && showHistory_ && controller_) {
+                    controller_->refreshHistory();
+                }
                 ImGui::MenuItem("Log", nullptr, &showLog_);
                 ImGui::EndMenu();
             }
@@ -862,62 +860,19 @@ private:
         ImGui::Spacing();
     }
 
-    /// A drag handle between two column boundaries.
-    ///
-    /// `width` is the column this handle's left edge controls; it is modified in place
-    /// while the handle is dragged and clamped by the caller afterwards.
-    ///
-    /// Two decisions worth stating.  First, the handle is *drawn*: there is a dimmed
-    /// line in the gutter that brightens under the cursor and turns the cursor into a
-    /// resize cursor.  A divider you cannot see is a divider you never find, and there
-    /// was nothing at all on screen to say these columns could move.
-    ///
-    /// Second, the drag is tracked from the global mouse state rather than from the
-    /// item's own active/id-considered state.  Grabbing on press anywhere in the
-    /// gutter and then following the cursor until release is both what a divider is
-    /// expected to do - the drag does not stop the instant the cursor leaves a 7 px
-    /// strip - and independent of the per-item activation rules, which is what the
-    /// previous item-active version depended on and which did not fire here.
-    void dragColumnSplitter(const char* id, float& width) {
+    void dragColumnSplitter(const char* id, float& width, float direction) {
         ImGui::SameLine(0.0f, 0.0f);
-        const float height = ImGui::GetContentRegionAvail().y;
-        ImGui::InvisibleButton(id, ImVec2(kSplitterWidth, height), ImGuiButtonFlags_MouseButtonLeft);
-        const bool hovered = ImGui::IsItemHovered();
-        if (hovered) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        }
-
-        // The grip, drawn last so it is not covered by anything the sibling columns
-        // emit afterwards.
-        const ImVec2 min = ImGui::GetItemRectMin();
-        const ImVec2 max = ImGui::GetItemRectMax();
-        const bool active = splitterDragging_ || hovered;
-        const ImU32 colour = ImGui::GetColorU32(active ? ImVec4(0.55f, 0.62f, 0.72f, 1.0f)
-                                                        : ImVec4(0.24f, 0.26f, 0.30f, 1.0f));
-        const float centre = (min.x + max.x) * 0.5f;
-        const float thickness = active ? 3.0f : 1.0f;
-        const float top = min.y + ImGui::GetTextLineHeight();
-        const float bottom = max.y - ImGui::GetTextLineHeight();
-        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(centre - thickness * 0.5f, top),
-                                                  ImVec2(centre + thickness * 0.5f, bottom), colour);
-
-        if (!splitterDragging_) {
-            // IsMouseClicked is the press transition in this ImGui version - "went from
-            // !Down to Down" - which is what starts a press-and-hold drag.  (There is
-            // no IsMousePressed in this version; on older ones IsMouseClicked means a
-            // completed click and the start of a drag needs the transition test.)
-            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                splitterDragging_ = true;
-                splitterStartX_ = ImGui::GetIO().MousePos.x;
-                splitterStartWidth_ = width;
-            }
-            return;
-        }
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            splitterDragging_ = false;
-            return;
-        }
-        width = splitterStartWidth_ + (ImGui::GetIO().MousePos.x - splitterStartX_);
+        ImGui::InvisibleButton(id, ImVec2(kSplitterWidth, ImGui::GetContentRegionAvail().y));
+        const bool active = ImGui::IsItemActive();
+        const bool highlighted = active || ImGui::IsItemHovered();
+        if (highlighted) { ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); }
+        if (active) { width += direction * ImGui::GetIO().MouseDelta.x; }
+        const ImVec2 a = ImGui::GetItemRectMin();
+        const ImVec2 b = ImGui::GetItemRectMax();
+        const float x = (a.x + b.x) * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine({x, a.y}, {x, b.y},
+            ImGui::GetColorU32(highlighted ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator));
+        ImGui::SameLine(0.0f, 0.0f);
     }
 
     void drawDockspace() {
@@ -927,89 +882,62 @@ private:
         ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, viewport->WorkSize.y - statusBarHeight));
         ImGui::Begin("##workspace", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
-                         ImGuiWindowFlags_NoScrollbar);
+                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        // Split and merge are separate panels rather than one panel with a mode
-        // switch.  They share almost nothing: a split is bounded by a size or
-        // duration limit and verified part by part, a merge has no limit at all and
-        // is verified as one output.  Merging them behind a toggle would mean
-        // showing a constraint editor that cannot apply to what the user picked.
-        const bool merging = controller_ != nullptr && controller_->mergeVisible();
-        const bool rightColumn = showResources_ || showHistory_;
-
-        // Widths are resolved before anything is drawn, from the width actually
-        // available this frame, so a window that has been shrunk cannot produce a
-        // negative middle column.  ImGui does not treat a negative size as an error:
-        // CalcItemSize turns it into ImMax(4, avail + size), which silently became a
-        // 4-pixel sliver for the middle panel while the right panel collapsed to its
-        // minimum - a layout that was already reachable at 420 + 340 + 8 = 768 px and
-        // became trivial to reach once the columns were draggable.
-        const float total = ImGui::GetContentRegionAvail().x;
-        const float handles = rightColumn ? kSplitterWidth * 2.0f : kSplitterWidth;
-        const float roomForColumns = std::max(0.0f, total - handles);
-
-        leftWidth_ = std::clamp(leftWidth_, kMinLeftWidth, std::max(kMinLeftWidth, roomForColumns * 0.6f));
-        rightWidth_ = std::clamp(rightWidth_, kMinRightWidth,
-                                 std::max(kMinRightWidth, roomForColumns * 0.6f));
-        // The middle column is where the work happens, so it is the last thing
-        // squeezed: the side columns give up width before it does.
-        if (roomForColumns - leftWidth_ - rightWidth_ < kMinMiddleWidth) {
-            const float wanted = roomForColumns - leftWidth_ - kMinMiddleWidth;
-            rightWidth_ = std::min(rightWidth_, std::max(0.0f, wanted));
-        }
-
-        const float middleWidth =
-            std::max(0.0f, roomForColumns - leftWidth_ - (rightColumn ? rightWidth_ : 0.0f));
-
-        ImGui::BeginChild("##left", ImVec2(leftWidth_, 0.0f), ImGuiChildFlags_Border);
-        if (!merging) {
+        if (!controller_) {
             drawLogo();
             drawFirstRunPanel();
+            ImGui::End();
+            return;
+        }
+
+        const bool merging = controller_->mergeVisible();
+        const float total = ImGui::GetContentRegionAvail().x;
+        const float minLeft = merging ? 0.0f : kMinLeftWidth + kSplitterWidth;
+        const bool sidebar = (showResources_ || showHistory_) &&
+                             total >= minLeft + kMinMiddleWidth + kMinRightWidth + kSplitterWidth;
+        const float reserve = sidebar ? kMinRightWidth + kSplitterWidth : 0.0f;
+        const bool stacked = !merging && total < minLeft + kMinMiddleWidth;
+        float remaining = total;
+        if (!merging) {
+            if (!controller_->jobRunning()) { drainWatchedFiles(); }
+            if (!stacked) {
+                leftWidth_ = std::clamp(leftWidth_, kMinLeftWidth,
+                    total - reserve - kMinMiddleWidth - kSplitterWidth);
+                remaining -= leftWidth_ + kSplitterWidth;
+                ImGui::BeginChild("##left", ImVec2(leftWidth_, 0), ImGuiChildFlags_Border);
+            }
+            drawLogo();
             drawSourcePanel();
             drawConstraintPanel();
+            if (!stacked) {
+                ImGui::EndChild();
+                dragColumnSplitter("##splitterLeft", leftWidth_, 1.0f);
+            }
         }
-        ImGui::EndChild();
-
-        // The left column was drawn at the width this frame resolved, which is the
-        // width before this frame's drag - the drag therefore takes effect on the next
-        // frame.  A one-frame lag on a 60 Hz redraw is not perceptible, and resolving
-        // widths before drawing is what keeps a negative middle column impossible.
-        dragColumnSplitter("##splitterLeft", leftWidth_);
-
-        // SameLine(0, 0) and not SameLine(): the default carries ItemSpacing.x (8 px),
-        // which on top of the 7 px handle made the row 8 px wider than the width the
-        // arithmetic above had budgeted - so the right-hand column was pushed off the
-        // edge of the window and simply was not there.  The handle is the gap.
-        ImGui::SameLine(0.0f, 0.0f);
-        ImGui::BeginChild("##middle", ImVec2(middleWidth, 0.0f), ImGuiChildFlags_Border);
+        if (sidebar) {
+            rightWidth_ = std::clamp(rightWidth_, kMinRightWidth, remaining - kMinMiddleWidth - kSplitterWidth);
+            remaining -= rightWidth_ + kSplitterWidth;
+        }
+        if (!stacked) { ImGui::BeginChild("##task", ImVec2(remaining, 0), ImGuiChildFlags_Border); }
         if (merging) {
             drawMergePanel();
         } else {
             drawRunPanel();
-            drawPlanPanel();
-            drawResultsPanel();
-            if (showLog_) {
-                drawLogPanel();
+            if (controller_->preview()) { drawPlanPanel(); }
+            if (!controller_->snapshot().parts.empty() || !controller_->snapshot().warnings.empty()) {
+                drawResultsPanel();
             }
         }
-        ImGui::EndChild();
-
-        if (rightColumn) {
-            // The right column is pinned to the window edge, so the handle that
-            // controls its left edge grows the column as it moves left.
-            dragColumnSplitter("##splitterRight", rightWidth_);
-
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::BeginChild("##right", ImVec2(rightWidth_, 0.0f), ImGuiChildFlags_Border);
-            if (showResources_) {
-                drawResourcesPanel();
-            }
-            if (showHistory_) {
-                drawHistoryPanel();
-            }
-            ImGui::EndChild();
+        if (showLog_) { drawLogPanel(); }
+        if (!stacked && sidebar) { ImGui::EndChild(); }
+        if (sidebar) {
+            dragColumnSplitter("##splitterRight", rightWidth_, -1.0f);
+            ImGui::BeginChild("##right", ImVec2(0, 0), ImGuiChildFlags_Border);
         }
+        if (showResources_) { drawResourcesPanel(); }
+        if (showHistory_) { drawHistoryPanel(); }
+        if (!stacked) { ImGui::EndChild(); }
         ImGui::End();
     }
 
@@ -1020,7 +948,10 @@ private:
         ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, height));
         ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
-        if (controller_) {
+        if (controller_ && controller_->mergeVisible()) {
+            const auto& merge = controller_->merge();
+            ImGui::Text("Merge   |   %zu files", merge.inputs.size());
+        } else if (controller_) {
             drawStatusLine();
         } else {
             ImGui::TextUnformatted(bootstrapRunning_ ? "Preparing the FFmpeg toolchain..." : "MonoSect is starting.");
@@ -1044,11 +975,6 @@ private:
     // ---- panels ---------------------------------------------------------------------
 
     void drawFirstRunPanel() {
-        createControllerIfReady();
-        if (controller_) {
-            if (!controller_->jobRunning() && !controller_->mergeRunning()) { drainWatchedFiles(); }
-            return;
-        }
         ImGui::SeparatorText("First run");
         if (bootstrapRunning_) {
             ImGui::TextWrapped("%s", bootstrapStatus_.empty() ? "Checking for FFmpeg and FFprobe..." : bootstrapStatus_.c_str());
@@ -2292,25 +2218,12 @@ private:
     GLFWwindow* window_ = nullptr;
     bool comInitialized_ = false;
 
-    // --- column widths -----------------------------------------------------------------
-    // Draggable, so a user whose constraints panel is wider than 420 px - or whose job
-    // history needs more than 340 px - can make the column they need without resizing
-    // the whole window.  Held on the window rather than baked into the layout because
-    // ImGui offers no split view here: the three columns are sibling children, and a
-    // child cannot be resized by dragging its own edge.
     static constexpr float kSplitterWidth = 7.0f;
-    static constexpr float kMinLeftWidth = 220.0f;
-    static constexpr float kMinRightWidth = 260.0f;
-    static constexpr float kMinMiddleWidth = 180.0f;
+    static constexpr float kMinLeftWidth = 320.0f;
+    static constexpr float kMinRightWidth = 320.0f;
+    static constexpr float kMinMiddleWidth = 360.0f;
     float leftWidth_ = 420.0f;
     float rightWidth_ = 380.0f;
-
-    // Drag state for the two handles.  Tracked per window rather than per handle
-    // because only one handle can be held at a time, and because the drag has to
-    // survive the cursor leaving the gutter between the press and the release.
-    bool splitterDragging_ = false;
-    float splitterStartX_ = 0.0f;
-    float splitterStartWidth_ = 0.0f;
     bool imguiReady_ = false;
     std::string version_;
     std::filesystem::path executableDirectory_;
@@ -2383,9 +2296,9 @@ private:
     bool lowPriority_ = false;
     bool threadOverride_ = false;
     int threads_ = 4;
-    bool showResources_ = true;
-    bool showHistory_ = true;
-    bool showLog_ = true;
+    bool showResources_ = false;
+    bool showHistory_ = false;
+    bool showLog_ = false;
     bool showAbout_ = false;
     bool logFollow_ = true;
     double lastResourceSample_ = 0.0;
