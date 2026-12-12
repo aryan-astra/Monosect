@@ -1204,10 +1204,7 @@ private:
                 ImGui::TextWrapped("%s", caveat.c_str());
             }
         }
-        const std::vector<UiModel::PartLine> lines = controller_->partLines();
-        if (lines.empty()) {
-            return;
-        }
+        if (plan->segments.empty()) { return; }
         if (ImGui::BeginTable("##parts", 5,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 34.0f);
@@ -1216,7 +1213,8 @@ private:
             ImGui::TableSetupColumn("method");
             ImGui::TableSetupColumn("boundary");
             ImGui::TableHeadersRow();
-            for (const UiModel::PartLine& line : lines) {
+            for (const auto& segment : plan->segments) {
+                const auto line = UiModel::partLine(segment);
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
                 ImGui::Text("%d", line.index);

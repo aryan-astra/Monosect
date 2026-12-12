@@ -110,11 +110,9 @@ MONOSECT_TEST(exact_boundaries_are_only_claimed_when_they_are_exact) {
     CHECK(!plan.segments.empty());
 
     // The first part always starts at the beginning of the file.
-    const auto lines = UiModel::partLines(plan);
-    CHECK_EQ(plan.segments.size(), lines.size());
-    if (!lines.empty()) {
-        CHECK(lines.front().boundary.find("start of the file") != std::string::npos);
-    }
+    const auto first = UiModel::partLine(plan.segments.front());
+    CHECK(first.boundary.find("start of the file") != std::string::npos);
+    CHECK_EQ(plan.segments.front().index, first.index);
 
     SegmentPlan moved = plan.segments.front();
     moved.startBoundary.exact = true;
@@ -122,6 +120,7 @@ MONOSECT_TEST(exact_boundaries_are_only_claimed_when_they_are_exact) {
     moved.startBoundary.requestedSeconds = Rational{4, 1};
     moved.startBoundary.actualSeconds = Rational{3, 1};
     moved.startSeconds = Rational{3, 1};
+    CHECK(UiModel::partLine(moved).boundary.find("earlier by") != std::string::npos);
     CHECK(!UiModel::boundaryIsExact(moved));   // requested != actual, so not exact
 
     moved.startBoundary.actualSeconds = Rational{4, 1};
