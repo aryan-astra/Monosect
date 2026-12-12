@@ -52,7 +52,7 @@ public:
         return probed;
     }
 
-    Result<SplitPlan> plan(const JobRequest& request, const JobEvents&) override {
+    Result<SplitPlan> plan(const JobRequest& request, const JobEvents& events) override {
         ++planCalls;
         if (planMode == PlanMode::Failure) {
             return Error(ErrorCode::ConstraintUnsatisfiable, failureMessage, "no boundary fits");
@@ -71,6 +71,7 @@ public:
             plan.planned = false;
             plan.failureExplanation = failureMessage;
         }
+        if (events.onPlanReady) { events.onPlanReady(plan); }
         return plan;
     }
 
@@ -97,9 +98,6 @@ public:
         }
         SplitPlan plan = planned.value();
         outcome.plan = plan;
-        if (events.onPlanReady) {
-            events.onPlanReady(plan);
-        }
         say(JobState::Planned, "plan ready");
         const int total = static_cast<int>(plan.segments.size());
         for (int index = 0; index < total; ++index) {
@@ -385,6 +383,7 @@ MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     controller.setSizeLimitBytes(120000);
     CHECK(controller.previewIsStale());
     controller.poll();
+    CHECK(controller.previewIsStale());
     CHECK(controller.snapshot().phase == SessionPhase::Planned);
     CHECK(controller.snapshot().statusHeadline.find("out of date") != std::string::npos);
 

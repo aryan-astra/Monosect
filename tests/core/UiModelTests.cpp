@@ -91,6 +91,7 @@ MONOSECT_TEST(the_limit_is_shown_as_exact_bytes) {
     const std::string explanation = UiModel::limitExplanation(constraint);
     CHECK(explanation.find("2,147,483,648") != std::string::npos);
     const std::string headline = UiModel::constraintHeadline(constraint);
+    CHECK_EQ(describeConstraint(constraint), headline);
     CHECK(headline.find("2.00 GiB") != std::string::npos);
     CHECK(headline.find("keyframe") != std::string::npos || headline.find("Keyframe") != std::string::npos);
 
