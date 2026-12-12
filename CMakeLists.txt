@@ -55,6 +55,16 @@ else ()
     endif ()
 endif ()
 
+# Keep debugging information in Debug and RelWithDebInfo. In the portable
+# configurations, give the linker individual functions and data to discard.
+if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(
+        "$<$<AND:$<CONFIG:Release,MinSizeRel>,$<COMPILE_LANGUAGE:C,CXX>>:-Os;-ffunction-sections;-fdata-sections>")
+    add_link_options("$<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections,-s>")
+    # Hashing the pinned media tools is CPU-bound on first launch.
+    set_property(SOURCE src/core/Sha256.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>")
+endif ()
+
 set(MONOSECT_CORE_SOURCES
     src/core/Result.cpp
     src/core/Bytes.cpp
@@ -251,8 +261,6 @@ if (MSVC)
     message(FATAL_ERROR "The GUI is built with MinGW-w64 g++ (see README.md).")
 endif ()
 
-add_compile_options(-O2)
-
 include(FetchContent)
 
 FetchContent_Declare(
@@ -286,6 +294,7 @@ add_library(imgui STATIC
 )
 target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_link_libraries(imgui PUBLIC glfw opengl32)
+target_compile_definitions(imgui PUBLIC "$<$<CONFIG:Release,MinSizeRel>:IMGUI_DISABLE_DEBUG_TOOLS>")
 
 # The Windows GUI.  Everything here is Windows-only: it is never compiled on the
 # development machine.  The decisions it shows live in monosect_uimodel, which is
@@ -317,7 +326,12 @@ add_executable(Monosect ${APP_SOURCES})
 target_include_directories(Monosect PRIVATE src "${MONOSECT_GENERATED_DIR}")
 target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 gdiplus winhttp
     shell32 comdlg32 ole32 pdh)   # folder/file dialogs, ShellExecute, performance counters
-target_compile_options(Monosect PRIVATE -O2 -march=x86-64-v2 -mtune=generic)
+target_compile_options(Monosect PRIVATE -march=x86-64-v2 -mtune=generic)
+if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Include only the runtime code the GUI uses instead of shipping three
+    # complete compiler DLLs. Windows APIs and the OpenGL driver stay dynamic.
+    target_link_options(Monosect PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-static>")
+endif ()
 set_target_properties(Monosect PROPERTIES WIN32_EXECUTABLE ON VERSION "${PROJECT_VERSION}")
 
 if (EXISTS "${MONOSECT_ICON_SQUARE}")
