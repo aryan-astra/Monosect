@@ -258,12 +258,8 @@ public:
     void requestResume();
     /// Applies the events the worker pushed.  Call once per frame; it never blocks.
     void poll();
-    /// True while the worker thread is running.  A worker that has finished but
-    /// has not been joined yet does not count as running, so a finished job never
-    /// blocks the next one.
-    [[nodiscard]] bool jobRunning() const noexcept {
-        return worker_.joinable() && !workerFinished_.load();
-    }
+    /// Keep input locked until the UI consumes the final result.
+    [[nodiscard]] bool jobRunning() const noexcept { return worker_.joinable(); }
     /// Waits for the worker to finish.  Used when the window closes and by tests.
     void waitForJob();
 
@@ -331,7 +327,7 @@ public:
     void startMerge();
     void requestMergeCancel();
     [[nodiscard]] bool mergeRunning() const noexcept {
-        return mergeBusy_.load();
+        return mergeWorker_.joinable();
     }
     /// Waits for a running merge to finish and joins its worker.  Used on shutdown
     /// and by the tests.
@@ -389,6 +385,7 @@ private:
         JobState state = JobState::Idle;
         std::string text;
         std::unique_ptr<SplitPlan> plan;
+        std::unique_ptr<Result<JobOutcome>> completion;
         int partIndex = 0;
         int partCount = 0;
         double fraction = 0.0;
@@ -396,9 +393,6 @@ private:
     };
 
     void pushLog(const std::string& line);
-    /// Joins the worker thread when it has already finished.  Never blocks on a
-    /// running job.
-    void reapFinishedWorker();
     /// Joins a finished merge worker.  Never blocks on a running one.
     void reapFinishedMergeWorker();
     void invalidatePreview();
@@ -431,25 +425,12 @@ private:
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> pauseRequested_{false};
     std::thread worker_;
-    std::atomic<bool> workerFinished_{true};
-    bool workerResultPending_ = false;
-    std::vector<SegmentOutcome> workerParts_;
-    std::string workerJobId_;
-    bool workerVerified_ = false;
-    std::vector<std::string> workerWarnings_;
-    bool workerCanceled_ = false;
-    std::mutex workerMutex_;
 
-    /// The merge session and its worker.  Separate from the split's because the two
-    /// cannot overlap: a user who starts a merge while a split is running has asked
-    /// for two jobs writing to the same output folder, and neither would finish
-    /// cleanly.  `mergeBusy_` is what enforces that on both sides.
     MergeSession merge_;
     std::optional<MergeSession> mergeResult_;
     std::thread mergeWorker_;
     std::atomic<bool> mergeWorkerFinished_{true};
     std::atomic<bool> mergeCancelRequested_{false};
-    std::atomic<bool> mergeBusy_{false};
 
     ResourceSample lastSample_;
     std::string databasePath_;
