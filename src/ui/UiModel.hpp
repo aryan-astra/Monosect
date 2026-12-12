@@ -104,7 +104,7 @@ public:
         std::string boundary;          // requested vs actual, or "start of file"
         bool exactBoundary = false;
     };
-    [[nodiscard]] static std::vector<PartLine> partLines(const SplitPlan& plan);
+    [[nodiscard]] static PartLine partLine(const SegmentPlan& segment);
     /// The summary above the table: how many parts, what the largest one is, and
     /// whether every prediction is inside the limit.
     [[nodiscard]] static std::string planSummary(const SplitPlan& plan);

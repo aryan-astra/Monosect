@@ -91,35 +91,30 @@ bool UiModel::boundaryIsExact(const SegmentPlan& segment) {
             compareRational(segment.startBoundary.requestedSeconds, segment.startBoundary.actualSeconds) == 0);
 }
 
-std::vector<UiModel::PartLine> UiModel::partLines(const SplitPlan& plan) {
-    std::vector<PartLine> lines;
-    lines.reserve(plan.segments.size());
-    for (const SegmentPlan& segment : plan.segments) {
-        PartLine line;
-        line.index = segment.index;
-        line.range = formatDuration(segment.startSeconds) + " - " + formatDuration(segment.endSeconds);
-        line.size = formatBytesShort(segment.predictedFileBytes) + " (" +
-                    formatBytesExact(segment.predictedFileBytes) + " predicted)";
-        line.method = segmentMethodName(segment.method);
-        line.exactBoundary = boundaryIsExact(segment);
-        if (!segment.startBoundary.requested) {
-            line.boundary = "start of the file";
-        } else {
-            line.boundary = "requested " + formatDuration(segment.startBoundary.requestedSeconds) + ", actual " +
-                            formatDuration(segment.startBoundary.actualSeconds);
-            const Rational delta = subtractRational(segment.startBoundary.actualSeconds,
-                                                    segment.startBoundary.requestedSeconds)
-                                       .value_or(Rational{0, 1});
-            if (!delta.isZero()) {
-                const bool late = delta.isPositive();
-                const Rational magnitude = late ? delta : Rational{-delta.numerator, delta.denominator};
-                line.boundary += " (" + std::string(late ? "later" : "earlier") + " by " +
-                                 formatDuration(magnitude) + ")";
-            }
+UiModel::PartLine UiModel::partLine(const SegmentPlan& segment) {
+    PartLine line;
+    line.index = segment.index;
+    line.range = formatDuration(segment.startSeconds) + " - " + formatDuration(segment.endSeconds);
+    line.size = formatBytesShort(segment.predictedFileBytes) + " (" +
+                formatBytesExact(segment.predictedFileBytes) + " predicted)";
+    line.method = segmentMethodName(segment.method);
+    line.exactBoundary = boundaryIsExact(segment);
+    if (!segment.startBoundary.requested) {
+        line.boundary = "start of the file";
+    } else {
+        line.boundary = "requested " + formatDuration(segment.startBoundary.requestedSeconds) + ", actual " +
+                        formatDuration(segment.startBoundary.actualSeconds);
+        const Rational delta = subtractRational(segment.startBoundary.actualSeconds,
+                                                segment.startBoundary.requestedSeconds)
+                                   .value_or(Rational{0, 1});
+        if (!delta.isZero()) {
+            const bool late = delta.isPositive();
+            const Rational magnitude = late ? delta : Rational{-delta.numerator, delta.denominator};
+            line.boundary += " (" + std::string(late ? "later" : "earlier") + " by " +
+                             formatDuration(magnitude) + ")";
         }
-        lines.push_back(std::move(line));
     }
-    return lines;
+    return line;
 }
 
 std::string UiModel::planSummary(const SplitPlan& plan) {

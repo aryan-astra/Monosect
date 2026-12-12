@@ -823,13 +823,6 @@ ProgressView UiController::progressView() const {
                              remaining);
 }
 
-std::vector<UiModel::PartLine> UiController::partLines() const {
-    if (snapshot_.plan.has_value()) {
-        return UiModel::partLines(snapshot_.plan.value());
-    }
-    return {};
-}
-
 JobStatusLine UiController::verificationLine() const {
     if (snapshot_.parts.empty()) {
         JobStatusLine line;

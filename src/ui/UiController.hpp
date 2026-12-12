@@ -371,9 +371,6 @@ public:
     /// The whole status line as the header shows it.
     [[nodiscard]] JobStatusLine statusLine() const;
     [[nodiscard]] ProgressView progressView() const;
-    /// The parts as the results table shows them, including the ones not written
-    /// yet (from the preview) - an unwritten part is shown as planned, not as done.
-    [[nodiscard]] std::vector<UiModel::PartLine> partLines() const;
     /// Verification summary of the last job, or the reason there is none.
     [[nodiscard]] JobStatusLine verificationLine() const;
 
