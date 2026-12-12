@@ -147,57 +147,49 @@ int UiController::addSource(const std::string& path) {
     if (item.displayName.empty()) { item.displayName = path; }
     item.status = "not read yet";
     queue_.push_back(std::move(item));
-    select(queue_.back().id);
+    setSelection(queue_.size() - 1);
     return queue_.back().id;
 }
 
 void UiController::removeSource(int id) {
     if (jobRunning() || mergeRunning()) { return; }
-    poll();
-    queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
-                                [id](const QueueItem& item) { return item.id == id; }),
-                 queue_.end());
-    if (selectedId_ == id) {
-        selectedId_ = queue_.empty() ? 0 : queue_.front().id;
-        probed_.reset();
-        discardPreview();
-        snapshot_ = SessionSnapshot{};
-        snapshot_.statusHeadline = queue_.empty() ? "No source selected" : "Select a source to read it";
-        snapshot_.statusDetail.clear();
-    }
+    const auto found = std::find_if(queue_.begin(), queue_.end(),
+                                    [id](const QueueItem& item) { return item.id == id; });
+    if (found == queue_.end()) { return; }
+    const auto removed = static_cast<std::size_t>(found - queue_.begin());
+    queue_.erase(found);
+    if (removed == selectedIndex_) { setSelection(0); }
+    else if (removed < selectedIndex_) { --selectedIndex_; }
 }
 
 void UiController::clearSources() {
     if (jobRunning() || mergeRunning()) { return; }
-    poll();
     queue_.clear();
-    selectedId_ = 0;
-    probed_.reset();
-    discardPreview();
-    snapshot_ = SessionSnapshot{};
+    setSelection(0);
 }
 
 void UiController::select(int id) {
-    if (jobRunning() || mergeRunning() || id == selectedId_) { return; }
-    poll();
+    if (jobRunning() || mergeRunning() || id == selectedId()) { return; }
     const auto found = std::find_if(queue_.begin(), queue_.end(),
                                     [id](const QueueItem& item) { return item.id == id; });
-    if (found == queue_.end()) {
-        return;
-    }
-    selectedId_ = id;
-    probed_.reset();
-    discardPreview();
-    snapshot_ = SessionSnapshot{};
-    found->probed = false;
-    found->status = "not read yet";
-    snapshot_.statusHeadline = "Not read yet - press Read";
+    if (found != queue_.end()) { setSelection(static_cast<std::size_t>(found - queue_.begin())); }
 }
 
-const QueueItem* UiController::selected() const {
-    const auto found = std::find_if(queue_.begin(), queue_.end(),
-                                    [this](const QueueItem& item) { return item.id == selectedId_; });
-    return found == queue_.end() ? nullptr : &*found;
+void UiController::setSelection(std::size_t index) {
+    selectedIndex_ = index;
+    probed_.reset();
+    previewStale_ = false;
+    snapshot_ = {};
+    if (queue_.empty()) { return; }
+    auto& item = queue_[index];
+    item.probed = false;
+    item.status = "not read yet";
+    item.problem.clear();
+    item.summary.clear();
+    item.sizeBytes = 0;
+    item.duration = {};
+    item.streamCount = 0;
+    snapshot_.statusHeadline = "Not read yet - press Read";
 }
 
 // -------------------------------------------------------------------------------------
@@ -212,37 +204,28 @@ void UiController::resetSplit() {
 
 void UiController::probeSelectedAsync() {
     if (jobRunning() || mergeRunning()) { return; }
-    resetSplit();
-    probed_.reset();
-    const auto* item = selected();
-    if (item == nullptr) {
-        snapshot_.phase = SessionPhase::Empty;
+    auto log = std::move(snapshot_.log);
+    setSelection(selectedIndex_);
+    snapshot_.log = std::move(log);
+    if (queue_.empty()) {
         snapshot_.statusHeadline = "Add a source first";
         snapshot_.tone = StatusTone::Warning;
         return;
     }
-    auto& entry = *std::find_if(queue_.begin(), queue_.end(),
-                               [this](const QueueItem& candidate) { return candidate.id == selectedId_; });
-    entry.probed = false;
-    entry.problem.clear();
-    entry.status = "reading";
-    entry.summary.clear();
-    entry.sizeBytes = 0;
-    entry.duration = {};
-    entry.streamCount = 0;
+    auto& item = queue_[selectedIndex_];
+    item.status = "reading";
     snapshot_.phase = SessionPhase::Probing;
-    snapshot_.statusHeadline = "Reading " + item->displayName;
+    snapshot_.statusHeadline = "Reading " + item.displayName;
     snapshot_.statusDetail = "Probing the container and indexing every packet.";
     snapshot_.tone = StatusTone::Working;
-    pushLog("probing " + item->path);
-    launch(Operation::Probe, [this, path = item->path](const JobEvents& events) {
+    pushLog("probing " + item.path);
+    launch(Operation::Probe, [this, path = item.path](const JobEvents& events) {
         return engine_.probe(path, events.shouldCancel);
     }, &UiController::finishProbe);
 }
 
 void UiController::finishProbe(Result<MediaModel> probed) {
-    auto& mutableItem = *std::find_if(queue_.begin(), queue_.end(),
-                                      [this](const QueueItem& entry) { return entry.id == selectedId_; });
+    auto& mutableItem = queue_[selectedIndex_];
     if (cancelRequested_) {
         mutableItem.status = "not read yet";
         snapshot_.phase = SessionPhase::Empty;
@@ -571,8 +554,9 @@ void UiController::requestCancel() {
     snapshot_.phase = SessionPhase::Cancelling;
     snapshot_.tone = StatusTone::Warning;
     snapshot_.statusHeadline = "Cancelling";
-    snapshot_.statusDetail = preparing() ? "Stopping the current read or preview."
-                                         : "Stopping FFmpeg. Already published parts stay on disk.";
+    snapshot_.statusDetail = preparing()
+        ? "Stopping the current read or preview."
+        : "Stopping FFmpeg and discarding the unfinished part. Already published parts stay on disk.";
 }
 
 void UiController::requestPause() {

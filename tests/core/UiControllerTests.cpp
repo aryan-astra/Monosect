@@ -232,6 +232,27 @@ MONOSECT_TEST(the_queue_is_one_source_at_a_time) {
     CHECK(controller.selected() == nullptr);
 }
 
+MONOSECT_TEST(removing_rows_preserves_the_selected_source_or_resets_its_replacement) {
+    FakeEngine engine;
+    UiController controller(engine);
+    const int first = controller.addSource("first.mkv");
+    const int second = controller.addSource("second.mkv");
+    readSource(controller);
+    const int third = controller.addSource("third.mkv");
+    readSource(controller);
+    controller.removeSource(first);
+    CHECK_EQ(third, controller.selectedId());
+    CHECK(controller.selected()->probed);
+    CHECK(controller.probedSource() != nullptr);
+    controller.removeSource(third);
+    CHECK_EQ(second, controller.selectedId());
+    CHECK(!controller.selected()->probed);
+    CHECK(controller.probedSource() == nullptr);
+    CHECK(controller.selected()->summary.empty());
+    controller.removeSource(second);
+    CHECK(controller.selected() == nullptr);
+}
+
 MONOSECT_TEST(source_reads_lock_the_selection_until_the_ui_consumes_the_result) {
     FakeEngine engine;
     UiController controller(engine);

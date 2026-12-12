@@ -200,9 +200,11 @@ public:
     void removeSource(int id);
     void clearSources();
     [[nodiscard]] const std::vector<QueueItem>& queue() const noexcept { return queue_; }
-    [[nodiscard]] int selectedId() const noexcept { return selectedId_; }
+    [[nodiscard]] int selectedId() const noexcept { return queue_.empty() ? 0 : queue_[selectedIndex_].id; }
     void select(int id);
-    [[nodiscard]] const QueueItem* selected() const;
+    [[nodiscard]] const QueueItem* selected() const noexcept {
+        return queue_.empty() ? nullptr : &queue_[selectedIndex_];
+    }
 
     // ---- probing ---------------------------------------------------------------------
     /// Starts a background read. poll() publishes metadata or the probe error.
@@ -379,6 +381,7 @@ private:
     void finishMergePreview(Result<MergePlan> plan);
     void clearMergeResult();
     void finishPreview(Result<SplitPlan> planned);
+    void setSelection(std::size_t index);
     void resetSplit();
     void finishProbe(Result<MediaModel> result);
     template<class Work, class T>
@@ -399,7 +402,7 @@ private:
     bool userEnabledHardwareDecoding_ = true;
     std::vector<QueueItem> queue_;
     int nextId_ = 1;
-    int selectedId_ = 0;
+    std::size_t selectedIndex_ = 0;
     std::optional<MediaModel> probed_;
     UserConstraint constraint_;
     NamingPolicy naming_;
