@@ -29,14 +29,17 @@ public:
 
     /// Container probe (streams, format, chapters).  Used for the source and for
     /// every written part.
-    [[nodiscard]] Result<MediaModel> probe(const std::filesystem::path& path);
+    [[nodiscard]] Result<MediaModel> probe(const std::filesystem::path& path,
+                                           const CancelCheck& shouldCancel = {});
 
     /// Packet index for a file.  Requires timestamps, so it is only run on files
     /// the container probe already accepted.
-    [[nodiscard]] Result<PacketIndex> packetIndex(const std::filesystem::path& path);
+    [[nodiscard]] Result<PacketIndex> packetIndex(const std::filesystem::path& path,
+                                                  const CancelCheck& shouldCancel = {});
 
     /// Convenience: probe + index in one call.
-    [[nodiscard]] Result<ProbeSnapshot> probeAll(const std::filesystem::path& path);
+    [[nodiscard]] Result<ProbeSnapshot> probeAll(const std::filesystem::path& path,
+                                                 const CancelCheck& shouldCancel = {});
 
     /// `ffprobe -version`, used to record the exact tool version in the job log.
     [[nodiscard]] Result<std::string> version();

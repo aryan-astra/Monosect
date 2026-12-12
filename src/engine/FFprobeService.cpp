@@ -93,7 +93,10 @@ Result<std::string> FFprobeService::version() {
     return lines.front();
 }
 
-Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path) {
+Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path, const CancelCheck& shouldCancel) {
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The container probe was cancelled."};
+    }
     auto key = keyFor(path);
     if (!key.has_value()) {
         return failure<MediaModel>(key.error());
@@ -107,10 +110,15 @@ Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path) {
     spec.program = ffprobePath_;
     spec.arguments = probeArguments(path.string(), /*wantChapters=*/true);
     spec.captureStdout = true;
+    ProcessCallbacks callbacks;
+    callbacks.shouldCancel = shouldCancel;
     const auto start = std::chrono::steady_clock::now();
-    const ProcessResult result = runner_.run(spec, ProcessCallbacks{});
+    const ProcessResult result = runner_.run(spec, callbacks);
     stats_.probeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ++stats_.containerProbes;
+    if (result.canceled || (shouldCancel && shouldCancel())) {
+        return Error{ErrorCode::ProcessCanceled, "The container probe was cancelled."};
+    }
     if (!result.launched || result.exitCode != 0) {
         return failure<MediaModel>(interpretProbeFailure(result, path));
     }
@@ -130,7 +138,10 @@ Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path) {
     return model;
 }
 
-Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& path) {
+Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& path, const CancelCheck& shouldCancel) {
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
     auto key = keyFor(path);
     if (!key.has_value()) {
         return failure<PacketIndex>(key.error());
@@ -145,7 +156,7 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     if (const auto found = cache_.find(key.value()); found != cache_.end()) {
         model = found->second.model;
     } else {
-        auto probed = probe(path);
+        auto probed = probe(path, shouldCancel);
         if (!probed.has_value()) {
             return failure<PacketIndex>(probed.error());
         }
@@ -156,10 +167,15 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     spec.program = ffprobePath_;
     spec.arguments = packetIndexArguments(path.string());
     spec.captureStdout = true;
+    ProcessCallbacks callbacks;
+    callbacks.shouldCancel = shouldCancel;
     const auto start = std::chrono::steady_clock::now();
-    const ProcessResult result = runner_.run(spec, ProcessCallbacks{});
+    const ProcessResult result = runner_.run(spec, callbacks);
     stats_.probeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ++stats_.packetProbes;
+    if (result.canceled || (shouldCancel && shouldCancel())) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
     if (!result.launched || result.exitCode != 0) {
         return failure<PacketIndex>(interpretProbeFailure(result, path));
     }
@@ -170,6 +186,9 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     }
     std::size_t withoutTimestamp = 0;
     auto index = parsePacketSection(document.value(), model, &withoutTimestamp);
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
     if (!index.has_value()) {
         return index;
     }
@@ -209,9 +228,9 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     return index;
 }
 
-Result<ProbeSnapshot> FFprobeService::probeAll(const std::filesystem::path& path) {
+Result<ProbeSnapshot> FFprobeService::probeAll(const std::filesystem::path& path, const CancelCheck& shouldCancel) {
     ProbeSnapshot snapshot;
-    auto index = packetIndex(path);
+    auto index = packetIndex(path, shouldCancel);
     if (!index.has_value()) {
         return failure<ProbeSnapshot>(index.error());
     }
@@ -231,9 +250,9 @@ Result<ProbeSnapshot> FFprobeService::probeAll(const std::filesystem::path& path
                      "path: " + path.string(), "Try again."};
     }
     snapshot.container = found->second.model;
-    snapshot.packets = index.value();
+    snapshot.packets = std::move(index.value());
     snapshot.hasPacketIndex = true;
-    snapshot.packetsWithoutTimestamp = index.value().untimedPacketCount();
+    snapshot.packetsWithoutTimestamp = snapshot.packets.untimedPacketCount();
     snapshot.packetsRejected = 0;
     return snapshot;
 }
