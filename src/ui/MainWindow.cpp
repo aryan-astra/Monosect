@@ -649,8 +649,6 @@ private:
         VerificationPolicy policy;
         policy.enforceSizeLimit = true;         // not switchable: an oversized part is a defect
         policy.enforceDurationLimit = true;
-        policy.checkStreamSignatures = verifyStreams_;
-        policy.requireKeyframeStart = verifyKeyframeStart_;
         policy.decodeCheck = verifyDecode_;
         controller_->setVerificationPolicy(policy);
         controller_->setLowPriority(lowPriority_);
@@ -924,7 +922,7 @@ private:
             drawMergePanel();
         } else {
             drawRunPanel();
-            if (controller_->preview()) { drawPlanPanel(); }
+            if (controller_->preview() && controller_->snapshot().parts.empty()) { drawPlanPanel(); }
             if (!controller_->snapshot().parts.empty() || !controller_->snapshot().warnings.empty()) {
                 drawResultsPanel();
             }
@@ -1013,10 +1011,6 @@ private:
 
     void drawSourcePanel() {
         ImGui::SeparatorText("Source");
-        if (!controller_) {
-            ImGui::TextDisabled("Waiting for the toolchain.");
-            return;
-        }
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
         if (ImGui::Button("Add files...")) {
             chooseFiles();
@@ -1066,10 +1060,6 @@ private:
 
     void drawConstraintPanel() {
         ImGui::SeparatorText("Limits");
-        if (!controller_) {
-            ImGui::TextDisabled("Waiting for the toolchain.");
-            return;
-        }
         UserConstraint& constraint = controller_->constraint();
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
 
@@ -1113,13 +1103,12 @@ private:
         const char* modes[] = {"Stream copy (bit-identical)", "Keyframe-aligned copy (default)",
                                "Smart cut (re-encode near the cuts)", "Full re-encode"};
         ImGui::TextUnformatted("How to cut");
+        helpMarker(HelpContent::find(HelpTopicId::PreservationModes), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::Combo("##mode", &preservationIndex_, modes, 4)) {
             applySettingsToController();
         }
-        helpMarker(HelpContent::find(HelpTopicId::PreservationModes), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::TextWrapped("%s", preservationModeGuarantee(constraint.preservation));
-        ImGui::TextWrapped("%s", preservationModeDetail(constraint.preservation).c_str());
 
         if (ImGui::Checkbox("Limit the number of parts", &maxPartsEnabled_)) {
             applySettingsToController();
@@ -1136,11 +1125,11 @@ private:
 
         ImGui::SeparatorText("Output");
         ImGui::TextUnformatted("File name pattern");
+        helpMarker(HelpContent::find(HelpTopicId::OutputNaming), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::InputText("##pattern", namingBuffer_, sizeof(namingBuffer_))) {
             applySettingsToController();
         }
-        helpMarker(HelpContent::find(HelpTopicId::OutputNaming), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::TextUnformatted("Destination folder");
         ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
         ImGui::InputText("##outdir", outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_),
@@ -1161,7 +1150,7 @@ private:
 
         // The constraint report is the engine's verdict, shown as is.
         const ConstraintReport report = controller_->validate();
-        if (!report.valid) {
+        if (controller_->selected() && !report.valid) {
             for (const ConstraintIssue& issue : report.issues) {
                 if (issue.severity == ConstraintIssue::Severity::Error) {
                     ImGui::TextColored(toneColor(StatusTone::Bad), "%s", issue.message.c_str());
@@ -1175,40 +1164,41 @@ private:
     }
 
     void drawRunPanel() {
-        ImGui::SeparatorText("Run");
-        if (!controller_) {
-            ImGui::TextDisabled("Waiting for the toolchain.");
-            return;
-        }
-        if (ImGui::Button("Merge files instead...")) {
+        ImGui::SeparatorText("Split");
+        const bool running = controller_->jobRunning();
+        ImGui::BeginDisabled(running);
+        if (ImGui::Button("Merge files...")) {
             controller_->showMerge();
-            // Seed the output folder from the split one: the user is almost always
-            // splitting and re-joining into the same place, and an empty field that
-            // must be filled before the button does anything is a needless step.
             if (mergeOutputBuffer_[0] == '\0') {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s",
                               controller_->outputDirectory().c_str());
+                controller_->merge().outputDirectory = mergeOutputBuffer_;
             }
         }
-        helpMarker(HelpContent::find(HelpTopicId::Merge), [this](HelpTopicId id) { controller_->showHelp(id); });
-        const bool running = controller_->jobRunning();
-        const ConstraintReport report = controller_->validate();
-        const bool canStart = report.valid && !running && controller_->selected() != nullptr;
+        ImGui::EndDisabled();
+        if (!controller_->selected()) {
+            ImGui::TextWrapped("Drop a file here or choose Add files (Ctrl+O).");
+            return;
+        }
         const float buttonWidth = std::max(80.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
-        ImGui::BeginDisabled(running || controller_->selected() == nullptr);
-        if (ImGui::Button("Preview plan", ImVec2(buttonWidth, 0.0f))) {
-            controller_->previewPlan(controller_->outputDirectory());
+        if (!running) {
+            ImGui::BeginDisabled(!controller_->validate().valid);
+            if (ImGui::Button("Preview plan", ImVec2(buttonWidth, 0))) {
+                controller_->previewPlan(controller_->outputDirectory());
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Start split", ImVec2(buttonWidth, 0))) {
+                controller_->start(controller_->outputDirectory());
+            }
+            ImGui::EndDisabled();
+            const auto& state = controller_->snapshot();
+            if (state.phase == SessionPhase::Failed || state.canceled) {
+                ImGui::TextWrapped("%s", state.statusDetail.c_str());
+            }
+            return;
         }
-        helpMarker(HelpContent::find(HelpTopicId::Boundaries), [this](HelpTopicId id) { controller_->showHelp(id); });
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!canStart);
-        if (ImGui::Button("Start", ImVec2(buttonWidth, 0.0f))) {
-            controller_->start(controller_->outputDirectory());
-        }
-        ImGui::EndDisabled();
-        if (running) {
+        {
             if (ImGui::Button("Cancel", ImVec2(buttonWidth, 0.0f))) {
                 controller_->requestCancel();
             }
@@ -1227,9 +1217,6 @@ private:
         const std::string count = std::to_string(progress.partsDone) + " / " + std::to_string(progress.partsTotal);
         ImGui::ProgressBar(fraction, ImVec2(-1.0f, 0.0f), count.c_str());
         ImGui::TextWrapped("%s", progress.describe().c_str());
-        if (progress.etaExplanation.empty() && progress.secondsRemaining.has_value()) {
-            ImGui::TextDisabled("The estimate comes from the parts already written; it is not a promise.");
-        }
         const SessionSnapshot& snapshot = controller_->snapshot();
         if (!snapshot.stage.empty() && running) {
             ImGui::TextDisabled("%s", snapshot.stage.c_str());
@@ -1238,14 +1225,7 @@ private:
 
     void drawPlanPanel() {
         ImGui::SeparatorText("Plan");
-        if (!controller_) {
-            return;
-        }
-        const std::optional<SplitPlan>& plan = controller_->preview();
-        if (!plan.has_value()) {
-            ImGui::TextDisabled("No plan yet. Set the limits and press Preview plan.");
-            return;
-        }
+        const auto& plan = controller_->preview();
         ImGui::TextWrapped("%s", UiModel::planSummary(plan.value()).c_str());
         if (controller_->previewIsStale()) {
             ImGui::TextColored(toneColor(StatusTone::Warning),
@@ -1309,10 +1289,7 @@ private:
             ImGui::TextWrapped("%s", warning.c_str());
             ImGui::PopStyleColor();
         }
-        if (snapshot.parts.empty()) {
-            ImGui::TextDisabled("Nothing has been written yet.");
-            return;
-        }
+        if (snapshot.parts.empty()) { return; }
         if (ImGui::BeginTable("##results", 6,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 34.0f);
@@ -1525,39 +1502,29 @@ private:
             ImGui::EndTooltip();
         }
 
-        ImGui::TextDisabled("Files are joined in this order, without re-encoding.");
+        ImGui::TextWrapped("Drop files here or choose Add files. Files join in the order shown.");
 
-        // The ids are copied before the loop.  removeMergeInput erases from the very
-        // vector this loop was iterating, so clicking "remove" on row 0 of three
-        // invalidated the iterator and shifted every later index - the loop then
-        // visited the row that had been third and skipped the one that had been second.
-        // Indexing by position into a list that the loop itself edits is the whole bug;
-        // iterating a snapshot of the identities is the fix.
-        const std::vector<std::string> orderedIds = merge.inputs;
-        for (std::size_t i = 0; i < orderedIds.size(); ++i) {
+        // Apply a single edit after drawing so row indexes stay valid.
+        std::optional<std::size_t> edit;
+        int direction = 0;
+        for (std::size_t i = 0; i < merge.inputs.size(); ++i) {
             ImGui::PushID(static_cast<int>(i));
-            ImGui::TextUnformatted(orderedIds[i].c_str());
-            // The offset goes negative once the column is narrower than the buttons
-            // need, and ImGui treats a negative SameLine offset as a real position, so
-            // the buttons were drawn to the *left* of the name and outside the panel.
-            // The column is now draggable, which makes that trivial to reach.
-            const float buttons = 150.0f;
-            if (ImGui::GetContentRegionAvail().x > buttons) {
-                ImGui::SameLine(ImGui::GetContentRegionAvail().x - buttons);
-            } else {
-                ImGui::SameLine();
-                ImGui::NewLine();
-            }
-            if (ImGui::SmallButton("up") && i > 0) {
-                controller_->moveMergeInput(i, -1);
-            }
-            if (ImGui::SmallButton("down")) {
-                controller_->moveMergeInput(i, 1);
-            }
-            if (ImGui::SmallButton("remove")) {
-                controller_->removeMergeInput(i);
-            }
+            ImGui::BeginDisabled(i == 0);
+            if (ImGui::SmallButton("Up")) { edit = i; direction = -1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(i + 1 == merge.inputs.size());
+            if (ImGui::SmallButton("Down")) { edit = i; direction = 1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Remove")) { edit = i; }
+            ImGui::SameLine();
+            ImGui::TextWrapped("%zu. %s", i + 1, merge.inputs[i].c_str());
             ImGui::PopID();
+        }
+        if (edit) {
+            if (direction) { controller_->moveMergeInput(*edit, direction); }
+            else { controller_->removeMergeInput(*edit); }
         }
         if (merge.inputs.size() < 2) {
             ImGui::TextDisabled("A merge needs at least two files.");
@@ -2290,8 +2257,6 @@ private:
     int preservationIndex_ = 1;
     bool maxPartsEnabled_ = false;
     int maxParts_ = 10;
-    bool verifyStreams_ = true;
-    bool verifyKeyframeStart_ = true;
     bool verifyDecode_ = false;
     bool lowPriority_ = false;
     bool threadOverride_ = false;
