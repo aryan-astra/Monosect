@@ -31,13 +31,9 @@ if (-not $OmitMediaTools) {
         Copy-Item -LiteralPath (Join-Path $ToolsDirectory $notice) -Destination $stage
     }
 }
-foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+foreach ($file in @('LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'Monosect-icon-square.png', 'Monosect-full-logo.png')) {
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
 }
-# The repository banner is not a runtime asset.
-Get-Content -LiteralPath (Join-Path $repo 'README.md') -Encoding utf8 |
-    Where-Object { $_ -notmatch '^\s*<img src="Monosect-full-logo\.png"' } |
-    Set-Content -LiteralPath (Join-Path $stage 'README.md') -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $repo 'docs/licenses') -Destination $stage -Recurse
 New-Item -ItemType Directory -Path (Join-Path $stage 'docs') | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'docs/PRODUCTION_READINESS.md') -Destination (Join-Path $stage 'docs')

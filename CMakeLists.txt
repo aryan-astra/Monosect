@@ -302,6 +302,7 @@ target_compile_definitions(imgui PUBLIC "$<$<CONFIG:Release,MinSizeRel>:IMGUI_DI
 set(APP_SOURCES
     src/main.cpp
     src/ui/MainWindow.cpp
+    src/ui/Branding.cpp
     src/engine/FFmpegBootstrap.cpp
     resources/Monosect.rc
 )
@@ -321,7 +322,7 @@ file(WRITE "${MONOSECT_GENERATED_DIR}/monosect_version.rc"
 
 add_executable(Monosect ${APP_SOURCES})
 target_include_directories(Monosect PRIVATE src "${MONOSECT_GENERATED_DIR}")
-target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 winhttp
+target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 gdiplus winhttp
     shell32 comdlg32 ole32 pdh)   # folder/file dialogs, ShellExecute, performance counters
 target_compile_options(Monosect PRIVATE -march=x86-64-v2 -mtune=generic)
 if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -330,3 +331,8 @@ if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_link_options(Monosect PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-static>")
 endif ()
 set_target_properties(Monosect PROPERTIES WIN32_EXECUTABLE ON VERSION "${PROJECT_VERSION}")
+
+foreach (asset IN ITEMS Monosect-icon-square.png Monosect-full-logo.png)
+    add_custom_command(TARGET Monosect POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${asset}" "$<TARGET_FILE_DIR:Monosect>/${asset>")
+endforeach ()
