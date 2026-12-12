@@ -341,7 +341,13 @@ ConstraintReport validateConstraint(const UserConstraint& constraint, const Medi
             ConstraintIssue{ConstraintIssue::Severity::Warning, std::move(message), std::move(remedy)});
     };
 
-    if (!constraint.hasAnyHardLimit() && !constraint.splitAtSeconds.has_value() &&
+    if (constraint.size && !constraint.hasSizeLimit()) {
+        error("Enter a positive size.", "Clear the size checkbox to use only a duration.");
+    }
+    if (constraint.duration && !constraint.hasDurationLimit()) {
+        error("Enter a positive duration.", "Use seconds or hh:mm:ss, or clear the duration checkbox.");
+    }
+    if (!constraint.size && !constraint.duration && !constraint.splitAtSeconds.has_value() &&
         !constraint.targetPartSeconds.has_value()) {
         error("No limit and no split position were given.",
               "Set a maximum size or duration, or a position to cut at.");

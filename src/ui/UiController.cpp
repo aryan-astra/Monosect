@@ -241,13 +241,7 @@ void UiController::invalidatePreview() {
 }
 
 void UiController::setSizeLimitBytes(ByteCount bytes) {
-    if (bytes > 0) {
-        SizeLimit limit;
-        limit.maxBytes = bytes;
-        constraint_.size = limit;
-    } else {
-        constraint_.size.reset();
-    }
+    constraint_.size = SizeLimit{bytes, std::nullopt};
     invalidatePreview();
 }
 
@@ -257,11 +251,7 @@ void UiController::clearSizeLimit() {
 }
 
 void UiController::setDurationLimit(Rational seconds) {
-    if (seconds.isPositive()) {
-        constraint_.duration = DurationLimit{seconds};
-    } else {
-        constraint_.duration.reset();
-    }
+    constraint_.duration = DurationLimit{seconds};
     invalidatePreview();
 }
 

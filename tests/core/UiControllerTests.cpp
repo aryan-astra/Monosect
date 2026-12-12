@@ -360,6 +360,23 @@ MONOSECT_TEST(the_constraint_is_validated_against_the_source_and_the_naming_patt
     CHECK(controller.validate().valid);
 }
 
+MONOSECT_TEST(an_invalid_enabled_limit_cannot_be_hidden_by_another_limit) {
+    FakeEngine engine;
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    controller.probeSelected();
+    controller.setSizeLimitBytes(200000);
+    controller.setDurationLimit({0, 1});
+    CHECK(!controller.validate().valid);
+    controller.clearDurationLimit();
+    CHECK(controller.validate().valid);
+    controller.setDurationLimit({60, 1});
+    controller.setSizeLimitBytes(0);
+    CHECK(!controller.validate().valid);
+    controller.clearSizeLimit();
+    CHECK(controller.validate().valid);
+}
+
 MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     FakeEngine engine;
     UiController controller(engine);
