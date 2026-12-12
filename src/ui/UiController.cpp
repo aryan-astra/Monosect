@@ -943,22 +943,32 @@ void UiController::moveMergeInput(std::size_t index, int delta) {
     merge_.planSummary.clear();
 }
 
-void UiController::previewMerge(const std::string& outputDirectory, const std::string& outputName) {
+void UiController::clearMergeResult() {
+    merge_.succeeded = false;
+    merge_.canceled = false;
+    merge_.verified = false;
+    merge_.findings.clear();
+    merge_.warnings.clear();
+    merge_.message.clear();
+    merge_.headline.clear();
+    merge_.jobId.clear();
+    merge_.path.clear();
+    merge_.fileSizeBytes = 0;
+    merge_.duration = {};
+    merge_.durationKnown = false;
+}
+
+void UiController::previewMergeAsync(const std::string& outputDirectory, const std::string& outputName) {
     if (jobRunning() || mergeRunning()) { return; }
-    poll();
     merge_.outputDirectory = outputDirectory;
     merge_.outputName = outputName;
     merge_.planned = false;
     merge_.planSummary.clear();
     merge_.planProblem.clear();
-    merge_.warnings.clear();
+    clearMergeResult();
 
     if (merge_.inputs.size() < 2) {
         merge_.planProblem = "A merge needs at least two files.";
-        return;
-    }
-    if (jobRunning() || mergeRunning()) {
-        merge_.planProblem = "Another job is running. Wait for it to finish.";
         return;
     }
     if (outputDirectory.empty()) {
@@ -966,20 +976,26 @@ void UiController::previewMerge(const std::string& outputDirectory, const std::s
         return;
     }
 
-    MergeJobRequest request = makeMergeRequest();
-    JobEvents events;
-    events.onLog = [this](const std::string& line) { pushLog(line); };
-    const Result<MergePlan> plan = engine_.planMerge(request, events);
-    if (!plan.has_value()) {
-        // The refusal is shown as the plan's own problem rather than thrown away:
-        // "these two files have different codecs" is the answer the user needs.
+    merge_.running = true;
+    merge_.headline = "Checking merge compatibility...";
+    launch(Operation::MergePreview, [this, request = makeMergeRequest()](const JobEvents& events) {
+        return engine_.planMerge(request, events);
+    }, &UiController::finishMergePreview);
+}
+
+void UiController::finishMergePreview(Result<MergePlan> plan) {
+    merge_.running = false;
+    merge_.headline.clear();
+    if (cancelRequested_) {
+        merge_.planProblem = "Merge preview cancelled.";
+    } else if (!plan) {
         merge_.planProblem = plan.error().toString();
-        return;
-    }
-    merge_.planned = true;
-    merge_.planSummary = plan.value().describe();
-    for (const std::string& warning : plan.value().warnings) {
-        merge_.warnings.push_back(warning);
+    } else if (!plan.value().planned) {
+        merge_.planProblem = plan.value().failureExplanation;
+    } else {
+        merge_.planned = true;
+        merge_.planSummary = plan.value().describe();
+        merge_.warnings = std::move(plan.value().warnings);
     }
 }
 
@@ -1018,15 +1034,9 @@ void UiController::startMerge() {
         return;
     }
 
+    clearMergeResult();
     merge_.running = true;
-    merge_.succeeded = false;
-    merge_.verified = false;
-    merge_.findings.clear();
-    merge_.warnings.clear();
-    merge_.message.clear();
     merge_.headline = "Joining " + std::to_string(merge_.inputs.size()) + " files...";
-    merge_.fileSizeBytes = 0;
-    merge_.durationKnown = false;
 
     launch(Operation::Merge, [this, request = makeMergeRequest()](const JobEvents& events) mutable {
         request.ffmpegVersion = engine_.ffmpegVersion();

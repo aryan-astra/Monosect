@@ -251,7 +251,8 @@ public:
         return operation_ == Operation::Probe || operation_ == Operation::SplitPreview || operation_ == Operation::Split;
     }
     [[nodiscard]] bool preparing() const noexcept {
-        return operation_ == Operation::Probe || operation_ == Operation::SplitPreview;
+        return operation_ == Operation::Probe || operation_ == Operation::SplitPreview ||
+               operation_ == Operation::MergePreview;
     }
     /// Waits for the worker to finish.  Used when the window closes and by tests.
     void waitForJob();
@@ -314,12 +315,14 @@ public:
     void moveMergeInput(std::size_t index, int delta);
     /// Plans the merge without writing.  Refuses (and says why) with fewer than two
     /// inputs, or while a split job is running.
-    void previewMerge(const std::string& outputDirectory, const std::string& outputName);
+    void previewMergeAsync(const std::string& outputDirectory, const std::string& outputName);
     /// Runs the merge on a worker thread.  Refuses (and says why) when there is no
     /// valid plan, or a job of either kind is already running.
     void startMerge();
     void requestMergeCancel();
-    [[nodiscard]] bool mergeRunning() const noexcept { return operation_ == Operation::Merge; }
+    [[nodiscard]] bool mergeRunning() const noexcept {
+        return operation_ == Operation::MergePreview || operation_ == Operation::Merge;
+    }
     /// Waits for a running merge to finish and joins its worker.  Used on shutdown
     /// and by the tests.
     void waitForMerge();
@@ -372,7 +375,9 @@ public:
     [[nodiscard]] JobStatusLine verificationLine() const;
 
 private:
-    enum class Operation { Idle, Probe, SplitPreview, Split, Merge };
+    enum class Operation { Idle, Probe, SplitPreview, Split, MergePreview, Merge };
+    void finishMergePreview(Result<MergePlan> plan);
+    void clearMergeResult();
     void finishPreview(Result<SplitPlan> planned);
     void resetSplit();
     void finishProbe(Result<MediaModel> result);
