@@ -302,13 +302,10 @@ target_compile_definitions(imgui PUBLIC "$<$<CONFIG:Release,MinSizeRel>:IMGUI_DI
 set(APP_SOURCES
     src/main.cpp
     src/ui/MainWindow.cpp
-    src/ui/Branding.cpp
     src/engine/FFmpegBootstrap.cpp
     resources/Monosect.rc
 )
 
-set(MONOSECT_ICON_SQUARE "${CMAKE_SOURCE_DIR}/Monosect-icon-square.png")
-set(MONOSECT_LOGO_FULL "${CMAKE_SOURCE_DIR}/Monosect-full-logo.png")
 # The resource compiler cannot see CMake's variables, and hardcoding the version in
 # two places guarantees they drift.  So the numbers are written out as macros and
 # included by resources/Monosect.rc: version.txt stays the single source of truth for
@@ -324,7 +321,7 @@ file(WRITE "${MONOSECT_GENERATED_DIR}/monosect_version.rc"
 
 add_executable(Monosect ${APP_SOURCES})
 target_include_directories(Monosect PRIVATE src "${MONOSECT_GENERATED_DIR}")
-target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 gdiplus winhttp
+target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 winhttp
     shell32 comdlg32 ole32 pdh)   # folder/file dialogs, ShellExecute, performance counters
 target_compile_options(Monosect PRIVATE -march=x86-64-v2 -mtune=generic)
 if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -333,12 +330,3 @@ if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_link_options(Monosect PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-static>")
 endif ()
 set_target_properties(Monosect PROPERTIES WIN32_EXECUTABLE ON VERSION "${PROJECT_VERSION}")
-
-if (EXISTS "${MONOSECT_ICON_SQUARE}")
-    add_custom_command(TARGET Monosect POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MONOSECT_ICON_SQUARE}" "$<TARGET_FILE_DIR:Monosect>/Monosect-icon-square.png")
-endif ()
-if (EXISTS "${MONOSECT_LOGO_FULL}")
-    add_custom_command(TARGET Monosect POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MONOSECT_LOGO_FULL}" "$<TARGET_FILE_DIR:Monosect>/Monosect-full-logo.png")
-endif ()
