@@ -31,7 +31,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -192,13 +191,7 @@ public:
     /// MonoSect has not asked yet is not a machine without a GPU.
     explicit UiController(UiEngine& engine, HardwareCapabilitySource* hardware = nullptr);
 
-    /// Stops and joins both workers.
-    ///
-    /// A std::thread that is still joinable when it is destroyed calls
-    /// std::terminate, so a controller that went out of scope with a merge in flight
-    /// took the whole process down with it.  MainWindow cancels and joins both workers
-    /// explicitly before it resets the controller; this is the backstop that makes the
-    /// same mistake impossible anywhere else, including in the tests.
+    /// Cancels and joins any pending work before releasing callbacks.
     ~UiController();
 
     // ---- the queue -------------------------------------------------------------------
@@ -255,7 +248,7 @@ public:
     /// Applies the events the worker pushed.  Call once per frame; it never blocks.
     void poll();
     /// Keep input locked until the UI consumes the final result.
-    [[nodiscard]] bool jobRunning() const noexcept { return worker_.joinable(); }
+    [[nodiscard]] bool jobRunning() const noexcept { return operation_ == Operation::Split; }
     /// Waits for the worker to finish.  Used when the window closes and by tests.
     void waitForJob();
 
@@ -322,9 +315,7 @@ public:
     /// valid plan, or a job of either kind is already running.
     void startMerge();
     void requestMergeCancel();
-    [[nodiscard]] bool mergeRunning() const noexcept {
-        return mergeWorker_.joinable();
-    }
+    [[nodiscard]] bool mergeRunning() const noexcept { return operation_ == Operation::Merge; }
     /// Waits for a running merge to finish and joins its worker.  Used on shutdown
     /// and by the tests.
     void waitForMerge();
@@ -377,21 +368,14 @@ public:
     [[nodiscard]] JobStatusLine verificationLine() const;
 
 private:
-    struct PendingEvent {
-        enum class Kind { State, Log, Plan, Progress } kind = Kind::Log;
-        JobState state = JobState::Idle;
-        std::string text;
-        std::unique_ptr<SplitPlan> plan;
-        std::unique_ptr<Result<JobOutcome>> completion;
-        int partIndex = 0;
-        int partCount = 0;
-        double fraction = 0.0;
-        std::string stage;
-    };
-
+    enum class Operation { Idle, Split, Merge };
+    template<class Work, class T>
+    void launch(Operation operation, Work work, void (UiController::*finish)(Result<T>));
+    void post(std::function<void()> event);
+    void applyState(JobState state, const std::string& message);
+    void finishSplit(Result<JobOutcome> result);
+    void finishMerge(Result<MergeOutcome> result);
     void pushLog(const std::string& line);
-    /// Joins a finished merge worker.  Never blocks on a running one.
-    void reapFinishedMergeWorker();
     void invalidatePreview();
     [[nodiscard]] JobRequest makeRequest() const;
     [[nodiscard]] MergeJobRequest makeMergeRequest() const;
@@ -418,16 +402,12 @@ private:
     double jobStartSeconds_ = 0.0;
 
     std::mutex eventMutex_;
-    std::deque<PendingEvent> events_;
+    std::vector<std::function<void()>> events_;
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> pauseRequested_{false};
+    Operation operation_ = Operation::Idle;
     std::thread worker_;
-
     MergeSession merge_;
-    std::optional<MergeSession> mergeResult_;
-    std::thread mergeWorker_;
-    std::atomic<bool> mergeWorkerFinished_{true};
-    std::atomic<bool> mergeCancelRequested_{false};
 
     ResourceSample lastSample_;
     std::string databasePath_;

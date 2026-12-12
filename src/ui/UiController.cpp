@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <filesystem>
+#include <system_error>
 
 namespace monosect::core {
 
@@ -95,6 +97,41 @@ double steadyNow() {
 
 UiController::UiController(UiEngine& engine, HardwareCapabilitySource* hardware)
     : engine_(engine), hardware_(hardware) {}
+
+// Only the UI thread touches session state. Workers enqueue callbacks in order,
+// ending with a single completion that unlocks the engine for the next request.
+void UiController::post(std::function<void()> event) {
+    std::lock_guard lock(eventMutex_);
+    events_.push_back(std::move(event));
+}
+
+template<class Work, class T>
+void UiController::launch(Operation operation, Work work, void (UiController::*finish)(Result<T>)) {
+    operation_ = operation;
+    cancelRequested_ = false;
+    pauseRequested_ = false;
+    try {
+        worker_ = std::thread([this, work = std::move(work), events = makeEvents(), finish]() mutable {
+            auto run = [&]() -> Result<T> {
+                try {
+                    return work(events);
+                } catch (const std::exception& error) {
+                    return Error{ErrorCode::Internal, "Media processing failed.", error.what()};
+                } catch (...) {
+                    return Error{ErrorCode::Internal, "The media engine stopped unexpectedly."};
+                }
+            };
+            post([this, finish, result = run()]() mutable {
+                if (worker_.joinable()) { worker_.join(); }
+                operation_ = Operation::Idle;
+                (this->*finish)(std::move(result));
+            });
+        });
+    } catch (const std::system_error& error) {
+        operation_ = Operation::Idle;
+        (this->*finish)(Error{ErrorCode::Internal, "Could not start the worker.", error.what()});
+    }
+}
 
 // -------------------------------------------------------------------------------------
 // Queue
@@ -330,8 +367,6 @@ JobRequest UiController::makeRequest() const {
     request.databasePath = databasePath_;
     request.recordHistory = true;
     request.jobTag = "ui";
-    request.ffmpegVersion = engine_.ffmpegVersion();
-    request.ffprobeVersion = engine_.ffprobeVersion();
     return request;
 }
 
@@ -414,40 +449,35 @@ void UiController::discardPreview() {
 
 JobEvents UiController::makeEvents() {
     JobEvents events;
-    events.onState = [this](JobState state, const std::string& message) {
-        std::lock_guard<std::mutex> lock(eventMutex_);
-        PendingEvent event;
-        event.kind = PendingEvent::Kind::State;
-        event.state = state;
-        event.text = message;
-        events_.push_back(std::move(event));
-    };
     events.onLog = [this](const std::string& line) {
-        std::lock_guard<std::mutex> lock(eventMutex_);
-        PendingEvent event;
-        event.kind = PendingEvent::Kind::Log;
-        event.text = line;
-        events_.push_back(std::move(event));
+        post([this, line] { pushLog(line); });
+    };
+    events.shouldCancel = [this] { return cancelRequested_.load(); };
+    if (operation_ != Operation::Split) { return events; }
+
+    events.shouldPause = [this] { return pauseRequested_.load(); };
+    events.onState = [this](JobState state, const std::string& message) {
+        // The final status and verification details must appear together.
+        if (state == JobState::Completed || state == JobState::Cancelled || state == JobState::Failed) { return; }
+        post([this, state, message] {
+            if (!cancelRequested_) { applyState(state, message); }
+        });
     };
     events.onPlanReady = [this](const SplitPlan& plan) {
-        std::lock_guard<std::mutex> lock(eventMutex_);
-        PendingEvent event;
-        event.kind = PendingEvent::Kind::Plan;
-        event.plan = std::make_unique<SplitPlan>(plan);
-        events_.push_back(std::move(event));
+        post([this, plan = SplitPlan(plan)]() mutable {
+            snapshot_.plan = std::move(plan);
+            previewStale_ = false;
+            snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
+        });
     };
-    events.onProgress = [this](int partIndex, int partCount, double fraction, const std::string& stage) {
-        std::lock_guard<std::mutex> lock(eventMutex_);
-        PendingEvent event;
-        event.kind = PendingEvent::Kind::Progress;
-        event.partIndex = partIndex;
-        event.partCount = partCount;
-        event.fraction = fraction;
-        event.stage = stage;
-        events_.push_back(std::move(event));
+    events.onProgress = [this](int index, int total, double fraction, const std::string& stage) {
+        post([this, index, total, fraction, stage] {
+            snapshot_.partsDone = index;
+            snapshot_.partsTotal = total;
+            snapshot_.fraction = fraction;
+            snapshot_.stage = stage;
+        });
     };
-    events.shouldCancel = [this]() { return cancelRequested_.load(); };
-    events.shouldPause = [this]() { return pauseRequested_.load(); };
     return events;
 }
 
@@ -475,8 +505,6 @@ void UiController::start(const std::string& outputDirectory) {
         return;
     }
 
-    cancelRequested_ = false;
-    pauseRequested_ = false;
     discardPreview();
     snapshot_.warnings.clear();
     snapshot_.verified = false;
@@ -493,15 +521,31 @@ void UiController::start(const std::string& outputDirectory) {
     snapshot_.statusDetail = UiModel::constraintHeadline(constraint_);
     jobStartSeconds_ = steadyNow();
 
-    const JobRequest request = makeRequest();
-    worker_ = std::thread([this, request]() {
-        const JobEvents events = makeEvents();
-        PendingEvent event;
-        event.kind = PendingEvent::Kind::State;
-        event.completion = std::make_unique<Result<JobOutcome>>(engine_.run(request, events));
-        std::lock_guard<std::mutex> lock(eventMutex_);
-        events_.push_back(std::move(event));
-    });
+    launch(Operation::Split, [this, request = makeRequest()](const JobEvents& events) mutable {
+        request.ffmpegVersion = engine_.ffmpegVersion();
+        request.ffprobeVersion = engine_.ffprobeVersion();
+        return engine_.run(request, events);
+    }, &UiController::finishSplit);
+}
+
+void UiController::finishSplit(Result<JobOutcome> result) {
+    if (!result) {
+        applyState(JobState::Failed, result.error().toString());
+        return;
+    }
+    auto& outcome = result.value();
+    snapshot_.parts = std::move(outcome.parts);
+    snapshot_.jobId = std::move(outcome.jobId);
+    snapshot_.warnings = std::move(outcome.warnings);
+    snapshot_.canceled = outcome.canceled;
+    snapshot_.verified = outcome.succeeded && !outcome.canceled && !snapshot_.parts.empty();
+    snapshot_.partsDone = 0;
+    for (const auto& part : snapshot_.parts) {
+        if (part.wrote) { ++snapshot_.partsDone; }
+        if (part.committed) { snapshot_.bytesWritten += part.fileSizeBytes; }
+        snapshot_.verified &= part.verified;
+    }
+    applyState(outcome.finalState, outcome.message);
 }
 
 void UiController::requestCancel() {
@@ -538,109 +582,68 @@ void UiController::requestResume() {
     snapshot_.statusDetail = "The job continues with the next part.";
 }
 
+void UiController::applyState(JobState state, const std::string& message) {
+    snapshot_.jobState = state;
+    if (!message.empty()) { snapshot_.statusDetail = message; }
+    switch (state) {
+        case JobState::Planning:
+            snapshot_.phase = SessionPhase::Planning;
+            snapshot_.statusHeadline = "Planning";
+            snapshot_.tone = StatusTone::Working;
+            break;
+        case JobState::Planned:
+            snapshot_.phase = SessionPhase::Running;
+            snapshot_.statusHeadline = "Running";
+            snapshot_.tone = StatusTone::Working;
+            break;
+        case JobState::Executing:
+            snapshot_.phase = SessionPhase::Running;
+            snapshot_.statusHeadline = "Writing parts";
+            snapshot_.tone = StatusTone::Working;
+            break;
+        case JobState::Verifying:
+            snapshot_.phase = SessionPhase::Running;
+            snapshot_.statusHeadline = "Verifying";
+            snapshot_.tone = StatusTone::Working;
+            break;
+        case JobState::Publishing:
+            snapshot_.phase = SessionPhase::Running;
+            snapshot_.statusHeadline = "Publishing";
+            snapshot_.tone = StatusTone::Working;
+            break;
+        case JobState::Paused:
+            snapshot_.phase = SessionPhase::Paused;
+            snapshot_.statusHeadline = "Paused";
+            snapshot_.tone = StatusTone::Warning;
+            break;
+        case JobState::Completed:
+            snapshot_.phase = SessionPhase::Completed;
+            snapshot_.statusHeadline = "Finished";
+            snapshot_.tone = StatusTone::Good;
+            break;
+        case JobState::Cancelled:
+            snapshot_.phase = SessionPhase::Completed;
+            snapshot_.canceled = true;
+            snapshot_.statusHeadline = "Cancelled";
+            snapshot_.tone = StatusTone::Warning;
+            break;
+        case JobState::Failed:
+            snapshot_.phase = SessionPhase::Failed;
+            snapshot_.tone = StatusTone::Bad;
+            snapshot_.statusHeadline = "Failed";
+            break;
+        case JobState::Idle:
+            break;
+    }
+}
+
 void UiController::poll() {
-    reapFinishedMergeWorker();
-    std::deque<PendingEvent> drained;
+    std::vector<std::function<void()>> drained;
     {
-        std::lock_guard<std::mutex> lock(eventMutex_);
+        std::lock_guard lock(eventMutex_);
         drained.swap(events_);
     }
-    for (PendingEvent& event : drained) {
-        switch (event.kind) {
-            case PendingEvent::Kind::Log:
-                pushLog(event.text);
-                break;
-            case PendingEvent::Kind::Plan:
-                snapshot_.plan = std::move(*event.plan);
-                previewStale_ = false;
-                snapshot_.partsTotal = static_cast<int>(snapshot_.plan->segments.size());
-                break;
-            case PendingEvent::Kind::Progress:
-                snapshot_.partsDone = event.partIndex;
-                snapshot_.partsTotal = event.partCount;
-                snapshot_.fraction = event.fraction;
-                snapshot_.stage = event.stage;
-                break;
-            case PendingEvent::Kind::State:
-                if (event.completion) {
-                    if (worker_.joinable()) { worker_.join(); }
-                    if (event.completion->has_value()) {
-                        auto& outcome = event.completion->value();
-                        event.state = outcome.finalState;
-                        event.text = std::move(outcome.message);
-                        snapshot_.parts = std::move(outcome.parts);
-                        snapshot_.jobId = std::move(outcome.jobId);
-                        snapshot_.warnings = std::move(outcome.warnings);
-                        snapshot_.canceled = outcome.canceled;
-                        snapshot_.verified = outcome.succeeded && !snapshot_.parts.empty();
-                        snapshot_.partsDone = 0;
-                        for (const auto& part : snapshot_.parts) {
-                            if (part.wrote) { ++snapshot_.partsDone; }
-                            if (part.committed) { snapshot_.bytesWritten += part.fileSizeBytes; }
-                            snapshot_.verified &= part.verified;
-                        }
-                    } else {
-                        event.state = JobState::Failed;
-                        event.text = event.completion->error().toString();
-                    }
-                }
-                snapshot_.jobState = event.state;
-                if (!event.text.empty()) {
-                    snapshot_.statusDetail = event.text;
-                }
-                switch (event.state) {
-                    case JobState::Planning:
-                        snapshot_.phase = SessionPhase::Planning;
-                        snapshot_.statusHeadline = "Planning";
-                        snapshot_.tone = StatusTone::Working;
-                        break;
-                    case JobState::Planned:
-                        snapshot_.phase = SessionPhase::Running;
-                        snapshot_.statusHeadline = "Running";
-                        snapshot_.tone = StatusTone::Working;
-                        break;
-                    case JobState::Executing:
-                        snapshot_.phase = SessionPhase::Running;
-                        snapshot_.statusHeadline = "Writing parts";
-                        snapshot_.tone = StatusTone::Working;
-                        break;
-                    case JobState::Verifying:
-                        snapshot_.phase = SessionPhase::Running;
-                        snapshot_.statusHeadline = "Verifying";
-                        snapshot_.tone = StatusTone::Working;
-                        break;
-                    case JobState::Publishing:
-                        snapshot_.phase = SessionPhase::Running;
-                        snapshot_.statusHeadline = "Publishing";
-                        snapshot_.tone = StatusTone::Working;
-                        break;
-                    case JobState::Paused:
-                        snapshot_.phase = SessionPhase::Paused;
-                        snapshot_.statusHeadline = "Paused";
-                        snapshot_.tone = StatusTone::Warning;
-                        break;
-                    case JobState::Completed:
-                        snapshot_.phase = SessionPhase::Completed;
-                        snapshot_.statusHeadline = "Finished";
-                        snapshot_.tone = StatusTone::Good;
-                        break;
-                    case JobState::Cancelled:
-                        snapshot_.phase = SessionPhase::Completed;
-                        snapshot_.canceled = true;
-                        snapshot_.statusHeadline = "Cancelled";
-                        snapshot_.tone = StatusTone::Warning;
-                        break;
-                    case JobState::Failed:
-                        snapshot_.phase = SessionPhase::Failed;
-                        snapshot_.tone = StatusTone::Bad;
-                        snapshot_.statusHeadline = "Failed";
-                        break;
-                    case JobState::Idle:
-                        break;
-                }
-                break;
-        }
-    }
+    for (auto& event : drained) { event(); }
 
     if (jobStartSeconds_ > 0.0) {
         snapshot_.elapsedSeconds = steadyNow() - jobStartSeconds_;
@@ -654,9 +657,7 @@ void UiController::poll() {
 }
 
 void UiController::waitForJob() {
-    if (worker_.joinable()) {
-        worker_.join();
-    }
+    if (jobRunning()) { worker_.join(); }
     poll();
 }
 
@@ -985,8 +986,6 @@ MergeJobRequest UiController::makeMergeRequest() const {
 #else
     request.appVersion = "0.0.0";
 #endif
-    request.ffmpegVersion = engine_.ffmpegVersion();
-    request.ffprobeVersion = engine_.ffprobeVersion();
     return request;
 }
 
@@ -1006,8 +1005,6 @@ void UiController::startMerge() {
         return;
     }
 
-    mergeCancelRequested_ = false;
-    mergeWorkerFinished_ = false;
     merge_.running = true;
     merge_.succeeded = false;
     merge_.verified = false;
@@ -1018,78 +1015,49 @@ void UiController::startMerge() {
     merge_.fileSizeBytes = 0;
     merge_.durationKnown = false;
 
-    const MergeJobRequest request = makeMergeRequest();
-    mergeWorker_ = std::thread([this, request, completed = merge_]() mutable {
-        JobEvents events = makeEvents();
-        events.onState = {}; // Merge state belongs to the merge panel.
-        events.shouldCancel = [this] { return mergeCancelRequested_.load(); };
-        const Result<MergeOutcome> result = engine_.runMerge(request, events);
-        {
-            if (result.has_value()) {
-                const MergeOutcome& outcome = result.value();
-                completed.succeeded = outcome.succeeded && !outcome.canceled;
-                completed.canceled = outcome.canceled;
-                completed.message = outcome.message;
-                completed.path = outcome.path;
-                completed.fileSizeBytes = outcome.fileSizeBytes;
-                completed.duration = outcome.duration;
-                completed.durationKnown = outcome.durationMeasured;
-                completed.verified = outcome.verified;
-                completed.findings = outcome.findings;
-                completed.warnings = outcome.warnings;
-                completed.jobId = outcome.jobId;
-            } else {
-                completed.succeeded = false;
-                completed.message = result.error().toString();
-            }
-        }
-        completed.running = false;
-        mergeResult_ = std::move(completed);
-        mergeWorkerFinished_ = true;
-    });
+    launch(Operation::Merge, [this, request = makeMergeRequest()](const JobEvents& events) mutable {
+        request.ffmpegVersion = engine_.ffmpegVersion();
+        request.ffprobeVersion = engine_.ffprobeVersion();
+        return engine_.runMerge(request, events);
+    }, &UiController::finishMerge);
+}
+
+void UiController::finishMerge(Result<MergeOutcome> result) {
+    merge_.running = false;
+    merge_.headline.clear();
+    if (!result) {
+        merge_.message = result.error().toString();
+        return;
+    }
+    auto& outcome = result.value();
+    merge_.succeeded = outcome.succeeded && !outcome.canceled;
+    merge_.canceled = outcome.canceled;
+    merge_.message = std::move(outcome.message);
+    merge_.path = std::move(outcome.path);
+    merge_.fileSizeBytes = outcome.fileSizeBytes;
+    merge_.duration = outcome.duration;
+    merge_.durationKnown = outcome.durationMeasured;
+    merge_.verified = merge_.succeeded && outcome.verified;
+    merge_.findings = std::move(outcome.findings);
+    merge_.warnings = std::move(outcome.warnings);
+    merge_.jobId = std::move(outcome.jobId);
 }
 
 UiController::~UiController() {
-    // Both workers own a std::thread, and destroying a joinable one calls
-    // std::terminate.  Cancelling first is what makes the join return promptly; the
-    // join is unconditional because a destructor has no safe alternative.
-    requestMergeCancel();
-    if (mergeWorker_.joinable()) {
-        mergeWorker_.join();
-    }
-    requestCancel();
-    if (worker_.joinable()) {
-        worker_.join();
-    }
+    cancelRequested_ = true;
+    pauseRequested_ = false;
+    if (worker_.joinable()) { worker_.join(); }
 }
 
 void UiController::waitForMerge() {
-    if (mergeWorker_.joinable()) {
-        mergeWorker_.join();
-    }
-    reapFinishedMergeWorker();
-}
-
-void UiController::reapFinishedMergeWorker() {
-    if (!mergeWorkerFinished_.load()) {
-        return;
-    }
-    if (mergeWorker_.joinable()) {
-        mergeWorker_.join();
-    }
-    if (mergeResult_.has_value()) {
-        merge_ = std::move(*mergeResult_);
-        mergeResult_.reset();
-    }
+    if (mergeRunning()) { worker_.join(); }
+    poll();
 }
 
 void UiController::requestMergeCancel() {
-    if (!mergeRunning()) {
-        return;
-    }
-    mergeCancelRequested_ = true;
+    if (!mergeRunning()) { return; }
+    cancelRequested_ = true;
     merge_.headline = "Cancelling...";
 }
-
 
 } // namespace monosect::core
