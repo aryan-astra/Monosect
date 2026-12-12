@@ -646,9 +646,10 @@ private:
         controller_->setFfmpegThreads(threadOverride_ ? threads_ : 0);
     }
 
+    static constexpr const char* sizeUnits[] = {"GiB", "MiB", "KiB", "GB", "MB", "KB", "B"};
+
     static ByteCount parseSizeBytes(const char* text, int unitIndex) {
-        const char* unit = unitIndex == 0 ? " GiB" : unitIndex == 1 ? " MiB" : " KiB";
-        const auto parsed = parseByteSize(std::string(text) + unit);
+        const auto parsed = parseByteSize(std::string(text) + " " + sizeUnits[unitIndex]);
         return parsed.has_value() ? parsed.value().bytes : 0;
     }
 
@@ -1001,13 +1002,13 @@ private:
                 applySettingsToController();
             }
             ImGui::SameLine();
-            const char* units[] = {"GiB", "MiB", "KiB"};
             ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::Combo("##sizeunit", &sizeUnitIndex_, units, 3)) {
+            if (ImGui::Combo("##sizeunit", &sizeUnitIndex_, sizeUnits, IM_ARRAYSIZE(sizeUnits))) {
                 applySettingsToController();
             }
-            const ByteCount bytes = parseSizeBytes(sizeValueBuffer_, sizeUnitIndex_);
-            ImGui::TextDisabled("%s", formatBytesWithExact(bytes).c_str());
+            if (constraint.hasSizeLimit()) {
+                ImGui::TextDisabled("%s", formatBytesExact(constraint.size->maxBytes).c_str());
+            }
         }
 
         // --- duration limit -----------------------------------------------------------
