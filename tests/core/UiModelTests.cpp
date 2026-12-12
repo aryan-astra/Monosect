@@ -132,7 +132,10 @@ MONOSECT_TEST(the_plan_summary_states_what_is_estimated_and_what_is_measured) {
     const SyntheticSource source = makeSyntheticSource();
     const SplitPlan plan = plannedSplit(source, 200000);
     const std::string summary = UiModel::planSummary(plan);
-    CHECK(summary.find("part(s)") != std::string::npos);
+    CHECK(summary.starts_with(std::to_string(plan.segments.size()) + " parts."));
+    SplitPlan single = plan;
+    single.segments.resize(1);
+    CHECK(UiModel::planSummary(single).starts_with("1 part."));
     CHECK(summary.find("limit") != std::string::npos);
     // Before any part is written, the sizes are estimates and the summary says so.
     CHECK(summary.find("estimate") != std::string::npos);

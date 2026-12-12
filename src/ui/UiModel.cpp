@@ -121,32 +121,21 @@ std::string UiModel::planSummary(const SplitPlan& plan) {
     if (!plan.planned) {
         return "Not planned: " + plan.failureExplanation;
     }
-    std::string text = std::to_string(plan.segments.size()) + " part(s)";
-    if (!plan.segments.empty()) {
-        text.append(", largest ");
-        text.append(formatBytesShort(plan.largestPredictedBytes()));
-        text.append(" predicted");
+    const auto count = plan.segments.size();
+    std::string text = std::to_string(count) + (count == 1 ? " part" : " parts");
+    if (count != 0) {
+        text += ". Largest estimate " + formatBytesShort(plan.largestPredictedBytes()) + ".";
     }
     if (plan.constraint.hasSizeLimit()) {
-        text.append(", limit ");
-        text.append(formatBytesExact(plan.constraint.size->maxBytes));
-        text.append(". ");
-        text.append(plan.respectsHardSizeLimit() ? "Every part is predicted inside the limit."
-                                                 : "A part is predicted over the limit - this plan will be refused.");
+        text += " Size limit " + formatBytesExact(plan.constraint.size->maxBytes) + ".";
+        if (!plan.respectsHardSizeLimit()) { text += " A part exceeds this limit."; }
     }
     if (plan.constraint.hasDurationLimit()) {
-        text.append(" Duration limit ");
-        text.append(formatDuration(plan.constraint.duration->maxSeconds));
-        text.append(" per part; ");
-        text.append(plan.respectsHardDurationLimit() ? "each part is predicted inside it."
-                                                     : "a part is predicted longer than it.");
+        text += " Duration limit " + formatDuration(plan.constraint.duration->maxSeconds) + ".";
+        if (!plan.respectsHardDurationLimit()) { text += " A part exceeds this duration."; }
     }
-    if (!plan.sizeModel.calibrated()) {
-        text.append(" Sizes are estimates from the source index until the first part is measured.");
-    } else {
-        text.append(" Sizes use the measured overhead of ");
-        text.append(std::to_string(plan.sizeModel.observationCount()));
-        text.append(" written part(s).");
+    if (plan.sizeModel.calibrated()) {
+        text += " Based on measured overhead from " + std::to_string(plan.sizeModel.observationCount()) + " samples.";
     }
     return text;
 }
