@@ -1291,20 +1291,11 @@ private:
         }
         if (snapshot.parts.empty()) { return; }
         drawPartTable("##results", snapshot.parts,
-                      {{"Part", 3}, {"File", 11}, {"Time range", 10}, {"Size", 6}, {"Status", 6}, {"Checks", 18}},
+                      {{"Part", 2}, {"Status", 5}, {"File", 11}, {"Size", 6}, {"Time range", 10}, {"Checks", 18}},
                       [](const SegmentOutcome& part) {
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%d", part.index);
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextUnformatted(utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
-            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.path.c_str()); }
-            ImGui::TableSetColumnIndex(2);
-            const std::string range =
-                formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
-            ImGui::TextUnformatted(range.c_str());
-            ImGui::TableSetColumnIndex(3);
-            ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
-            ImGui::TableSetColumnIndex(4);
             if (part.verified) {
                 ImGui::TextColored(toneColor(StatusTone::Good), "verified");
             } else if (part.wrote) {
@@ -1312,6 +1303,15 @@ private:
             } else {
                 ImGui::TextDisabled("planned");
             }
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.path.c_str()); }
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
+            ImGui::TableSetColumnIndex(4);
+            const std::string range =
+                formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
+            ImGui::TextUnformatted(range.c_str());
             ImGui::TableSetColumnIndex(5);
             ImGui::TextUnformatted(part.verificationSummary.c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
