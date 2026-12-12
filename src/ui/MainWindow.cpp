@@ -737,9 +737,7 @@ private:
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("View", controller_ != nullptr)) {
-                if (ImGui::MenuItem("Resources and watch folder", nullptr, &showResources_) && showResources_) {
-                    if (hardware_) { hardware_->startProbe(); }
-                }
+                ImGui::MenuItem("Resources and watch folder", nullptr, &showResources_);
                 if (ImGui::MenuItem("Job history", nullptr, &showHistory_) && showHistory_ && controller_) {
                     controller_->refreshHistory();
                 }
@@ -1715,16 +1713,17 @@ private:
         ImGui::TextUnformatted("Hardware encoders");
 
         if (controller_->hardwareProbeRunning()) {
-            ImGui::TextDisabled("Testing each listed encoder with a real one-frame encode...");
+            ImGui::TextWrapped("Testing each encoder with one frame...");
             return;
         }
         if (!controller_->hardwareProbed()) {
-            ImGui::TextDisabled("Not probed on this machine yet.");
-            ImGui::TextDisabled("MonoSect does not assume a card is present, or that a listed encoder works.");
+            ImGui::TextWrapped("Test each available encoder with one frame. Stream copying needs no encoder.");
+            if (hardware_ && ImGui::Button("Test hardware encoders")) { hardware_->startProbe(); }
             return;
         }
 
-        for (const EncoderProbe& encoder : controller_->hardwareEncoders()) {
+        const auto encoders = controller_->hardwareEncoders();
+        for (const EncoderProbe& encoder : encoders) {
             const char* icon = encoder.usable ? "[+]" : "[-]";
             ImGui::Text("%s %s  %s", icon, encoder.encoder.c_str(), encoder.vendor.c_str());
             if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -1753,7 +1752,7 @@ private:
         // was always a hover away.
         std::size_t usable = 0;
         std::string usableNames;
-        for (const EncoderProbe& encoder : controller_->hardwareEncoders()) {
+        for (const EncoderProbe& encoder : encoders) {
             if (!encoder.usable) {
                 continue;
             }
@@ -1763,7 +1762,7 @@ private:
             }
             usableNames.append(encoder.encoder);
         }
-        const std::size_t tested = controller_->hardwareEncoders().size();
+        const std::size_t tested = encoders.size();
         if (usable == 0) {
             ImGui::TextDisabled("%zu tested - none work on this machine", tested);
         } else {
