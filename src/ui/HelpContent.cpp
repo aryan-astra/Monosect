@@ -190,17 +190,12 @@ const std::vector<HelpTopic>& topicList() {
         {
             HelpTopicId::ResourceModes,
             "resource-modes",
-            "Resource modes",
-            "How much of the machine a job may use. The chosen mode sets thread counts, process priority and how many "
-            "parts are written at once.",
-            "Conservative keeps the machine usable: fewer encoder threads and a lower process priority.\n"
-            "Balanced is the default: most cores, background priority, one part at a time.\n"
-            "Maximum uses everything that can help and raises priority. It is still one part at a time by default, "
-            "because writing several parts at once only helps on storage where the writes do not compete - and "
-            "MonoSect says which case it detected instead of guessing in the UI.\n"
-            "The panel shows what was derived and why, and a metric that cannot be measured shows as \"n/a\" rather "
-            "than as a zero.",
-            "8 logical / 4 physical cores: Balanced picks 4 encoder threads, Maximum picks 8 and raises priority.",
+            "Processing settings",
+            "Open Resources and watch folder from View to change how FFmpeg runs.",
+            "Low priority lets other programs take precedence while FFmpeg works. Use the thread override to request "
+            "a specific thread count. Leave it off to let FFmpeg choose. The charts show measured activity, and "
+            "n/a means the reading is unavailable.",
+            "If encoding makes other apps slow, try Low priority before starting the next job.",
             {"gpu-encoders", "verification"},
         },
         {
@@ -250,14 +245,11 @@ const std::vector<HelpTopic>& topicList() {
             HelpTopicId::WatchFolder,
             "watch-folder",
             "Watch folder",
-            "A folder MonoSect watches for new files and processes with a saved set of constraints.",
-            "A file is only picked up when it is *finished*, not merely when it is stable: a size that stops growing "
-            "may just be a slow encoder, so MonoSect additionally requires the file to be exclusive-openable and "
-            "unchanged across two checks separated by a settling interval. The interval is configurable and shown.\n"
-            "The watcher is notified by the operating system and survives notification buffer overflows by "
-            "re-scanning, so a burst of copies into the folder cannot lose a file.",
-            "\"Downloads\" watched for *.mkv with a 30 s settling time: a 4 GB copy triggers only when the copying "
-            "program has closed it.",
+            "Watch a folder to add new files to the split queue.",
+            "Open Resources and watch folder from View. Choose the folder and enable queuing. MonoSect waits for "
+            "the file to settle before adding it. If a job is running, new files wait until you return to an idle "
+            "Split view. Select a file and press Read to check it before starting a split.",
+            "Watch Downloads to queue new recordings. Each split still needs you to start it.",
             {"job-history"},
         },
         {
