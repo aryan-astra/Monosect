@@ -33,6 +33,8 @@
 
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1188,6 +1190,32 @@ private:
         }
     }
 
+    // Keep column widths and scroll positions stable as rows enter the viewport.
+    template <typename Rows, typename Render>
+    static void drawPartTable(const char* id, const Rows& rows, std::initializer_list<std::pair<const char*, float>> columns,
+                              Render render) {
+        const float rowHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().CellPadding.y;
+        const float height = (std::min<std::size_t>(rows.size(), 10) + 1) * rowHeight +
+                             ImGui::GetStyle().ScrollbarSize + 4;
+        constexpr auto flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                               ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
+        if (!ImGui::BeginTable(id, static_cast<int>(columns.size()), flags, ImVec2(0, height))) { return; }
+        ImGui::TableSetupScrollFreeze(1, 1);
+        for (const auto& [label, width] : columns) {
+            ImGui::TableSetupColumn(label, ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * width);
+        }
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(rows.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                ImGui::TableNextRow();
+                render(rows[static_cast<std::size_t>(i)]);
+            }
+        }
+        ImGui::EndTable();
+    }
+
     void drawPlanPanel() {
         ImGui::SeparatorText("Plan");
         const auto& plan = controller_->preview();
@@ -1205,34 +1233,26 @@ private:
             }
         }
         if (plan->segments.empty()) { return; }
-        if (ImGui::BeginTable("##parts", 5,
-                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 34.0f);
-            ImGui::TableSetupColumn("range");
-            ImGui::TableSetupColumn("predicted size");
-            ImGui::TableSetupColumn("method");
-            ImGui::TableSetupColumn("boundary");
-            ImGui::TableHeadersRow();
-            for (const auto& segment : plan->segments) {
-                const auto line = UiModel::partLine(segment);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::Text("%d", line.index);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(line.range.c_str());
-                ImGui::TableSetColumnIndex(2);
-                ImGui::TextUnformatted(line.size.c_str());
-                ImGui::TableSetColumnIndex(3);
-                ImGui::TextUnformatted(line.method.c_str());
-                ImGui::TableSetColumnIndex(4);
-                if (line.exactBoundary) {
-                    ImGui::TextColored(toneColor(StatusTone::Good), "%s", line.boundary.c_str());
-                } else {
-                    ImGui::TextUnformatted(line.boundary.c_str());
-                }
+        drawPartTable("##parts", plan->segments,
+                      {{"Part", 3}, {"Time range", 10}, {"Estimated size", 15}, {"Method", 8}, {"Boundary", 28}},
+                      [](const SegmentPlan& segment) {
+            const auto line = UiModel::partLine(segment);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("%d", line.index);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(line.range.c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(line.size.c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(line.method.c_str());
+            ImGui::TableSetColumnIndex(4);
+            if (line.exactBoundary) {
+                ImGui::TextColored(toneColor(StatusTone::Good), "%s", line.boundary.c_str());
+            } else {
+                ImGui::TextUnformatted(line.boundary.c_str());
             }
-            ImGui::EndTable();
-        }
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.boundary.c_str()); }
+        });
         ImGui::TextDisabled("Sizes are predictions until a part has been written and measured.");
     }
 
@@ -1253,45 +1273,32 @@ private:
             ImGui::PopStyleColor();
         }
         if (snapshot.parts.empty()) { return; }
-        if (ImGui::BeginTable("##results", 6,
-                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 34.0f);
-            ImGui::TableSetupColumn("file");
-            ImGui::TableSetupColumn("start - end", ImGuiTableColumnFlags_WidthFixed, 150.0f);
-            ImGui::TableSetupColumn("size", ImGuiTableColumnFlags_WidthFixed, 130.0f);
-            ImGui::TableSetupColumn("verified", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-            ImGui::TableSetupColumn("note");
-            ImGui::TableHeadersRow();
-            for (const SegmentOutcome& part : snapshot.parts) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::Text("%d", part.index);
-                ImGui::TableSetColumnIndex(1);
-                // Through wideFromUtf8 rather than path(const std::string&), which
-                // decodes UTF-8 bytes as the ANSI code page and hands back mojibake -
-                // so a part written as "video été.mp4" was listed here under a name
-                // that did not exist, while the file on disk was correct.
-                ImGui::TextUnformatted(
-                    utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
-                ImGui::TableSetColumnIndex(2);
-                const std::string range =
-                    formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
-                ImGui::TextUnformatted(range.c_str());
-                ImGui::TableSetColumnIndex(3);
-                ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
-                ImGui::TableSetColumnIndex(4);
-                if (part.verified) {
-                    ImGui::TextColored(toneColor(StatusTone::Good), "verified");
-                } else if (part.wrote) {
-                    ImGui::TextColored(toneColor(StatusTone::Bad), "not verified");
-                } else {
-                    ImGui::TextDisabled("planned");
-                }
-                ImGui::TableSetColumnIndex(5);
-                ImGui::TextUnformatted(part.verificationSummary.c_str());
+        drawPartTable("##results", snapshot.parts,
+                      {{"Part", 3}, {"File", 11}, {"Time range", 10}, {"Size", 6}, {"Status", 6}, {"Checks", 18}},
+                      [](const SegmentOutcome& part) {
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("%d", part.index);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.path.c_str()); }
+            ImGui::TableSetColumnIndex(2);
+            const std::string range =
+                formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
+            ImGui::TextUnformatted(range.c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
+            ImGui::TableSetColumnIndex(4);
+            if (part.verified) {
+                ImGui::TextColored(toneColor(StatusTone::Good), "verified");
+            } else if (part.wrote) {
+                ImGui::TextColored(toneColor(StatusTone::Bad), "not verified");
+            } else {
+                ImGui::TextDisabled("planned");
             }
-            ImGui::EndTable();
-        }
+            ImGui::TableSetColumnIndex(5);
+            ImGui::TextUnformatted(part.verificationSummary.c_str());
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
+        });
         if (ImGui::Button("Open the output folder")) {
             const std::string folder = controller_->outputDirectory();
             if (!folder.empty()) {
