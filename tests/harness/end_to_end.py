@@ -669,6 +669,21 @@ def section_cancel(cli: str, fixtures: Path, work: Path) -> None:
     REPORT.ok("verification cancellation records cancelled and publishes no files",
               bool(verify_records) and verify_records[-1].get("state") == "cancelled"
               and not any(verify_out.iterdir()), str(verify_records[-1:]))
+    merge_out = work / "cancel-merge-verification"
+    merge_db = work / "cancel-merge.jsonl"
+    source = str(fixtures / "h264_cfr.mp4")
+    merge_cancel = subprocess.run(
+        [cli, "merge", str(merge_out), source, source, "--name", "cancelled.mp4", "--db", str(merge_db)],
+        env={**os.environ, "MONOSECT_TEST_CANCEL_ON_VERIFY": "1"},
+        capture_output=True, text=True, timeout=120,
+    )
+    REPORT.ok("merge verification cancellation returns the cancelled exit code",
+              merge_cancel.returncode == 3, merge_cancel.stdout + merge_cancel.stderr)
+    records = [json.loads(line) for line in merge_db.read_text(encoding="utf-8").splitlines()
+               if line.strip()] if merge_db.exists() else []
+    REPORT.ok("cancelled merge records no output and removes temporary files",
+              bool(records) and records[-1].get("state") == "cancelled" and not records[-1].get("parts")
+              and not any(merge_out.iterdir()), str(records[-1:]))
     if "cancel" in SKIP:
         REPORT.skip("cancellation", "skipped by MONOSECT_E2E_SKIP")
         return
