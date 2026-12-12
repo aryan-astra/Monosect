@@ -42,7 +42,6 @@ MONOSECT_TEST(a_reasonable_constraint_is_accepted_and_described) {
     UserConstraint constraint;
     constraint.size = SizeLimit{.maxBytes = 120000, .minBytes = std::nullopt};
     constraint.preservation = PreservationMode::KeyframeAligned;
-    constraint.precision = PrecisionPolicy::Balanced;
     const ConstraintReport report = validateConstraint(constraint, source.model);
     CHECK(report.valid);
     const std::string description = describeConstraint(constraint);

@@ -659,7 +659,6 @@ private:
             controller_->clearDurationLimit();
         }
         controller_->setPreservation(static_cast<PreservationMode>(preservationIndex_));
-        controller_->setPrecision(static_cast<PrecisionPolicy>(precisionIndex_));
         controller_->constraint().maxParts = maxPartsEnabled_ ? std::optional<int>(maxParts_) : std::nullopt;
         VerificationPolicy policy;
         policy.enforceSizeLimit = true;         // not switchable: an oversized part is a defect
@@ -1206,15 +1205,6 @@ private:
         helpMarker(HelpContent::find(HelpTopicId::PreservationModes), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::TextWrapped("%s", preservationModeGuarantee(constraint.preservation));
         ImGui::TextWrapped("%s", preservationModeDetail(constraint.preservation).c_str());
-
-        const char* precisions[] = {"Fast", "Balanced", "Maximum (search for the closest fit)"};
-        ImGui::TextUnformatted("How hard to try");
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::Combo("##precision", &precisionIndex_, precisions, 3)) {
-            applySettingsToController();
-        }
-        helpMarker(HelpContent::find(HelpTopicId::Precision), [this](HelpTopicId id) { controller_->showHelp(id); });
-        ImGui::TextWrapped("%s", precisionPolicyDetail(constraint.precision).c_str());
 
         if (ImGui::Checkbox("Limit the number of parts", &maxPartsEnabled_)) {
             applySettingsToController();
@@ -2406,7 +2396,6 @@ private:
     bool sizeLimitEnabled_ = true;
     bool durationLimitEnabled_ = false;
     int preservationIndex_ = 1;
-    int precisionIndex_ = 1;
     bool maxPartsEnabled_ = false;
     int maxParts_ = 10;
     bool verifyStreams_ = true;

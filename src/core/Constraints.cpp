@@ -228,30 +228,6 @@ std::string preservationModeDetail(PreservationMode mode) {
     return "";
 }
 
-const char* precisionPolicyName(PrecisionPolicy policy) noexcept {
-    switch (policy) {
-        case PrecisionPolicy::Fast: return "Fast";
-        case PrecisionPolicy::Balanced: return "Balanced";
-        case PrecisionPolicy::Maximum: return "Maximum precision";
-    }
-    return "Unknown";
-}
-
-std::string precisionPolicyDetail(PrecisionPolicy policy) {
-    switch (policy) {
-        case PrecisionPolicy::Fast:
-            return "Predicts part sizes from the source index and writes each part once. Fastest, still never "
-                   "exceeds a hard limit.";
-        case PrecisionPolicy::Balanced:
-            return "Predicts from the source index, then measures the first written part and corrects the "
-                   "prediction for the rest. One extra pass at most per part to get closer to the limit.";
-        case PrecisionPolicy::Maximum:
-            return "Adds a short calibration render before the first part and searches between candidate "
-                   "boundaries so that every part is as large as it can safely be. Uses more CPU and disk time.";
-    }
-    return "";
-}
-
 bool containerAcceptsCodec(std::string_view formatNames, std::string_view codecName, StreamKind kind,
                            std::string_view sourcePath) {
     return familyAccepts(familyOf(formatNames, sourcePath), kind, codecName);
@@ -322,7 +298,6 @@ std::string describeConstraint(const UserConstraint& constraint) {
         text = "no hard limit";
     }
     text += "; " + std::string(preservationModeName(constraint.preservation));
-    text += ", " + std::string(precisionPolicyName(constraint.precision)) + " precision";
     if (constraint.maxParts.has_value()) {
         text += ", at most " + std::to_string(*constraint.maxParts) + " parts";
     }
