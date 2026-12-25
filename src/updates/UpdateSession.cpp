@@ -1,7 +1,10 @@
 #include "updates/UpdateSession.hpp"
 
+#include <tlhelp32.h>
+
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <thread>
 
 namespace monosect::updates {
@@ -13,6 +16,31 @@ namespace {
 HANDLE lockSession(const fs::path& file, DWORD access, DWORD sharing) {
     return CreateFileW(file.c_str(), access, sharing, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
+
+// Update.exe waits for the old process to exit, outliving its exclusive
+// session handle. Only the updater in this installation can replace our files.
+bool updaterRunning(const fs::path& updater) {
+    const HANDLE processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (processes == INVALID_HANDLE_VALUE) { return false; }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    for (BOOL ok = Process32FirstW(processes, &entry); ok; ok = Process32NextW(processes, &entry)) {
+        if (CompareStringOrdinal(entry.szExeFile, -1, L"Update.exe", -1, TRUE) != CSTR_EQUAL) { continue; }
+        const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (!process) { continue; }
+        wchar_t path[32768];
+        DWORD length = std::size(path);
+        const BOOL queried = QueryFullProcessImageNameW(process, 0, path, &length);
+        CloseHandle(process);
+        if (queried && CompareStringOrdinal(path, -1, updater.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            found = true;
+            break;
+        }
+    }
+    CloseHandle(processes);
+    return found;
+}
 } // namespace
 
 UpdateSession::UpdateSession(const fs::path& directory, std::string version, const fs::path& data)
@@ -21,7 +49,10 @@ UpdateSession::UpdateSession(const fs::path& directory, std::string version, con
     std::error_code error;
     automatic_ = !fs::exists(disabledFile_, error) && !error;
     session_ = lockSession(lockFile_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
-    applyingElsewhere_ = session_ == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
+    // Check after taking the reader lock so a peer cannot hand off between the two checks.
+    applyingElsewhere_ = (session_ == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) ||
+                         updaterRunning(directory.parent_path() / "Update.exe");
+    if (applyingElsewhere_) { return; }
     if (automatic_) { check(); }
     else { status_ = "Automatic updates are off."; }
 }
