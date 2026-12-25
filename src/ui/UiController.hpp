@@ -199,8 +199,8 @@ public:
     ~UiController();
 
     // ---- the queue -------------------------------------------------------------------
-    /// Adds a source and selects it.  Returns its queue id.
-    int addSource(const std::string& path);
+    /// Returns the new queue id. Watched files keep any existing selection.
+    int addSource(const std::string& path, bool selectNew = true);
     void removeSource(int id);
     void clearSources();
     [[nodiscard]] const std::vector<QueueItem>& queue() const noexcept { return queue_; }

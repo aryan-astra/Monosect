@@ -385,6 +385,37 @@ MONOSECT_TEST(finished_results_are_consumed_once_and_elapsed_time_stops) {
     CHECK(controller.snapshot().jobId.empty());
 }
 
+MONOSECT_TEST(watched_files_preserve_the_selected_source_preview_and_job_outcome) {
+    FakeEngine engine;
+    UiController controller(engine);
+    const int source = controller.addSource("first.mkv", false);
+    CHECK_EQ(source, controller.selectedId());
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.previewPlanAsync("out");
+    controller.waitForJob();
+    controller.addSource("second.mkv", false);
+    CHECK_EQ(source, controller.selectedId());
+    CHECK(controller.preview().has_value());
+
+    controller.start("out");
+    controller.waitForJob();
+    controller.addSource("third.mkv", false);
+    CHECK_EQ(source, controller.selectedId());
+    CHECK(controller.snapshot().verified);
+    CHECK(!controller.snapshot().parts.empty());
+
+    engine.runSleepsUntilCanceled = true;
+    controller.start("out");
+    controller.requestCancel();
+    controller.waitForJob();
+    controller.addSource("fourth.mkv", false);
+    CHECK_EQ(4u, controller.queue().size());
+    CHECK_EQ(source, controller.selectedId());
+    CHECK(controller.snapshot().canceled);
+    CHECK_EQ(std::string("Cancelled"), controller.statusLine().headline);
+}
+
 MONOSECT_TEST(running_split_protects_its_source_and_merge_inputs) {
     FakeEngine engine;
     engine.runSleepsUntilCanceled = true;

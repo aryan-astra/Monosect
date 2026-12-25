@@ -1823,7 +1823,7 @@ private:
             arrived.swap(watchedFiles_);
         }
         for (const std::string& path : arrived) {
-            controller_->addSource(path);
+            controller_->addSource(path, /*selectNew=*/false);
         }
     }
 

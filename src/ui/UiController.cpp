@@ -138,7 +138,7 @@ void UiController::launch(Operation operation, Work work, void (UiController::*f
 // -------------------------------------------------------------------------------------
 // Queue
 
-int UiController::addSource(const std::string& path) {
+int UiController::addSource(const std::string& path, bool selectNew) {
     if (jobRunning() || mergeRunning()) { return 0; }
     QueueItem item;
     item.id = nextId_++;
@@ -149,7 +149,7 @@ int UiController::addSource(const std::string& path) {
     if (item.displayName.empty()) { item.displayName = path; }
     item.status = "not read yet";
     queue_.push_back(std::move(item));
-    setSelection(queue_.size() - 1);
+    if (selectNew || queue_.size() == 1) { setSelection(queue_.size() - 1); }
     return queue_.back().id;
 }
 
