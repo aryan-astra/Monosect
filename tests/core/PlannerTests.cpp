@@ -65,9 +65,11 @@ MONOSECT_TEST(copy_boundaries_land_on_keyframes) {
         // (the one the size or duration budget asked for) *is* a keyframe.
         CHECK(compareRational(segment.startBoundary.actualSeconds, segment.startSeconds) == 0);
         CHECK(segment.startBoundary.explanation.size() > 10);
-        if (segment.startBoundary.requested && !segment.startBoundary.exact) {
-            CHECK(segment.startBoundary.delta.isPositive() || !segment.startBoundary.delta.isPositive());
-        }
+        CHECK(segment.startBoundary.requested);
+        CHECK_EQ(segment.startBoundary.actualSeconds == segment.startBoundary.requestedSeconds,
+                 segment.startBoundary.exact);
+        CHECK_EQ(subtractRational(segment.startSeconds, segment.startBoundary.requestedSeconds).value(),
+                 segment.startBoundary.delta);
     }
 }
 
@@ -85,6 +87,62 @@ MONOSECT_TEST(a_duration_limit_shrinks_parts_and_is_respected) {
         CHECK(length.value() <= constraint.duration->maxSeconds);
     }
     CHECK(plan.segments.size() >= 4);
+}
+
+MONOSECT_TEST(preview_boundaries_describe_the_cut_that_started_each_part) {
+    // Two-second GOPs. A three-second limit asks for cuts at 3, 5, 7 and 9.
+    const auto source = makeSyntheticSource(250, 50, 25, 0, 44100, false);
+    UserConstraint constraint;
+    constraint.duration = DurationLimit{Rational{3}};
+    const auto plan = planFor(source, constraint);
+    CHECK(plan.planned);
+    CHECK_EQ(5u, plan.partCount());
+    const auto& first = plan.segments.at(0).startBoundary;
+    CHECK(first.reason == BoundaryReason::SourceStart);
+    CHECK(!first.requested && first.exact && first.delta.isZero());
+    for (std::size_t i = 1; i < plan.partCount(); ++i) {
+        const auto& cut = plan.segments[i].startBoundary;
+        const Rational requested = addRational(plan.segments[i - 1].startSeconds, Rational{3}).value();
+        CHECK(cut.requested && !cut.exact);
+        CHECK_EQ(requested, cut.requestedSeconds);
+        CHECK_EQ(plan.segments[i - 1].endSeconds, cut.actualSeconds);
+        CHECK_EQ(Rational{-1}, cut.delta);
+        CHECK(cut.reason == BoundaryReason::KeyframeSearch);
+        CHECK(cut.explanation.find(formatDuration(requested)) != std::string::npos);
+        CHECK(cut.explanation.find(formatDuration(cut.actualSeconds)) != std::string::npos);
+    }
+    constraint.duration = DurationLimit{Rational{2}};
+    const auto aligned = planFor(source, constraint);
+    const auto& exact = aligned.segments.at(1).startBoundary;
+    CHECK(exact.requested && exact.exact && exact.delta.isZero());
+    CHECK_EQ(Rational{2}, exact.requestedSeconds);
+}
+
+MONOSECT_TEST(retries_preserve_the_original_start_even_when_the_end_moves) {
+    const auto source = makeSyntheticSource(250, 50, 25, 0, 44100, false);
+    UserConstraint constraint;
+    constraint.duration = DurationLimit{Rational{3}};
+    const auto original = planFor(source, constraint);
+    const auto& cut = original.segments.at(1).startBoundary;
+    constraint.duration = DurationLimit{Rational{4}};
+    SplitPlanner planner(source.model, source.index, constraint, {}, original.sizeModel);
+    const auto first = planner.planOnePart(original, Rational{0}, 1, 5, "out");
+    CHECK(first && first.value().startBoundary.reason == BoundaryReason::SourceStart);
+    CHECK(!first.value().startBoundary.requested);
+    const auto larger = planner.planOnePart(original, Rational{2}, 2, 5, "out");
+    CHECK(larger && larger.value().endSeconds == Rational{6});
+    const auto revised = planner.replanRemaining(original, 1);
+    CHECK(revised && revised.value().planned);
+    const auto& tail = revised.value().segments.at(1);
+    CHECK_EQ(Rational{6}, tail.endSeconds);
+    for (const auto* start : {&larger.value().startBoundary, &tail.startBoundary}) {
+        CHECK(start->requested && !start->exact);
+        CHECK_EQ(Rational{3}, start->requestedSeconds);
+        CHECK_EQ(Rational{2}, start->actualSeconds);
+        CHECK_EQ(Rational{-1}, start->delta);
+        CHECK_EQ(cut.reason, start->reason);
+        CHECK_EQ(cut.explanation, start->explanation);
+    }
 }
 
 MONOSECT_TEST(an_impossible_part_count_is_refused_with_a_reason) {
@@ -150,6 +208,11 @@ MONOSECT_TEST(replanning_starts_at_the_actual_completed_boundary) {
     CHECK(revised.value().planned);
     CHECK_EQ(plan.segments.front().endSeconds, revised.value().segments[1].startSeconds);
     CHECK_EQ(plan.segments.front().endSeconds, revised.value().segments.front().endSeconds);
+    const auto& corrected = revised.value().segments.at(1).startBoundary;
+    CHECK(corrected.reason == BoundaryReason::SafetyMargin);
+    CHECK(corrected.requested && corrected.exact && corrected.delta.isZero());
+    CHECK_EQ(plan.segments.front().endSeconds, corrected.requestedSeconds);
+    CHECK_EQ(corrected.requestedSeconds, corrected.actualSeconds);
     for (std::size_t i = 1; i < revised.value().segments.size(); ++i) {
         CHECK_EQ(revised.value().segments[i - 1].endSeconds, revised.value().segments[i].startSeconds);
     }

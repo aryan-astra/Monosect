@@ -17,6 +17,29 @@ std::string secondsText(const Rational& seconds) {
     return formatDuration(seconds);
 }
 
+// A retry can change the end of a part without changing how it began. Only
+// reuse an earlier decision if it still describes this part's actual start.
+BoundaryPlan initialBoundary(const SplitPlan* reference, int index, const Rational& start) {
+    if (reference != nullptr) {
+        const auto* prior = reference->segment(index);
+        if (prior && prior->startSeconds == start && prior->startBoundary.actualSeconds == start &&
+            prior->startBoundary.requested == (index != 1)) {
+            return prior->startBoundary;
+        }
+    }
+    BoundaryPlan boundary;
+    boundary.actualSeconds = start;
+    boundary.requestedSeconds = start;
+    if (index == 1) {
+        boundary.explanation = "part 1 starts at the beginning of the file";
+    } else {
+        boundary.requested = true;
+        boundary.reason = BoundaryReason::SafetyMargin;
+        boundary.explanation = "the previous part now ends at " + secondsText(start) + " after a size correction";
+    }
+    return boundary;
+}
+
 } // namespace
 
 SplitPlanner::SplitPlanner(const MediaModel& model, const PacketIndex& index, const UserConstraint& constraint,
@@ -357,31 +380,31 @@ SplitPlanner::Choice SplitPlanner::chooseEnd(const Rational& start, const Ration
         ++stats_.exactBoundaries;
     }
 
-    const Rational actualPayload = Rational{0, 1};
-    (void)actualPayload;
+    // A duration limit may already have selected an earlier keyframe from the
+    // candidate list, so the final keyframe check above had no work to do.
+    if (!snapped && !allowExactTime && chosen < requested &&
+        (requestedReason == BoundaryReason::DurationLimit || requestedReason == BoundaryReason::TargetDuration) &&
+        model_.videoStream() != nullptr) {
+        snapped = true;
+        ++stats_.keyframeSnapped;
+    }
 
     choice.end = chosen;
     choice.requested = requested;
     choice.requestedIsMeaningful = requestedReason != BoundaryReason::RemainingSource && snapped;
     choice.reason = snapped ? BoundaryReason::KeyframeSearch : requestedReason;
     choice.requestedReason = requestedReason;
-    choice.exact = !snapped && compareRational(chosen, start) > 0 &&
-                   (allowExactTime || boundaryIsKeyframe(chosen));
+    choice.exact = chosen == requested;
 
     {
         std::string explanation;
         if (snapped) {
-            if (auto delta = subtractRational(chosen, requested); delta.has_value()) {
-                explanation = "the closest keyframe before the requested position is " + secondsText(chosen) +
-                              "; the requested position was " + secondsText(requested) + " (" +
-                              secondsText(delta.value()) + " later)";
-            } else {
-                explanation = "the boundary was moved back to the keyframe at " + secondsText(chosen);
-            }
+            explanation = "the closest keyframe at or before " + secondsText(requested) +
+                          " is at " + secondsText(chosen);
             if (requestedReason == BoundaryReason::SizeLimit) {
                 explanation += ", because the next frame after it would push the part over the size limit";
             } else if (requestedReason == BoundaryReason::DurationLimit) {
-                explanation += ", because the next frame after it would push the part over the duration limit";
+                explanation += ". The next keyframe would exceed the duration limit";
             } else if (requestedReason == BoundaryReason::TargetDuration) {
                 explanation += ", because the target part duration is reached there";
             }
@@ -559,7 +582,6 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
     }
 
     const Rational end = sourceEnd();
-    const Rational firstStartOfPlan = start;
     if (compareRational(start, end) >= 0) {
         if (plan.segments.empty()) {
             plan.failureExplanation = "The source is empty or the first boundary is at the end of the file.";
@@ -577,6 +599,7 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
     }
 
     int index = firstIndex;
+    BoundaryPlan boundary = initialBoundary(previous, index, start);
     int failures = 0;
     while (compareRational(start, end) < 0) {
         if (index > settings_.maximumParts) {
@@ -661,34 +684,24 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
             }
         }
 
-        BoundaryPlan boundary;
-        boundary.actualSeconds = start;
-        boundary.explanation = choice.explanation;
-        boundary.reason = choice.reason;
-        boundary.exact = choice.exact;
-        if (index == firstIndex && compareRational(start, firstStartOfPlan) == 0) {
-            boundary.requested = false;
-            boundary.requestedSeconds = start;
-            boundary.delta = Rational{0, 1};
-            boundary.reason = BoundaryReason::SourceStart;
-            boundary.exact = true;
-            boundary.explanation = "part 1 starts at the beginning of the file";
-        } else {
-            boundary.requested = true;
-            boundary.requestedSeconds = choice.requested;
-            boundary.delta = subtractRational(start, choice.requested).value_or(Rational{0, 1});
-            boundary.explanation = choice.explanation;
-        }
-
         SegmentPlan segment = makeSegment(plan, start, chosenEnd, index, /*total*/ 0, boundary);
         segment.endsAtSourceEnd = compareRational(chosenEnd, end) >= 0;
-        if (segment.method != SegmentMethod::Copy && segment.startBoundary.requested) {
+        if (segment.method != SegmentMethod::Copy && index > firstIndex && boundary.exact) {
             segment.startBoundary.explanation =
                 "the part begins at the exact position because the head of the part is re-encoded; " +
                 segment.startBoundary.explanation;
         }
         plan.segments.push_back(segment);
         start = chosenEnd;
+        // This end decision describes the next part's start, including any
+        // adjustment made above to avoid an unusably short part.
+        boundary.requested = true;
+        boundary.requestedSeconds = choice.requested;
+        boundary.actualSeconds = chosenEnd;
+        boundary.delta = subtractRational(chosenEnd, choice.requested).value_or(Rational{0, 1});
+        boundary.exact = chosenEnd == choice.requested;
+        boundary.reason = choice.reason;
+        boundary.explanation = choice.explanation;
         ++index;
         ++failures;
         if (failures > settings_.maximumParts) {
@@ -841,14 +854,7 @@ Result<SegmentPlan> SplitPlanner::planOnePart(const SplitPlan& reference, Ration
     }
     SplitPlan shell = reference;
     shell.outputDirectory = outputDirectory;
-    BoundaryPlan boundary;
-    boundary.requested = true;
-    boundary.requestedSeconds = choice.requested;
-    boundary.actualSeconds = startSeconds;
-    boundary.delta = subtractRational(startSeconds, choice.requested).value_or(Rational{0, 1});
-    boundary.exact = choice.exact;
-    boundary.reason = choice.reason;
-    boundary.explanation = choice.explanation;
+    const auto boundary = initialBoundary(&reference, index, startSeconds);
     SegmentPlan segment = makeSegment(shell, startSeconds, choice.end, index, totalHint, boundary);
     segment.endsAtSourceEnd = compareRational(choice.end, end) >= 0;
     return segment;
