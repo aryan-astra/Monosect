@@ -543,8 +543,9 @@ public:
                     std::fprintf(stderr, "Failed to render MonoSect smoke test frame %d.\n", ImGui::GetFrameCount());
                     return 1;
                 }
-                if (controller_->mergeVisible()) { return 0; }
-                if (technical_) { controller_->showMerge(); }
+                if (showAbout_) { return 0; }
+                if (controller_->mergeVisible()) { showAbout_ = true; }
+                else if (technical_) { controller_->showMerge(); }
                 technical_ = true;
             }
         }
@@ -2205,14 +2206,28 @@ private:
         if (!showAbout_) {
             return;
         }
-        ImGui::SetNextWindowSize(ImVec2(560.0f, 320.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("About MonoSect", &showAbout_)) {            ImGui::Text("MonoSect %s", version_.c_str());
-            ImGui::TextDisabled("Precision media segmentation for Windows 10 and 11.");
+        ImGui::SetNextWindowSize(ImVec2(580.0f, 390.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("About MonoSect", &showAbout_)) {
+            ImGui::Text("MonoSect %s", version_.c_str());
+            ImGui::TextWrapped("Split by file size or duration, or join compatible media. Files stay on this computer.");
             ImGui::Separator();
-            ImGui::TextWrapped(
-                "MonoSect splits a media file into parts that never exceed the limits you set. The limits are hard: "
-                "a part is never published above the size in bytes or the duration you asked for, and every written "
-                "part is verified before it is reported as finished.");
+#ifdef MONOSECT_VELOPACK
+            if (updates_) {
+                ImGui::TextWrapped("%s", updates_->status().c_str());
+                ImGui::BeginDisabled(updates_->busy() || updates_->ready());
+                if (ImGui::Button("Check for updates")) { updates_->check(); }
+                bool automatic = updates_->automatic();
+                if (ImGui::Checkbox("Automatically download stable releases on startup", &automatic)) {
+                    updates_->setAutomatic(automatic);
+                }
+                ImGui::EndDisabled();
+                ImGui::TextWrapped("Updates come from GitHub and install after you close MonoSect.");
+            } else {
+                ImGui::TextWrapped("Use the Windows installer to enable automatic updates.");
+            }
+#else
+            ImGui::TextWrapped("Portable edition. Download a new ZIP from GitHub to update, or use Setup for automatic updates.");
+#endif
             ImGui::Separator();
             // Copied under the lock: these are written by the bootstrap thread and by
             // the manual locate handler, and an About panel is exactly the place a user
@@ -2224,11 +2239,9 @@ private:
                 ffmpegShown = ffmpegPath_;
                 ffprobeShown = ffprobePath_;
             }
-            ImGui::Text("FFmpeg: %s", ffmpegShown.empty() ? "not ready" : ffmpegShown.c_str());
-            ImGui::Text("FFprobe: %s", ffprobeShown.empty() ? "not ready" : ffprobeShown.c_str());
-            ImGui::TextDisabled("The tools are identified before they run: a pinned release SHA-256 when this build "
-                                "defines one, and the recorded hash of the download otherwise. Their versions are "
-                                "recorded in every job record.");
+            ImGui::TextWrapped("FFmpeg: %s", ffmpegShown.empty() ? "not ready" : ffmpegShown.c_str());
+            ImGui::TextWrapped("FFprobe: %s", ffprobeShown.empty() ? "not ready" : ffprobeShown.c_str());
+            ImGui::TextWrapped("MonoSect verifies each tool before use and records its version in the job history.");
         }
         ImGui::End();
     }
