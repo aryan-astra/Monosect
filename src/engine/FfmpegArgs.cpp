@@ -553,7 +553,9 @@ std::vector<std::string> muxStreamsArgs(const MuxStreamsRequest& request) {
 }
 
 std::vector<std::string> decodeCheckArgs(const std::string& input) {
-    return {"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-i", input, "-f", "null", "-"};
+    // Automatic selection decodes at most one video and one audio stream.
+    return {"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-i", input,
+            "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"};
 }
 
 std::vector<std::string> streamHashArgs(const std::string& input) {
@@ -565,7 +567,7 @@ std::vector<std::string> frameHashArgs(const std::string& input, int streamIndex
     // One line per decoded frame (video) or per decoded packet (audio), with the
     // hash of the decoded samples.  Used to prove a merged file decodes to
     // exactly the frames of the files it was built from.
-    return {"-hide_banner", "-nostdin", "-loglevel", "error", "-i", input,
+    return {"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-i", input,
             "-map", "0:" + numberText(streamIndex), "-f", "framemd5", "-hash", "sha256", "-"};
 }
 

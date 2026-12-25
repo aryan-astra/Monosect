@@ -5,6 +5,19 @@
 
 using namespace monosect::core;
 
+MONOSECT_TEST(decode_verification_checks_every_audio_and_video_track_and_fails_on_errors) {
+    const auto args = decodeCheckArgs("multi.mkv");
+    std::vector<std::string> maps;
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        if (*it == "-map" && it + 1 != args.end()) { maps.push_back(*(it + 1)); }
+    }
+    CHECK((maps == std::vector<std::string>{"0:v?", "0:a?"}));
+    CHECK(std::find(args.begin(), args.end(), "-xerror") != args.end());
+    const auto hashes = frameHashArgs("multi.mkv", 3);
+    CHECK(std::find(hashes.begin(), hashes.end(), "-xerror") != hashes.end());
+    CHECK(std::find(hashes.begin(), hashes.end(), "0:3") != hashes.end());
+}
+
 MONOSECT_TEST(encoding_options_follow_output_map_positions_not_input_indexes) {
     SegmentRenderRequest request;
     request.input = "input.mkv";
