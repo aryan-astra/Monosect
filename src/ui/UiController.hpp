@@ -233,7 +233,7 @@ public:
     [[nodiscard]] ConstraintReport validate() const;
     /// True when the user changed the constraint after a plan was previewed: the
     /// preview is then stale and is labelled as such rather than reused.
-    [[nodiscard]] bool previewIsStale() const noexcept { return previewStale_; }
+    [[nodiscard]] bool previewIsStale() const noexcept;
 
     // ---- planning --------------------------------------------------------------------
     /// Plans and stores the preview.  Requires a probed source and a valid
@@ -393,7 +393,7 @@ private:
     void finishSplit(Result<JobOutcome> result);
     void finishMerge(Result<MergeOutcome> result);
     void pushLog(const std::string& line);
-    void invalidatePreview();
+    void updatePreviewStatus();
     [[nodiscard]] JobRequest makeRequest() const;
     [[nodiscard]] MergeJobRequest makeMergeRequest() const;
     [[nodiscard]] JobEvents makeEvents();
@@ -413,7 +413,7 @@ private:
     std::string outputDirectory_;
     int ffmpegThreads_ = 0;
     bool lowPriority_ = false;
-    bool previewStale_ = false;
+    std::string previewPattern_;
     SessionSnapshot snapshot_;
     SystemMonitor monitor_;
     double jobStartSeconds_ = 0.0;

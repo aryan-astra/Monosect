@@ -180,7 +180,6 @@ void UiController::select(int id) {
 void UiController::setSelection(std::size_t index) {
     selectedIndex_ = index;
     probed_.reset();
-    previewStale_ = false;
     snapshot_ = {};
     if (queue_.empty()) { return; }
     auto& item = queue_[index];
@@ -201,7 +200,6 @@ void UiController::resetSplit() {
     auto log = std::move(snapshot_.log);
     snapshot_ = {};
     snapshot_.log = std::move(log);
-    previewStale_ = false;
 }
 
 void UiController::probeSelectedAsync() {
@@ -269,45 +267,49 @@ void UiController::finishProbe(Result<MediaModel> probed) {
 // -------------------------------------------------------------------------------------
 // Constraint
 
-void UiController::invalidatePreview() {
-    if (snapshot_.plan || operation_ == Operation::SplitPreview) { previewStale_ = true; }
+bool UiController::previewIsStale() const noexcept {
+    // The window reapplies every setting at once, including unchanged limits.
+    // Compare with the request that produced the preview so edits can be undone.
+    if (snapshot_.phase != SessionPhase::Planned || !snapshot_.plan) { return false; }
+    const auto& previous = snapshot_.plan->constraint;
+    return snapshot_.plan->outputDirectory != outputDirectory_ || previewPattern_ != naming_.pattern ||
+           previous.preservation != constraint_.preservation || previous.maxParts != constraint_.maxParts ||
+           previous.size.has_value() != constraint_.size.has_value() ||
+           (previous.size && (previous.size->maxBytes != constraint_.size->maxBytes ||
+                              previous.size->minBytes != constraint_.size->minBytes)) ||
+           previous.duration.has_value() != constraint_.duration.has_value() ||
+           (previous.duration && previous.duration->maxSeconds != constraint_.duration->maxSeconds) ||
+           previous.splitAtSeconds != constraint_.splitAtSeconds ||
+           previous.targetPartSeconds != constraint_.targetPartSeconds ||
+           previous.requiredStreamIndexes != constraint_.requiredStreamIndexes;
 }
 
 void UiController::setSizeLimitBytes(ByteCount bytes) {
     constraint_.size = SizeLimit{bytes, std::nullopt};
-    invalidatePreview();
 }
 
 void UiController::clearSizeLimit() {
     constraint_.size.reset();
-    invalidatePreview();
 }
 
 void UiController::setDurationLimit(Rational seconds) {
     constraint_.duration = DurationLimit{seconds};
-    invalidatePreview();
 }
 
 void UiController::clearDurationLimit() {
     constraint_.duration.reset();
-    invalidatePreview();
 }
 
 void UiController::setPreservation(PreservationMode mode) {
     constraint_.preservation = mode;
-    invalidatePreview();
 }
 
 void UiController::setNamingPattern(const std::string& pattern) {
     naming_.pattern = pattern;
-    invalidatePreview();
 }
 
 void UiController::setOutputDirectory(const std::string& directory) {
-    if (outputDirectory_ != directory) {
-        outputDirectory_ = directory;
-        invalidatePreview();
-    }
+    outputDirectory_ = directory;
 }
 
 ConstraintReport UiController::validate() const {
@@ -378,7 +380,6 @@ void UiController::previewPlanAsync(const std::string& outputDirectory) {
     resetSplit();
     const ConstraintReport report = validate();
     if (!report.valid) {
-        previewStale_ = false;
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "This request cannot be planned";
@@ -399,6 +400,7 @@ void UiController::previewPlanAsync(const std::string& outputDirectory) {
     snapshot_.statusDetail = "Finding boundaries that respect the limits.";
     snapshot_.tone = StatusTone::Working;
 
+    previewPattern_ = naming_.pattern;
     launch(Operation::SplitPreview, [this, request = makeRequest()](const JobEvents& events) {
         return engine_.plan(request, events);
     }, &UiController::finishPreview);
@@ -413,7 +415,6 @@ void SessionSnapshot::setPlan(SplitPlan value) {
 
 void UiController::finishPreview(Result<SplitPlan> planned) {
     if (cancelRequested_) {
-        previewStale_ = false;
         snapshot_.phase = SessionPhase::Ready;
         snapshot_.tone = StatusTone::Warning;
         snapshot_.statusHeadline = "Preview cancelled";
@@ -441,23 +442,26 @@ void UiController::finishPreview(Result<SplitPlan> planned) {
     }
     snapshot_.phase = SessionPhase::Planned;
     snapshot_.jobState = JobState::Planned;
+    updatePreviewStatus();
+}
+
+void UiController::updatePreviewStatus() {
+    if (previewIsStale()) {
+        snapshot_.tone = StatusTone::Warning;
+        snapshot_.statusHeadline = "The plan is out of date";
+        snapshot_.statusDetail = "The split settings changed. Preview again to see the updated plan.";
+        return;
+    }
     snapshot_.tone = StatusTone::Neutral;
     snapshot_.statusHeadline = std::to_string(snapshot_.partsTotal) + (snapshot_.partsTotal == 1 ? " part planned" : " parts planned");
     snapshot_.statusDetail = snapshot_.planSummary;
 }
 
 void UiController::discardPreview() {
-    previewStale_ = false;
-    snapshot_.plan.reset();
-    snapshot_.planNotes.clear();
-    snapshot_.planSummary.clear();
-    snapshot_.parts.clear();
-    snapshot_.partsTotal = 0;
-    if (snapshot_.phase == SessionPhase::Planned) {
-        snapshot_.phase = probed_.has_value() ? SessionPhase::Ready : SessionPhase::Empty;
-        snapshot_.statusHeadline = "Preview discarded";
-        snapshot_.statusDetail.clear();
-    }
+    if (snapshot_.phase != SessionPhase::Planned) { return; }
+    resetSplit();
+    snapshot_.phase = SessionPhase::Ready;
+    snapshot_.statusHeadline = "Preview discarded";
 }
 
 // -------------------------------------------------------------------------------------
@@ -482,7 +486,6 @@ JobEvents UiController::makeEvents() {
     events.onPlanReady = [this](const SplitPlan& plan) {
         post([this, plan = SplitPlan(plan)]() mutable {
             snapshot_.setPlan(std::move(plan));
-            previewStale_ = false;
         });
     };
     events.onProgress = [this](int index, int total, double fraction, const std::string& stage) {
@@ -656,10 +659,8 @@ void UiController::poll() {
         snapshot_.elapsedSeconds = steadyNow() - jobStartSeconds_;
         if (!jobRunning()) { jobStartSeconds_ = 0.0; }
     }
-    if (snapshot_.phase == SessionPhase::Planned && previewIsStale()) {
-        snapshot_.tone = StatusTone::Warning;
-        snapshot_.statusHeadline = "The plan is out of date";
-        snapshot_.statusDetail = "The limits changed after this plan was made. Plan again before starting.";
+    if (snapshot_.phase == SessionPhase::Planned && previewIsStale() != (snapshot_.tone == StatusTone::Warning)) {
+        updatePreviewStatus();
     }
 }
 
@@ -709,7 +710,7 @@ ResourcePolicyInput UiController::resourceInput() const {
 bool UiController::jobWillEncode() const noexcept {
     // A stream copy needs no encoder at all, so GPU settings only come into play
     // when the plan has to re-encode a boundary.
-    if (!snapshot_.plan.has_value()) {
+    if (!snapshot_.plan.has_value() || !snapshot_.plan->planned || previewIsStale()) {
         return false;
     }
     for (const SegmentPlan& segment : snapshot_.plan->segments) {

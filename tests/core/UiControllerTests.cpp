@@ -561,6 +561,49 @@ MONOSECT_TEST(a_refused_plan_is_explained_and_never_shown_as_ready) {
     engine.planMode = FakeEngine::PlanMode::Success;
 }
 
+MONOSECT_TEST(preview_status_reflects_the_current_settings_even_after_reverting_an_edit) {
+    FakeEngine engine;
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.previewPlanAsync("out");
+    controller.waitForJob();
+    const auto planned = controller.statusLine();
+    CHECK(controller.snapshot().phase == SessionPhase::Planned);
+
+    // The window reapplies all fields when the user changes an execution setting.
+    controller.setNamingPattern(controller.naming().pattern);
+    controller.setSizeLimitBytes(200000);
+    controller.clearDurationLimit();
+    controller.setPreservation(PreservationMode::KeyframeAligned);
+    controller.setLowPriority(true);
+    CHECK(!controller.previewIsStale());
+
+    controller.constraint().maxParts = 1;
+    controller.poll();
+    CHECK(controller.previewIsStale());
+    CHECK(controller.statusLine().tone == StatusTone::Warning);
+    controller.constraint().maxParts.reset();
+    controller.setNamingPattern("changed-{index}");
+    controller.poll();
+    CHECK(controller.previewIsStale());
+    controller.setNamingPattern(NamingPolicy{}.pattern);
+    controller.poll();
+    CHECK(!controller.previewIsStale());
+    CHECK(controller.statusLine().tone == planned.tone);
+    CHECK_EQ(planned.headline, controller.statusLine().headline);
+    CHECK_EQ(planned.detail, controller.statusLine().detail);
+
+    controller.start("out");
+    controller.waitForJob();
+    controller.setOutputDirectory("other");
+    controller.discardPreview();
+    CHECK(!controller.previewIsStale());
+    CHECK(controller.snapshot().verified);
+    CHECK(!controller.snapshot().parts.empty());
+}
+
 MONOSECT_TEST(starting_requires_a_source_a_folder_and_a_valid_request) {
     FakeEngine engine;
     UiController controller(engine);
