@@ -645,6 +645,8 @@ MONOSECT_TEST(a_refused_start_clears_the_previous_results_but_keeps_the_source_a
         CHECK(!state.verified);
         CHECK(state.jobId.empty());
         CHECK(state.parts.empty());
+        CHECK_EQ(std::string("Nothing has been written yet"), controller.verificationLine().headline);
+        CHECK(controller.verificationLine().detail.empty());
         CHECK(state.warnings.empty());
         CHECK_EQ(0, state.partsDone);
         CHECK_EQ(0, state.bytesWritten);
@@ -685,7 +687,9 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     CHECK(controller.snapshot().verified);
     CHECK_EQ(std::string("A sequence warning"), controller.snapshot().warnings.front());
     CHECK(controller.snapshot().partsDone == controller.snapshot().partsTotal);
-    CHECK(controller.verificationLine().headline.find("Verified") != std::string::npos);
+    CHECK_EQ(std::string("Verified"), controller.verificationLine().headline);
+    const auto count = std::to_string(controller.snapshot().parts.size());
+    CHECK_EQ(count + " of " + count + " parts verified", controller.verificationLine().detail);
     CHECK(controller.progressView().partsDone == controller.snapshot().partsDone);
 
     // A part that was not verified must never be reported as verified.
@@ -700,8 +704,11 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     second.waitForJob();
     CHECK(!second.snapshot().verified);
     CHECK_EQ(std::string("Finished (not verified)"), second.statusLine().headline);
-    CHECK(second.verificationLine().headline.find("not verified") != std::string::npos ||
-          second.verificationLine().headline.find("Not verified") != std::string::npos);
+    CHECK_EQ(std::string("Not verified"), second.verificationLine().headline);
+    CHECK_EQ(std::string("the size check did not run"), second.verificationLine().detail);
+    const auto& parts = second.snapshot().parts;
+    CHECK(!parts.empty() && !parts.front().findings.empty() &&
+          parts.front().findings.front() == second.verificationLine().detail);
 }
 
 MONOSECT_TEST(a_failed_job_keeps_the_parts_it_published_and_says_so) {

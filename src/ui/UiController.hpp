@@ -179,6 +179,7 @@ struct SessionSnapshot {
     std::vector<std::string> planNotes;
     void setPlan(SplitPlan value);
     std::vector<SegmentOutcome> parts;
+    JobStatusLine verificationSummary;
     std::vector<std::string> log;
     std::vector<std::string> warnings;
     std::string jobId;
@@ -375,7 +376,7 @@ public:
     [[nodiscard]] JobStatusLine statusLine() const;
     [[nodiscard]] ProgressView progressView() const;
     /// Verification summary of the last job, or the reason there is none.
-    [[nodiscard]] JobStatusLine verificationLine() const;
+    [[nodiscard]] const JobStatusLine& verificationLine() const;
 
 private:
     enum class Operation { Idle, Probe, SplitPreview, Split, MergePreview, Merge };

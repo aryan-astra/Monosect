@@ -552,14 +552,27 @@ void UiController::finishSplit(Result<JobOutcome> result) {
     snapshot_.jobId = std::move(outcome.jobId);
     snapshot_.warnings = std::move(outcome.warnings);
     snapshot_.canceled = outcome.canceled;
-    snapshot_.verified = outcome.succeeded && !outcome.canceled && !snapshot_.parts.empty();
+    // The results panel redraws while idle. Summarize the parts once, keeping
+    // the first finding for the summary and all findings on the parts.
+    VerificationResult verification;
+    std::size_t verified = 0;
     snapshot_.partsDone = 0;
     for (const auto& part : snapshot_.parts) {
         if (part.wrote) { ++snapshot_.partsDone; }
         if (part.committed) { snapshot_.bytesWritten += part.fileSizeBytes; }
-        snapshot_.verified &= part.verified;
+        if (part.verified) { ++verified; }
+        if (verification.findings.empty() && !part.findings.empty()) {
+            verification.findings.push_back({FindingSeverity::Error, {}, part.findings.front(), {}});
+        }
     }
     applyState(outcome.finalState, outcome.message);
+    const auto total = snapshot_.parts.size();
+    if (total == 0) { return; }
+    snapshot_.verified = outcome.succeeded && !snapshot_.canceled && verified == total;
+    verification.passed = snapshot_.verified;
+    verification.summary = std::to_string(verified) + " of " + std::to_string(total) +
+                           (total == 1 ? " part verified" : " parts verified");
+    snapshot_.verificationSummary = UiModel::verificationLine(verification);
 }
 
 void UiController::requestCancel() {
@@ -836,35 +849,11 @@ ProgressView UiController::progressView() const {
                              remaining);
 }
 
-JobStatusLine UiController::verificationLine() const {
-    if (snapshot_.parts.empty()) {
-        JobStatusLine line;
-        if (snapshot_.phase == SessionPhase::Planned) {
-            line.headline = "Preview only";
-            line.detail = "No files have been written.";
-        } else {
-            line.headline = "Nothing has been written yet";
-        }
-        return line;
-    }
-    VerificationResult result;
-    result.passed = snapshot_.verified && !snapshot_.canceled && std::all_of(snapshot_.parts.begin(), snapshot_.parts.end(),
-                                                       [](const SegmentOutcome& part) { return part.verified; });
-    std::size_t verified = 0;
-    for (const SegmentOutcome& part : snapshot_.parts) {
-        if (part.verified) {
-            ++verified;
-        }
-        for (const std::string& finding : part.findings) {
-            VerificationFinding entry;
-            entry.severity = FindingSeverity::Error;
-            entry.message = finding;
-            result.findings.push_back(entry);
-        }
-    }
-    result.summary = std::to_string(verified) + " of " + std::to_string(snapshot_.parts.size()) +
-                     (snapshot_.parts.size() == 1 ? " part verified" : " parts verified");
-    return UiModel::verificationLine(result);
+const JobStatusLine& UiController::verificationLine() const {
+    if (!snapshot_.parts.empty()) { return snapshot_.verificationSummary; }
+    static const JobStatusLine preview{"Preview only", "No files have been written."};
+    static const JobStatusLine empty{"Nothing has been written yet", {}};
+    return snapshot_.phase == SessionPhase::Planned ? preview : empty;
 }
 
 
