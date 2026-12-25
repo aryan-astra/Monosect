@@ -316,6 +316,41 @@ MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
     CHECK_EQ(9, probe.stats().packetProbes);
 }
 
+MONOSECT_TEST(merge_duration_allows_one_input_packet_per_junction_in_either_direction) {
+    TemporaryPart part;
+    const auto second = part.directory / "second.wav";
+    std::ofstream(second).put('y');
+    VerificationRunner runner;
+    runner.containerJson = R"({"format":{"format_name":"wav","duration":"0.300"},"streams":[
+        {"index":0,"codec_type":"audio","codec_name":"pcm_s16le","time_base":"3/1000"}]})";
+    runner.packetDuration = 20; // One input packet is 60 ms.
+    runner.mergedBytes = "xy";
+    FFprobeService probe(runner, "ffprobe");
+    MergeRunner merge(probe, runner, "ffmpeg");
+    MergeJobRequest request;
+    request.inputs = {part.file.string(), second.string()};
+    request.outputDirectory = part.directory.string();
+    request.outputFileName = "joined.wav";
+    request.recordHistory = false;
+    const auto joinAt = [&](int secondPts, int secondDuration) {
+        runner.mergedPacketJson = R"({"packets":[
+            {"stream_index":0,"pts":0,"duration":20,"size":1,"pos":0},
+            {"stream_index":0,"size":1,"pos":1,"pts":)" + std::to_string(secondPts) +
+            R"(,"duration":)" + std::to_string(secondDuration) + "}]}";
+        return merge.run(request, {});
+    };
+    const auto shortBy63ms = joinAt(159, 20);
+    CHECK(!shortBy63ms && shortBy63ms.error().code == ErrorCode::VerificationFailed);
+    const auto longBy63ms = joinAt(201, 20);
+    CHECK(!longBy63ms && longBy63ms.error().code == ErrorCode::VerificationFailed);
+    const auto stretched = joinAt(180, 41);
+    CHECK(!stretched && stretched.error().code == ErrorCode::VerificationFailed);
+    CHECK(!std::filesystem::exists(part.directory / request.outputFileName));
+    const auto exactTolerance = joinAt(160, 20);
+    CHECK(exactTolerance && exactTolerance.value().verified);
+    CHECK_EQ((Rational{540, 1000}), exactTolerance.value().duration);
+}
+
 MONOSECT_TEST(merge_verification_tracks_each_stream_across_interleaved_inputs) {
     TemporaryPart part;
     std::ofstream(part.file) << "ab";

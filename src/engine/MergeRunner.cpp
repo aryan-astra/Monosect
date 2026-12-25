@@ -4,6 +4,7 @@
 #include "engine/FfmpegArgs.hpp"
 #include "engine/JobStore.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -114,9 +115,14 @@ std::string MergeOutcome::summary() const {
         text += ", " + formatDuration(duration);
     }
     text += "). ";
-    text += verified ? "The result was verified: the streams match the inputs' streams and the duration is the sum of "
-                       "the parts."
-                     : "The result was NOT verified.";
+    if (verified) {
+        text += "Verified that the streams and packet counts match the inputs.";
+        text += plan.expectedDurationKnown && durationMeasured
+                    ? " The duration matches the sum of the parts within tolerance."
+                    : " The total duration could not be compared.";
+    } else {
+        text += "The result was NOT verified.";
+    }
     return text;
 }
 
@@ -409,6 +415,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     // Compare in input order, retaining only the merged index and the current
     // input. Each stream has its own cursor because packet interleaving can vary.
     bool packetCheckCanceled = false;
+    Rational longestInputPacket;
     if (passed) {
         std::map<int, std::size_t> positions;
         std::int64_t packetsCompared = 0;
@@ -445,6 +452,9 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     outcome.findings.push_back("The merged file ends before the inputs' packets do.");
                     break;
                 }
+                const auto signature = std::find_if(measured.signatures.begin(), measured.signatures.end(),
+                    [&](const StreamSignature& stream) { return stream.index == track.streamIndex(); });
+                std::int64_t longestTicks = 0;
                 for (std::size_t i = 0; i < track.size(); ++i) {
                     if (i % 256 == 0 && canceled()) {
                         packetCheckCanceled = true;
@@ -453,6 +463,9 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     }
                     const PacketRecord& expectedPacket = track.packets()[i];
                     const PacketRecord& actualPacket = mergedTrack->packets()[position++];
+                    if (expectedPacket.hasDuration && !expectedPacket.isDiscard()) {
+                        longestTicks = std::max(longestTicks, expectedPacket.durationTicks);
+                    }
                     if (expectedPacket.filePosition < 0 || actualPacket.filePosition < 0) {
                         continue;   // no byte offsets in the container: the count check is all that is possible
                     }
@@ -477,6 +490,14 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     ++extendedPackets;
                     extendedBytes += static_cast<std::int64_t>(actualBytes.size()) -
                                      static_cast<std::int64_t>(expectedBytes.size());
+                }
+                // A long subtitle cue or a stretched output packet cannot justify a gap.
+                if (signature != measured.signatures.end() &&
+                    (signature->kind == StreamKind::Video || signature->kind == StreamKind::Audio)) {
+                    const auto duration = TickTime{longestTicks, track.timebase()}.seconds();
+                    if (duration.isValid() && duration > longestInputPacket) {
+                        longestInputPacket = duration;
+                    }
                 }
             }
             if (!passed) {
@@ -509,41 +530,23 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     // Close the packet readers before removing the temporary file on Windows.
     if (packetCheckCanceled || canceled()) { return discardCancelled(); }
 
-    // Duration: the sum of the parts, within one packet per junction.
-    if (passed && outcome.plan.expectedDurationKnown && measured.durationKnown) {
-        Rational tolerance{1, 25};
-        for (const StreamPacketTrack& track : mergedPackets.tracks()) {
-            const Rational timebase = track.timebase();
-            if (!timebase.isValid()) {
-                continue;
-            }
-            for (const PacketRecord& packet : track.packets()) {
-                if (!packet.hasDuration) {
-                    continue;
-                }
-                const Rational packetSeconds{packet.durationTicks, timebase.denominator};
-                if (packetSeconds > tolerance) {
-                    tolerance = packetSeconds;
-                }
-            }
-        }
-        auto sum = addRational(tolerance, tolerance);
-        if (sum.has_value() && request.inputs.size() > 2) {
-            for (std::size_t i = 2; i < request.inputs.size(); ++i) {
-                auto grown = addRational(sum.value(), tolerance);
-                if (grown.has_value()) {
-                    sum = grown;
-                }
-            }
-        }
-        const Rational allowedShortfall = sum.has_value() ? sum.value() : tolerance;
-        auto shortfall = subtractRational(outcome.plan.expectedDuration, measured.duration);
-        if (shortfall.has_value() && shortfall.value() > allowedShortfall) {
+    // Both gaps and overlaps matter. Fall back to 40 ms only when the inputs
+    // have no usable audio or video packet durations.
+    if (passed && outcome.plan.expectedDurationKnown) {
+        const Rational perJunction = longestInputPacket.isPositive() ? longestInputPacket : Rational{1, 25};
+        const Rational junctions{static_cast<std::int64_t>(request.inputs.size() - 1)};
+        const auto tolerance = multiplyRational(perJunction, junctions);
+        const Rational expected = outcome.plan.expectedDuration;
+        const auto difference = subtractRational(std::max(expected, measured.duration),
+                                                 std::min(expected, measured.duration));
+        if (!measured.durationKnown || !tolerance || !difference) {
             passed = false;
-            outcome.findings.push_back("The merged file is shorter than the inputs together: " +
-                                       formatDuration(measured.duration) + " against " +
-                                       formatDuration(outcome.plan.expectedDuration) + ", which is more than one "
-                                       "packet per junction.");
+            outcome.findings.push_back("The merged duration could not be compared with the sum of the inputs.");
+        } else if (difference.value() > tolerance.value()) {
+            passed = false;
+            outcome.findings.push_back("The merged duration differs from the sum of the inputs by " +
+                                       formatDuration(difference.value()) + ", above the allowed " +
+                                       formatDuration(tolerance.value()) + ".");
         }
     }
 
