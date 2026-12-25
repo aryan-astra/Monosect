@@ -445,12 +445,24 @@ public:
         executableDirectory_ = std::filesystem::path(exe).parent_path();
         const bool branded = loadLogo();
         if (smokeTest && !branded) { return false; }
-        // utf8FromPath, not path::string(): a wide path converted with .string() comes
-        // back in the ANSI code page, so a MonoSect installed under a folder with a
-        // non-ASCII character was handed its own path back unreadable - as the default
-        // output folder and as the job-history database path.
-        std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s",
-                      utf8FromPath(executableDirectory_ / "output").c_str());
+        toolsDirectory_ = executableDirectory_;
+        auto output = executableDirectory_ / "output";
+#ifdef MONOSECT_VELOPACK
+        // Velopack replaces current/ in its entirety. Keep tools, output and
+        // history elsewhere, including when Videos is redirected by Windows.
+        if (!smokeTest) {
+            const auto data = JobStore::defaultStore().path().parent_path();
+            toolsDirectory_ = data / "tools";
+            PWSTR videos = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_DONT_VERIFY, nullptr, &videos))) {
+                output = std::filesystem::path(videos) / "MonoSect";
+            } else {
+                output = data / "output";
+            }
+            CoTaskMemFree(videos);
+        }
+#endif
+        std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", utf8FromPath(output).c_str());
         std::snprintf(namingBuffer_, sizeof(namingBuffer_), "%s", "{name} - part {index:03}");
         std::snprintf(sizeValueBuffer_, sizeof(sizeValueBuffer_), "%s", "700");
         std::snprintf(durationValueBuffer_, sizeof(durationValueBuffer_), "%s", "00:10:00");
@@ -458,12 +470,12 @@ public:
                       utf8FromPath(JobStore::defaultStore().path()).c_str());
         if (smokeTest) {
             // Check the pins compiled into this executable, not only the packaging script's JSON.
-            if (!verifyToolFile(executableDirectory_ / "ffmpeg.exe", pinnedFfmpeg(), false).ok() ||
-                !verifyToolFile(executableDirectory_ / "ffprobe.exe", pinnedFfprobe(), false).ok()) {
+            if (!verifyToolFile(toolsDirectory_ / "ffmpeg.exe", pinnedFfmpeg(), false).ok() ||
+                !verifyToolFile(toolsDirectory_ / "ffprobe.exe", pinnedFfprobe(), false).ok()) {
                 return false;
             }
-            ffmpegPath_ = utf8FromPath(executableDirectory_ / "ffmpeg.exe");
-            ffprobePath_ = utf8FromPath(executableDirectory_ / "ffprobe.exe");
+            ffmpegPath_ = utf8FromPath(toolsDirectory_ / "ffmpeg.exe");
+            ffprobePath_ = utf8FromPath(toolsDirectory_ / "ffprobe.exe");
             toolsReady_ = true;
         } else {
             startToolBootstrap();
@@ -545,7 +557,7 @@ private:
         bootstrapStatus_.clear();
         bootstrapRunning_ = true;
         bootstrapThread_ = std::jthread([this](std::stop_token stop) {
-            const bool ok = vsm::ensureFFmpeg(executableDirectory_, [this](const std::string& line) {
+            const bool ok = vsm::ensureFFmpeg(toolsDirectory_, [this](const std::string& line) {
                 std::lock_guard<std::mutex> lock(bootstrapMutex_);
                 bootstrapLog_.push_back(line);
             }, stop);
@@ -565,10 +577,10 @@ private:
                 // download that finishes after an explicit choice must not silently
                 // replace the choice the user made.
                 if (ffmpegPath_.empty()) {
-                    ffmpegPath_ = utf8FromPath(executableDirectory_ / "ffmpeg.exe");
+                    ffmpegPath_ = utf8FromPath(toolsDirectory_ / "ffmpeg.exe");
                 }
                 if (ffprobePath_.empty()) {
-                    ffprobePath_ = utf8FromPath(executableDirectory_ / "ffprobe.exe");
+                    ffprobePath_ = utf8FromPath(toolsDirectory_ / "ffprobe.exe");
                 }
                 bootstrapLog_.push_back("FFmpeg ready: " + ffmpegPath_);
             }
@@ -2244,6 +2256,7 @@ private:
     bool imguiReady_ = false;
     std::string version_;
     std::filesystem::path executableDirectory_;
+    std::filesystem::path toolsDirectory_;
 
     std::unique_ptr<FFprobeService> prober_;
     std::unique_ptr<EngineUiEngine> engine_;
