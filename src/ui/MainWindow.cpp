@@ -524,7 +524,8 @@ public:
                 // Bound refresh even when a driver ignores the swap interval.
                 // Input wakes the wait immediately. A settled hover needs no extra frames.
                 const bool drag = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
-                const double interval = motion_.moving() || drag ? 1.0 / 60.0 : active ? 0.05 : 0.2;
+                const bool typing = ImGui::GetIO().WantTextInput;
+                const double interval = motion_.moving() || drag ? 1.0 / 60.0 : (active || typing) ? 0.05 : 0.2;
                 const double wait = lastFrame + interval - glfwGetTime();
                 if (wait > 0) { glfwWaitEventsTimeout(wait); }
                 else { glfwPollEvents(); }
@@ -541,7 +542,7 @@ public:
                 animate = !smokeTest && windowsAnimationsEnabled();
                 nextPreferenceCheck = lastFrame + 2.0;
             }
-            motion_.begin(lastFrame, animate);
+            motion_.begin(lastFrame, animate && glfwGetWindowAttrib(window_, GLFW_FOCUSED));
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();

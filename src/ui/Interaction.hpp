@@ -108,7 +108,7 @@ private:
         ImGui::PushStyleColor(over, color);
         const bool clicked = draw();
         ImGui::PopStyleColor(2);
-        track(id, ImGui::IsItemHovered() || ImGui::IsItemFocused());
+        track(id, ImGui::IsItemHovered() || (ImGui::GetIO().NavVisible && ImGui::IsItemFocused()));
         return clicked;
     }
 
