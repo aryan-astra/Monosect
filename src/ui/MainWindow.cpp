@@ -8,6 +8,7 @@
 #include "engine/ProcessRunners.hpp"
 #include "engine/WatchFolder.hpp"
 #include "ui/Branding.hpp"
+#include "ui/Interaction.hpp"
 #include "ui/UiController.hpp"
 #ifdef MONOSECT_VELOPACK
 #include "updates/UpdateSession.hpp"
@@ -366,6 +367,11 @@ public:
         return window_ != nullptr ? glfwGetWin32Window(window_) : nullptr;
     }
 
+    static bool windowsAnimationsEnabled() {
+        BOOL enabled = FALSE;
+        return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled;
+    }
+
     bool initialize(bool smokeTest = false) {
         // Before glfwInit: DPI awareness is set once per process and must be in place
         // before a window exists, so it cannot be left to whoever creates one.
@@ -507,12 +513,21 @@ public:
         // Wake on input immediately. A bounded wait keeps worker progress and
         // tooltips live without continuously redrawing an idle window.
         bool first = true;
+        double lastFrame = 0;
+        double nextPreferenceCheck = 0;
+        bool animate = false;
         while (!glfwWindowShouldClose(window_)) {
             const bool active = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
-            if (first || smokeTest || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput) {
+            if (first || smokeTest) {
                 glfwPollEvents();
             } else {
-                glfwWaitEventsTimeout(active ? 0.05 : 0.2);
+                // Bound refresh even when a driver ignores the swap interval.
+                // Input wakes the wait immediately. A settled hover needs no extra frames.
+                const bool drag = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+                const double interval = motion_.moving() || drag ? 1.0 / 60.0 : active ? 0.05 : 0.2;
+                const double wait = lastFrame + interval - glfwGetTime();
+                if (wait > 0) { glfwWaitEventsTimeout(wait); }
+                else { glfwPollEvents(); }
             }
             first = false;
             if (glfwWindowShouldClose(window_)) { break; }
@@ -521,6 +536,12 @@ public:
                 glfwWaitEventsTimeout(0.25);
                 continue;
             }
+            lastFrame = glfwGetTime();
+            if (lastFrame >= nextPreferenceCheck) {
+                animate = !smokeTest && windowsAnimationsEnabled();
+                nextPreferenceCheck = lastFrame + 2.0;
+            }
+            motion_.begin(lastFrame, animate);
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
@@ -534,6 +555,7 @@ public:
                 if (showResources_) { sampleResources(); }
                 if (!smokeTest) { handleShortcuts(); }
             }
+            if (!controller_ || !controller_->jobRunning() || controller_->preparing()) { motion_.resetProgress(); }
             drawMenuBar();
             drawDockspace();
             drawStatusBar();
@@ -807,7 +829,7 @@ private:
             if (controller_) {
                 const float width = ImGui::CalcTextSize("Technical").x + ImGui::GetFrameHeight() + 32;
                 ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - width));
-                ImGui::Checkbox("Technical", &technical_);
+                motion_.checkbox("Technical", &technical_);
             }
             ImGui::EndMainMenuBar();
         }
@@ -849,7 +871,7 @@ private:
         const ImVec2 b = ImGui::GetItemRectMax();
         const float x = (a.x + b.x) * 0.5f;
         ImGui::GetWindowDrawList()->AddLine({x, a.y}, {x, b.y},
-            ImGui::GetColorU32(highlighted ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator));
+            motion_.splitter(active, highlighted));
         ImGui::SameLine(0.0f, 0.0f);
     }
 
@@ -967,18 +989,17 @@ private:
         ImGui::SeparatorText("First run");
         if (bootstrapRunning_) {
             ImGui::TextWrapped("%s", bootstrapStatus_.empty() ? "Checking for FFmpeg and FFprobe..." : bootstrapStatus_.c_str());
-            ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f),
-                               "downloading when needed");
+            motion_.busy("Downloading when needed");
         } else if (!bootstrapError_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
             ImGui::TextWrapped("%s", bootstrapError_.c_str());
             ImGui::PopStyleColor();
-            if (ImGui::Button("Retry")) {
+            if (motion_.button("Retry")) {
                 startToolBootstrap();
                 return;
             }
             ImGui::SameLine();
-            if (ImGui::Button("Locate ffmpeg.exe...")) {
+            if (motion_.button("Locate ffmpeg.exe...")) {
                 const std::string path = genericFilePathDialog(L"Select ffmpeg.exe", false,
                                                                L"ffmpeg\0ffmpeg.exe\0All files\0*.*\0", nativeWindow());
                 if (!path.empty()) {
@@ -1010,16 +1031,16 @@ private:
     void drawSourcePanel() {
         ImGui::SeparatorText("Source");
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
-        if (ImGui::Button("Add files...")) {
+        if (motion_.button("Add files...")) {
             chooseFiles();
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(!controller_->selected());
-        if (ImGui::Button("Remove")) {
+        if (motion_.button("Remove")) {
             controller_->removeSource(controller_->selectedId());
         }
         ImGui::SameLine();
-        if (ImGui::Button("Read")) {
+        if (motion_.button("Read")) {
             controller_->probeSelectedAsync();
         }
         ImGui::EndDisabled();
@@ -1060,7 +1081,7 @@ private:
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
 
         // --- size limit ---------------------------------------------------------------
-        if (ImGui::Checkbox("Maximum size per part", &sizeLimitEnabled_)) {
+        if (motion_.checkbox("Maximum size per part", &sizeLimitEnabled_)) {
             applySettingsToController();
         }
         helpMarker(HelpContent::find(HelpTopicId::SizeLimit), [this](HelpTopicId id) { controller_->showHelp(id); });
@@ -1081,7 +1102,7 @@ private:
         }
 
         // --- duration limit -----------------------------------------------------------
-        if (ImGui::Checkbox("Maximum duration per part", &durationLimitEnabled_)) {
+        if (motion_.checkbox("Maximum duration per part", &durationLimitEnabled_)) {
             applySettingsToController();
         }
         helpMarker(HelpContent::find(HelpTopicId::DurationLimit), [this](HelpTopicId id) { controller_->showHelp(id); });
@@ -1105,7 +1126,7 @@ private:
         }
         ImGui::TextWrapped("%s", preservationModeGuarantee(constraint.preservation));
 
-        if (ImGui::Checkbox("Limit the number of parts", &maxPartsEnabled_)) {
+        if (motion_.checkbox("Limit the number of parts", &maxPartsEnabled_)) {
             applySettingsToController();
         }
         if (maxPartsEnabled_) {
@@ -1131,7 +1152,7 @@ private:
                          ImGuiInputTextFlags_ReadOnly);
         if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", outputDirectoryBuffer_); }
         ImGui::SameLine();
-        if (ImGui::Button("...##outdir", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
+        if (motion_.button("...##outdir", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
             const std::string folder = chooseFolderDialog(L"Output folder for the parts", nativeWindow());
             if (!folder.empty()) {
                 std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", folder.c_str());
@@ -1140,7 +1161,7 @@ private:
         }
         ImGui::SeparatorText("Verification");
         ImGui::TextWrapped("Size, duration, streams and the first keyframe are checked before each part is published.");
-        if (ImGui::Checkbox("Full decode check (slower)", &verifyDecode_)) {
+        if (motion_.checkbox("Full decode check (slower)", &verifyDecode_)) {
             applySettingsToController();
         }
 
@@ -1162,7 +1183,7 @@ private:
     }
 
     void drawMergeButton(ImVec2 size = {}) {
-        if (ImGui::Button("Merge files", size)) {
+        if (motion_.button("Merge files", size)) {
             controller_->showMerge();
             if (mergeOutputBuffer_[0] == '\0') {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s",
@@ -1182,7 +1203,7 @@ private:
         ImGui::SetCursorPosX(x);
         const ImVec2 size(width, font * 2.7f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.34f, 0.59f, 1.0f));
-        const bool open = ImGui::Button("Choose a file to split", size);
+        const bool open = motion_.button("Choose a file to split", size);
         ImGui::PopStyleColor();
         if (open) { chooseFiles(); }
         ImGui::SetCursorPosX(x);
@@ -1204,17 +1225,17 @@ private:
         if (controller_->preparing()) {
             const auto& state = controller_->snapshot();
             ImGui::TextWrapped("%s", state.statusHeadline.c_str());
-            ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Checking media");
-            if (ImGui::Button("Cancel", ImVec2(buttonWidth, 0))) { controller_->requestCancel(); }
+            motion_.busy("Checking media");
+            if (motion_.button("Cancel", ImVec2(buttonWidth, 0))) { controller_->requestCancel(); }
             return;
         }
         if (!running) {
             ImGui::BeginDisabled(!controller_->validate().valid);
-            if (ImGui::Button("Preview plan", ImVec2(buttonWidth, 0))) {
+            if (motion_.button("Preview plan", ImVec2(buttonWidth, 0))) {
                 controller_->previewPlanAsync(controller_->outputDirectory());
             }
             ImGui::SameLine();
-            if (ImGui::Button("Start split", ImVec2(buttonWidth, 0))) {
+            if (motion_.button("Start split", ImVec2(buttonWidth, 0))) {
                 controller_->start(controller_->outputDirectory());
             }
             ImGui::EndDisabled();
@@ -1225,15 +1246,15 @@ private:
             return;
         }
         {
-            if (ImGui::Button("Cancel", ImVec2(buttonWidth, 0.0f))) {
+            if (motion_.button("Cancel", ImVec2(buttonWidth, 0.0f))) {
                 controller_->requestCancel();
             }
             ImGui::SameLine();
             if (controller_->snapshot().phase == SessionPhase::Paused) {
-                if (ImGui::Button("Resume", ImVec2(buttonWidth, 0.0f))) {
+                if (motion_.button("Resume", ImVec2(buttonWidth, 0.0f))) {
                     controller_->requestResume();
                 }
-            } else if (ImGui::Button("Pause after this part", ImVec2(buttonWidth, 0.0f))) {
+            } else if (motion_.button("Pause after this part", ImVec2(buttonWidth, 0.0f))) {
                 controller_->requestPause();
             }
         }
@@ -1241,7 +1262,7 @@ private:
         const ProgressView progress = controller_->progressView();
         const float fraction = static_cast<float>(progress.fraction);
         const std::string count = std::to_string(progress.partsDone) + " / " + std::to_string(progress.partsTotal);
-        ImGui::ProgressBar(fraction, ImVec2(-1.0f, 0.0f), count.c_str());
+        ImGui::ProgressBar(motion_.progress(fraction), ImVec2(-1.0f, 0.0f), count.c_str());
         ImGui::TextWrapped("%s", progress.describe().c_str());
         const SessionSnapshot& snapshot = controller_->snapshot();
         if (!snapshot.stage.empty() && running) {
@@ -1332,7 +1353,7 @@ private:
         if (!controller_) {
             return;
         }
-        const JobStatusLine verification = controller_->verificationLine();
+        const JobStatusLine& verification = controller_->verificationLine();
         ImGui::TextColored(toneColor(verification.tone), "%s", verification.headline.c_str());
         if (!verification.detail.empty()) {
             ImGui::TextWrapped("%s", verification.detail.c_str());
@@ -1374,7 +1395,7 @@ private:
             ImGui::TextUnformatted(part.verificationSummary.c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
         });
-        if (ImGui::Button("Open the output folder")) {
+        if (motion_.button("Open the output folder")) {
             // The destination field may already point at the next split.
             const auto& folder = snapshot.plan && !snapshot.plan->outputDirectory.empty()
                                      ? snapshot.plan->outputDirectory : controller_->outputDirectory();
@@ -1540,7 +1561,7 @@ private:
         ImGui::BeginDisabled(busy);
 
         ImGui::SeparatorText("Merge");
-        if (ImGui::Button("Back to splitting")) {
+        if (motion_.button("Back to splitting")) {
             controller_->hideMerge();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -1577,11 +1598,11 @@ private:
             ImGui::TextDisabled("A merge needs at least two files.");
         }
 
-        if (ImGui::Button("Add files...")) {
+        if (motion_.button("Add files...")) {
             chooseFiles();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Clear")) {
+        if (motion_.button("Clear")) {
             controller_->clearMergeInputs();
         }
 
@@ -1595,7 +1616,7 @@ private:
         if (typedFolder || typedName) {
             controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
         }
-        if (ImGui::Button("Choose a folder...")) {
+        if (motion_.button("Choose a folder...")) {
             const std::string folder = chooseFolderDialog(L"Write the merged file here", nativeWindow());
             if (!folder.empty()) {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s", folder.c_str());
@@ -1615,18 +1636,18 @@ private:
 
         ImGui::EndDisabled();
         if (controller_->mergeRunning()) {
-            ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f), merge.headline.c_str());
-            if (ImGui::Button(controller_->preparing() ? "Cancel preview" : "Cancel merge")) {
+            motion_.busy(merge.headline.c_str());
+            if (motion_.button(controller_->preparing() ? "Cancel preview" : "Cancel merge")) {
                 controller_->requestMergeCancel();
             }
         } else {
             ImGui::BeginDisabled(busy || merge.inputs.size() < 2 || !mergeOutputBuffer_[0] || !mergeNameBuffer_[0]);
-            if (ImGui::Button("Preview")) {
+            if (motion_.button("Preview")) {
                 controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!merge.planned);
-            if (ImGui::Button("Join files")) {
+            if (motion_.button("Join files")) {
                 controller_->startMerge();
             }
             ImGui::EndDisabled();
@@ -1638,7 +1659,7 @@ private:
             ImGui::TextWrapped("%s", merge.message.c_str());
             if (merge.succeeded && !merge.path.empty()) {
                 ImGui::Text("Verified: %s", merge.verified ? "yes" : "no");
-                if (ImGui::Button("Open the output folder")) {
+                if (motion_.button("Open the output folder")) {
                     // Built from the UTF-8 bytes, not through path(const std::string&),
                     // which would decode them as the ANSI code page and mangle any path
                     // outside ASCII - the very filenames this product guarantees to
@@ -1672,7 +1693,7 @@ private:
         ImGui::TextUnformatted("Watch a folder");
         helpMarker(HelpContent::find(HelpTopicId::WatchFolder), [this](HelpTopicId id) { controller_->showHelp(id); });
 
-        if (ImGui::Button("Choose a folder to watch...")) {
+        if (motion_.button("Choose a folder to watch...")) {
             const std::string folder = chooseFolderDialog(L"Watch this folder for media files", nativeWindow());
             if (!folder.empty()) {
                 watchFolder_ = folder;
@@ -1702,7 +1723,7 @@ private:
             }
         }
 
-        if (ImGui::Checkbox("Queue new files from this folder", &watchEnabled_)) {
+        if (motion_.checkbox("Queue new files from this folder", &watchEnabled_)) {
             applyWatchSettings();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -1716,7 +1737,7 @@ private:
             ImGui::EndTooltip();
         }
 
-        if (ImGui::Checkbox("Wait longer before accepting a file", &watchSettling_)) {
+        if (motion_.checkbox("Wait longer before accepting a file", &watchSettling_)) {
             applyWatchSettings();
         }
         if (watchSettling_) {
@@ -1806,7 +1827,7 @@ private:
         }
         if (!controller_->hardwareProbed()) {
             ImGui::TextWrapped("Test each available encoder with one frame. Stream copying needs no encoder.");
-            if (hardware_ && ImGui::Button("Test hardware encoders")) { hardware_->startProbe(); }
+            if (hardware_ && motion_.button("Test hardware encoders")) { hardware_->startProbe(); }
             return;
         }
 
@@ -1925,10 +1946,10 @@ private:
         ImGui::TextUnformatted("Processing");
         helpMarker(HelpContent::find(HelpTopicId::ResourceModes), [this](HelpTopicId id) { controller_->showHelp(id); });
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
-        if (ImGui::Checkbox("Low priority", &lowPriority_)) {
+        if (motion_.checkbox("Low priority", &lowPriority_)) {
             applySettingsToController();
         }
-        if (ImGui::Checkbox("Limit encoder threads", &threadOverride_)) {
+        if (motion_.checkbox("Limit encoder threads", &threadOverride_)) {
             applySettingsToController();
         }
         if (threadOverride_) {
@@ -1968,7 +1989,7 @@ private:
         if (!controller_) {
             return;
         }
-        if (ImGui::Button("Refresh")) {
+        if (motion_.button("Refresh")) {
             controller_->refreshHistory();
         }
         ImGui::SameLine();
@@ -2090,7 +2111,7 @@ private:
                 if (!controller_->snapshot().parts.empty()) {
                     ImGui::TextWrapped("%s", controller_->snapshot().planSummary.c_str());
                 }
-                if (ImGui::Button("Copy plan as JSON")) { ImGui::SetClipboardText(plan->toJson().c_str()); }
+                if (motion_.button("Copy plan as JSON")) { ImGui::SetClipboardText(plan->toJson().c_str()); }
                 if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Includes local paths and stream details."); }
             }
         } else {
@@ -2109,7 +2130,7 @@ private:
         if (!controller_) {
             return;
         }
-        if (ImGui::Button("Copy")) {
+        if (motion_.button("Copy")) {
             std::string all;
             for (const std::string& line : controller_->snapshot().log) {
                 all.append(line).append("\n");
@@ -2117,7 +2138,7 @@ private:
             ImGui::SetClipboardText(all.c_str());
         }
         ImGui::SameLine();
-        ImGui::Checkbox("Follow", &logFollow_);
+        motion_.checkbox("Follow", &logFollow_);
         ImGui::BeginChild("##loglines", ImVec2(0.0f, 150.0f), ImGuiChildFlags_Border);
         for (const std::string& line : controller_->snapshot().log) {
             ImGui::TextWrapped("%s", line.c_str());
@@ -2185,7 +2206,7 @@ private:
                         if (other == nullptr) {
                             continue;
                         }
-                        if (ImGui::Button(other->title.c_str())) {
+                        if (motion_.button(other->title.c_str())) {
                             controller_->showHelp(other->id);
                         }
                         ImGui::SameLine();
@@ -2228,9 +2249,9 @@ private:
             if (updates_) {
                 ImGui::TextWrapped("%s", updates_->status().c_str());
                 ImGui::BeginDisabled(updates_->busy() || updates_->ready());
-                const bool checkNow = ImGui::Button("Check for updates");
+                const bool checkNow = motion_.button("Check for updates");
                 bool automatic = updates_->automatic();
-                if (ImGui::Checkbox("Automatically download stable releases on startup", &automatic)) {
+                if (motion_.checkbox("Automatically download stable releases on startup", &automatic)) {
                     updates_->setAutomatic(automatic);
                 }
                 ImGui::EndDisabled();
@@ -2289,6 +2310,7 @@ private:
 #ifdef MONOSECT_VELOPACK
     std::unique_ptr<updates::UpdateSession> updates_;
 #endif
+    Interaction motion_;
     GLFWwindow* window_ = nullptr;
     bool comInitialized_ = false;
 
