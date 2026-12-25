@@ -179,6 +179,7 @@ void UiController::select(int id) {
 
 void UiController::setSelection(std::size_t index) {
     selectedIndex_ = index;
+    ++logGeneration_;
     probed_.reset();
     snapshot_ = {};
     if (queue_.empty()) { return; }
@@ -692,6 +693,7 @@ void UiController::pushLog(const std::string& line) {
     constexpr std::size_t kMaxLogLines = 2000;
     if (snapshot_.log.size() > kMaxLogLines) {
         snapshot_.log.erase(snapshot_.log.begin(), snapshot_.log.begin() + 500);
+        ++logGeneration_;
     }
 }
 

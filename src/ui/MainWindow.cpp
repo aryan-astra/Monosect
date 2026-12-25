@@ -2160,13 +2160,36 @@ private:
             ImGui::SetClipboardText(all.c_str());
         }
         ImGui::SameLine();
-        motion_.checkbox("Follow", &logFollow_);
-        ImGui::BeginChild("##loglines", ImVec2(0.0f, 150.0f), ImGuiChildFlags_Border);
-        for (const std::string& line : controller_->snapshot().log) {
-            ImGui::TextWrapped("%s", line.c_str());
-        }
-        if (logFollow_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) {
-            ImGui::SetScrollHereY(1.0f);
+        const bool jumpToEnd = motion_.checkbox("Follow", &logFollow_) && logFollow_;
+        if (ImGui::BeginChild("##loglines", ImVec2(0.0f, 150.0f), ImGuiChildFlags_Border)) {
+            // The log is append-only between generation changes. Cache wrapped
+            // heights so an animation never lays out two thousand hidden entries.
+            const auto& lines = controller_->snapshot().log;
+            const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+            const float spacing = ImGui::GetStyle().ItemSpacing.y;
+            if (width != logWidth_ || logGeneration_ != controller_->logGeneration()) {
+                logOffsets_.resize(1);
+                logWidth_ = width;
+                logGeneration_ = controller_->logGeneration();
+            }
+            for (std::size_t i = logOffsets_.size() - 1; i < lines.size(); ++i) {
+                const float height = ImGui::CalcTextSize(lines[i].c_str(), nullptr, false, width).y;
+                logOffsets_.push_back(logOffsets_.back() + height + spacing);
+            }
+            const float scroll = ImGui::GetScrollY();
+            const auto first = std::upper_bound(logOffsets_.begin() + 1, logOffsets_.end(), scroll);
+            std::size_t i = static_cast<std::size_t>(first - logOffsets_.begin() - 1);
+            if (i) { ImGui::Dummy(ImVec2(0, logOffsets_[i] - spacing)); }
+            const float bottom = scroll + ImGui::GetWindowHeight();
+            ImGui::PushTextWrapPos(0);
+            for (; i < lines.size() && logOffsets_[i] <= bottom; ++i) {
+                ImGui::TextUnformatted(lines[i].c_str());
+            }
+            ImGui::PopTextWrapPos();
+            if (i < lines.size()) { ImGui::Dummy(ImVec2(0, logOffsets_.back() - logOffsets_[i] - spacing)); }
+            if (jumpToEnd || (logFollow_ && scroll >= ImGui::GetScrollMaxY() - 1.0f)) {
+                ImGui::SetScrollY(logOffsets_.back());
+            }
         }
         ImGui::EndChild();
     }
@@ -2423,6 +2446,9 @@ private:
     bool showLog_ = false;
     bool showAbout_ = false;
     bool logFollow_ = true;
+    std::size_t logGeneration_ = 0;
+    float logWidth_ = 0;
+    std::vector<float> logOffsets_{0.0f};
     double lastResourceSample_ = 0.0;
     std::vector<float> cpuHistory_;
     std::vector<float> memoryHistory_;

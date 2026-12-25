@@ -372,6 +372,7 @@ public:
 
     // ---- what the panels read --------------------------------------------------------
     [[nodiscard]] const SessionSnapshot& snapshot() const noexcept { return snapshot_; }
+    [[nodiscard]] std::size_t logGeneration() const noexcept { return logGeneration_; }
     /// The whole status line as the header shows it.
     [[nodiscard]] JobStatusLine statusLine() const;
     [[nodiscard]] ProgressView progressView() const;
@@ -416,6 +417,7 @@ private:
     bool lowPriority_ = false;
     std::string previewPattern_;
     SessionSnapshot snapshot_;
+    std::size_t logGeneration_ = 0;
     SystemMonitor monitor_;
     double jobStartSeconds_ = 0.0;
 
