@@ -27,6 +27,7 @@ project(Monosect VERSION "${MONOSECT_VERSION}" LANGUAGES CXX)
 # ---------------------------------------------------------------------------
 
 option(MONOSECT_BUILD_GUI "Build the Windows GUI application" ON)
+option(MONOSECT_BUILD_INSTALLER "Also build the Windows x64 app with Velopack updates" OFF)
 option(MONOSECT_BUILD_TESTS "Build the unit tests and the command line harness" ON)
 option(MONOSECT_STRICT_WARNINGS "Treat warnings as errors in the core library" OFF)
 
@@ -320,19 +321,28 @@ file(WRITE "${MONOSECT_GENERATED_DIR}/monosect_version.rc"
 #define MONOSECT_VER_PATCH ${PROJECT_VERSION_PATCH}\n\
 #define MONOSECT_VER_STRING \"${MONOSECT_VERSION}\"\n")
 
-add_executable(Monosect ${APP_SOURCES})
-target_include_directories(Monosect PRIVATE src "${MONOSECT_GENERATED_DIR}")
-target_link_libraries(Monosect PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 gdiplus winhttp
-    shell32 comdlg32 ole32 pdh)   # folder/file dialogs, ShellExecute, performance counters
-target_compile_options(Monosect PRIVATE -march=x86-64-v2 -mtune=generic)
-if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # Include only the runtime code the GUI uses instead of shipping three
-    # complete compiler DLLs. Windows APIs and the OpenGL driver stay dynamic.
-    target_link_options(Monosect PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-static>")
-endif ()
-set_target_properties(Monosect PROPERTIES WIN32_EXECUTABLE ON VERSION "${PROJECT_VERSION}")
+function(add_monosect_app target)
+    add_executable(${target} ${APP_SOURCES})
+    target_include_directories(${target} PRIVATE src "${MONOSECT_GENERATED_DIR}")
+    target_link_libraries(${target} PRIVATE monosect_core monosect_uimodel imgui glfw opengl32 gdiplus winhttp
+        shell32 comdlg32 ole32 pdh)   # folder/file dialogs, ShellExecute, performance counters
+    target_compile_options(${target} PRIVATE -march=x86-64-v2 -mtune=generic)
+    if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # Include only the runtime code the GUI uses instead of shipping three
+        # complete compiler DLLs. Windows APIs and the OpenGL driver stay dynamic.
+        target_link_options(${target} PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-static>")
+    endif ()
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME Monosect WIN32_EXECUTABLE ON VERSION "${PROJECT_VERSION}")
 
-foreach (asset IN ITEMS Monosect-icon-square.png Monosect-full-logo.png)
-    add_custom_command(TARGET Monosect POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${asset}" "$<TARGET_FILE_DIR:Monosect>/${asset}")
-endforeach ()
+    foreach (asset IN ITEMS Monosect-icon-square.png Monosect-full-logo.png)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${asset}" "$<TARGET_FILE_DIR:${target}>/${asset}")
+    endforeach ()
+endfunction()
+
+add_monosect_app(Monosect)
+if (MONOSECT_BUILD_INSTALLER)
+    add_monosect_app(MonosectInstalled)
+    set_target_properties(MonosectInstalled PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/installed")
+    include(cmake/Velopack.cmake)
+endif ()
