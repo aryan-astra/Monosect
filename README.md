@@ -15,19 +15,51 @@
 
 ---
 
-## First launch
+## MonoSect 3.0.0 for Windows x64
 
-Extract the [portable ZIP](https://github.com/aryan-astra/Monosect/releases/latest)
-to a writable folder. Open `Monosect.exe` with internet access so it can download
-and verify FFmpeg and FFprobe. After setup, media processing works offline.
+Choose an edition on the [Releases page](https://github.com/aryan-astra/Monosect/releases).
+
+| Download | Best for | Updates |
+| --- | --- | --- |
+| `MonoSect.Desktop-win-x64-Setup.exe` | Installing for your Windows account | Automatic, with an option to turn them off |
+| `Monosect-3.0.0-portable.zip` | Running from a writable folder | Download and extract a fresh ZIP |
+
+**Coming from 2.x?** Run Setup once to switch to automatic updates. Keep your
+old output folder. Setup leaves your portable copy in place. Installed copies
+default to `Videos\MonoSect` and store downloaded tools under
+`%LOCALAPPDATA%\MonoSect\tools`. Job history stays in `%LOCALAPPDATA%\MonoSect`.
+Keep your media outside the installation folder, which is replaced during updates.
+
+On first launch MonoSect downloads and verifies the pinned FFmpeg and FFprobe.
+If setup fails, use **Retry** or locate the matching pair on disk. After setup,
+you can split and merge offline. Files and job history stay on your computer.
+
+## Split or merge a file
 
 1. **Split** by dropping a file or pressing Ctrl+O. Set the limits and check
    the destination. Ctrl+Enter previews the cuts. F5 starts the job.
 2. **Merge** by choosing Merge files. Add at least two compatible files in
    playback order, enter an output filename with its extension, preview the
-   merge and choose Join the files.
+   merge and choose **Join files**.
 3. **Check the results** for warnings. Keyframe cuts can overlap even when
    each part meets its limits. Esc cancels work and keeps published parts.
+
+**Technical** shows stream details, cut decisions and the log. Hover over a
+start cut to compare requested and actual times. For example, a 3-second limit
+with keyframes every 2 seconds can give you a cut 1 second early. The results
+table shows measured sizes and opens the folder used for that job.
+
+## Updates
+
+Installed copies check the [latest published stable release](https://github.com/aryan-astra/Monosect/releases/latest)
+at startup. Velopack sends the package ID, current version and a random
+installation ID to GitHub. Use **Help > About MonoSect** to check manually or
+turn automatic updates off. A verified update installs after you close the app.
+It does not restart the app or interrupt an active job.
+
+Only the installed edition uses the update feed and full package. Keep the JSON and
+`.nupkg` files together in each published release. Drafts, prereleases and
+ordinary pushes to `main` do not trigger client updates.
 
 ## Limits and verification
 
@@ -37,70 +69,59 @@ If it is too large or too long, the job retries or fails.
 
 The default copies streams and cuts at available keyframes. Smart cut can
 re-encode around boundaries. Full re-encode processes the whole stream.
-For an additional check, enable decoding before starting a split.
+For an additional check, enable **Full decode check** before starting a split.
+MonoSect then decodes every video and audio track.
 
 **Pause** waits for the current part. **View** opens history, logs, or
 resources. Watching a folder queues files for you to select and process.
 
-## Building
+## Build and test
 
-Requirements: CMake ≥ 3.24, MinGW-w64 g++ with C++23 support, and a Windows 10/11
-SDK for the GUI. The core, the command line harness and the unit tests build on
-Linux and macOS too, which is how the engine is developed and tested.
+Use CMake 3.24 or later, Ninja, MinGW-w64 g++ with C++23 support and a
+Windows 10 or 11 SDK. The installer build also uses the pinned Velopack
+1.2.161 native SDK. Omit `-DMONOSECT_BUILD_INSTALLER=ON` for portable only.
+The core, CLI and unit tests also build on Linux and macOS.
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON -DMONOSECT_BUILD_INSTALLER=ON
+cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 ```
 
-The GUI target `Monosect` is skipped with an explanatory message on any platform
-that is not Windows. Third-party libraries are fetched at configure time. Media
-processing stays local. If the pinned tools are missing, the first GUI run downloads
-FFmpeg; subsequent processing needs no network. Archive and executable SHA-256 pins
-are shared in `resources/ffmpeg-pin.json`. After changing the pin, use a fresh build
-directory or clear the `MONOSECT_FFMPEG_*` CMake cache entries.
-Developer cache overrides with empty digests use trust on first use and are not
-suitable for release packaging.
+Use `ctest --test-dir build -N` to inspect the registered tests. Python is
+required for the harness checks. Have FFmpeg and FFprobe on PATH at configure
+time for the [real media suite](tests/harness/end_to_end.py), which
+[checks outputs independently](tests/harness/check_parts.py). The installed
+build adds offline update tests for damaged packages, version checks, changed
+files and concurrent windows.
 
-## Tests
+## Package a release
 
-CTest registers the harness safety checks when Python is available. The
-real-media suite also needs FFmpeg and FFprobe on PATH at configure time.
-Use `ctest --test-dir build -N` to confirm all three suites are registered.
-The [media harness](tests/harness/end_to_end.py) drives the CLI and
-[checks outputs independently](tests/harness/check_parts.py).
-
-## Release candidates
-
-Use `tools/prepare-ffmpeg.ps1 -Destination ffmpeg` to fetch and verify the pinned
-tools. After building and testing, run:
+With PowerShell 7.4 or later and the .NET 8 runtime, choose an unused
+destination for the package stages. These commands match the public content.
 
 ```powershell
-./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release
+./tools/prepare-ffmpeg.ps1 -Destination ffmpeg
+./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller
 ```
 
-The package includes compiler runtime DLLs, upstream notices, the tool pin and a
-build manifest. Packaging renders one GUI frame with compiler directories removed
-from PATH; it fails if the package cannot start. Tags produce draft releases only.
-Review [production readiness](docs/PRODUCTION_READINESS.md) before publishing.
+For offline packaging, supply the verified native SDK ZIP to CMake with
+`-DMONOSECT_VELOPACK_ARCHIVE=<path>` and the matching `vpk.1.2.161.nupkg`
+to the script with `-VpkArchive <path>`. The pins in
+[ffmpeg-pin.json](resources/ffmpeg-pin.json) must match the CMake cache.
 
-Public release packages use `-OmitMediaTools`: FFmpeg is downloaded and verified
-from upstream on first launch. Extract to a writable directory and allow internet
-access for that initial setup. Local packages without that switch bundle the tools
-and require a separate review of their redistribution obligations.
+The script checks both GUIs with a system-only PATH and generates SHA-256
+checksums. To verify Setup, compare `(Get-FileHash .\MonoSect.Desktop-win-x64-Setup.exe).Hash`
+with its entry in `SHA256SUMS.txt`. GitHub Actions also runs a silent install
+on a disposable Windows runner. A signed version tag matching `version.txt`
+triggers the draft release. Review [release checks](docs/PRODUCTION_READINESS.md)
+before publishing.
 
-Hardware probes report available encoders; current jobs use stream copy or software
-encoders. Hardware acceleration is not wired into job execution.
+Hardware probes report available encoders. Jobs use stream copy or software
+encoding. Some codecs and container combinations cannot be joined losslessly.
 
 ## Licence and credits
 
 MonoSect's own source is **GPL-3.0-only** (SPDX). See [LICENSE](LICENSE) and
 [third-party notices](THIRD_PARTY_NOTICES.md). Redistributors must review the
 Corresponding Source requirements for the bundled FFmpeg and runtime libraries.
-
-
-MonoSect drives FFmpeg rather than linking it. The core, the command line harness
-and the unit tests build and run on Linux and macOS as well as Windows; the GUI,
-the process runner and the telemetry are Windows-only and are isolated behind
-the interfaces that let the rest stay portable.
