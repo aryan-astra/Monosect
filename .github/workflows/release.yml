@@ -53,7 +53,7 @@ jobs:
 
       - name: Configure CMake
         shell: msys2 {0}
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON -DMONOSECT_BUILD_INSTALLER=ON
 
       - name: Build all release targets
         shell: msys2 {0}
@@ -78,10 +78,10 @@ jobs:
           path: e2e-work/e2e.log
           if-no-files-found: ignore
 
-      - name: Prepare and smoke-test portable package
+      - name: Package and smoke-test both Windows editions
         shell: pwsh
         run: |
-          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory release -Destination release -OmitMediaTools -UseSoftwareOpenGl
+          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory release -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
           $version = (Get-Content version.txt -Raw).Trim()
           $zip = [IO.Compression.ZipFile]::OpenRead("release/Monosect-$version-portable.zip")
           try {
@@ -93,6 +93,10 @@ jobs:
             $zip.Dispose()
           }
 
+      - name: Verify Setup, installed payload and offline GUI
+        shell: pwsh
+        run: ./tools/test-installer.ps1 -ToolsDirectory release -UseSoftwareOpenGl
+
       - name: Collect release files and optionally sign checksums
         id: prepare_assets
         shell: pwsh
@@ -102,7 +106,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content version.txt -Raw).Trim()
-          $uploadFiles = @("release/Monosect-$version-portable.zip", 'release/SHA256SUMS.txt')
+          $uploadFiles = @(
+            "release/Monosect-$version-portable.zip"
+            'release/MonoSect.Desktop-win-x64-Setup.exe'
+            "release/MonoSect.Desktop-$version-win-x64-full.nupkg"
+            'release/releases.win-x64.json'
+            'release/SHA256SUMS.txt'
+          )
           if ($env:MONOSECT_RELEASE_SIGNING_KEY) {
             if (-not $env:MONOSECT_RELEASE_SIGNING_KEY_ID) { throw 'A signing key ID is required' }
             $privateKeyPath = Join-Path $env:RUNNER_TEMP 'monosect-signing.key'
@@ -123,10 +133,13 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: portable-package
+          name: windows-packages
           compression-level: 0
           path: |
             release/Monosect-*-portable.zip
+            release/MonoSect.Desktop-win-x64-Setup.exe
+            release/MonoSect.Desktop-*-win-x64-full.nupkg
+            release/releases.win-x64.json
             release/SHA256SUMS.txt*
           if-no-files-found: error
 
@@ -136,22 +149,17 @@ jobs:
         with:
           files: ${{ steps.prepare_assets.outputs.files }}
           body: |
-            **Monosect ${{ github.ref_name }}**
+            ## MonoSect ${{ github.ref_name }} for Windows x64
 
-            ### Installation
-            Download the portable ZIP, extract it to a writable folder, and run `Monosect.exe`.
-            The first launch needs internet access to download and verify FFmpeg from the pinned upstream build.
+            **Setup** installs MonoSect for your Windows account. It checks for stable releases on startup and applies verified updates when you close the app. Manage updates under Help > About MonoSect.
 
-            ### Contents
-            - `Monosect-<version>-portable.zip` — Application with built-in compiler runtimes, license notices and build manifest
-            - `SHA256SUMS.txt` — Checksums for file integrity verification
+            **Portable ZIP** keeps updates manual. Extract it to a writable folder and run `Monosect.exe`. If you already use a portable copy, keep your output folder when switching to Setup.
 
-            ### Verification
-            ```bash
-            sha256sum -c SHA256SUMS.txt
-            ```
+            Both editions download and verify FFmpeg on first use. Media processing stays on your computer.
 
-            For documentation, source code, and issue tracking, visit [github.com/aryan-astra/Monosect](https://github.com/aryan-astra/Monosect).
+            This release improves size-limit retries, multi-track verification, merge timing, setup recovery and the accuracy of previews and results.
+
+            The `.nupkg` and `releases.win-x64.json` files are for the updater. Use `SHA256SUMS.txt` to verify downloads.
           generate_release_notes: true
           fail_on_unmatched_files: true
           draft: true
