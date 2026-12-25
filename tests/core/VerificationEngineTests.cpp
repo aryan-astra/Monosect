@@ -336,6 +336,32 @@ MONOSECT_TEST(refused_split_previews_and_jobs_release_the_probed_source) {
     CHECK_EQ(4, probe.stats().packetProbes);
 }
 
+MONOSECT_TEST(cancel_during_split_publish_discards_the_verified_part_before_rename) {
+    TemporaryPart part;
+    CopySplitRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    JobRunner split(probe, runner, "ffmpeg");
+    JobRequest request;
+    request.sourcePath = (part.directory / "source.mkv").string();
+    std::ofstream(request.sourcePath).put('s');
+    std::filesystem::resize_file(request.sourcePath, 4 * runner.packetBytes);
+    request.outputDirectory = part.directory.string();
+    request.recordHistory = false;
+    request.constraint.size = SizeLimit{100000, std::nullopt};
+    bool publishing = false;
+    JobEvents events;
+    events.onState = [&](JobState state, const std::string&) {
+        if (state == JobState::Publishing) { publishing = true; }
+    };
+    events.shouldCancel = [&] { return publishing; };
+    const auto result = split.run(request, events);
+    CHECK(publishing);
+    CHECK(result && result.value().canceled);
+    CHECK(result && result.value().finalState == JobState::Cancelled);
+    CHECK(result && result.value().publishedFiles.empty());
+    CHECK(std::filesystem::exists(request.sourcePath));
+}
+
 MONOSECT_TEST(oversized_copy_replans_from_the_measured_file_size_and_keeps_every_packet) {
     TemporaryPart part;
     CopySplitRunner runner;

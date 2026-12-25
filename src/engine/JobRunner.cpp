@@ -1108,13 +1108,16 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                     }
                 }
 
-                if (canceled()) {
+                const auto discardCancelledPart = [&]() {
                     committer.discard(verifiedPath);
                     cleanUpWorkingFolder(request);
                     outcome.canceled = true;
                     outcome.message = "Cancelled before publishing part " + std::to_string(segment.index) + ".";
                     setState(JobState::Cancelled, outcome.message);
                     stampExecution();
+                };
+                if (canceled()) {
+                    discardCancelledPart();
                     return outcome;
                 }
 
@@ -1127,6 +1130,11 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                     outcome.message = flushStatus.error.message;
                     setState(JobState::Failed, outcome.message);
                     stampExecution();
+                    return outcome;
+                }
+                // A slow disk can leave a long gap between verification and the atomic rename.
+                if (canceled()) {
+                    discardCancelledPart();
                     return outcome;
                 }
                 const Status commitStatus = committer.commit(verifiedPath, finalPath);
