@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <thread>
 
 namespace monosect::updates {
 namespace fs = std::filesystem;
@@ -20,11 +21,13 @@ UpdateSession::UpdateSession(const fs::path& directory, std::string version, con
     std::error_code error;
     automatic_ = !fs::exists(disabledFile_, error) && !error;
     session_ = lockSession(lockFile_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    applyingElsewhere_ = session_ == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
     if (automatic_) { check(); }
     else { status_ = "Automatic updates are off."; }
 }
 
 UpdateSession::~UpdateSession() {
+    closing_.request_stop();
     if (task_.valid()) { task_.wait(); }
     if (session_ != INVALID_HANDLE_VALUE) { CloseHandle(session_); }
 }
@@ -38,20 +41,27 @@ void UpdateSession::check() {
     status_ = "Checking GitHub for updates...";
     try {
         task_ = std::async(std::launch::async, [this]() -> std::string {
-            const auto writer = lockSession(lockFile_, GENERIC_WRITE, FILE_SHARE_READ);
-            if (writer == INVALID_HANDLE_VALUE) { return "Another copy is checking for updates."; }
+            // A peer may exit first. Recheck its cached package against the
+            // feed so the last open window can safely apply it.
+            HANDLE writer;
+            while ((writer = lockSession(lockFile_, GENERIC_WRITE, FILE_SHARE_READ)) == INVALID_HANDLE_VALUE) {
+                if (GetLastError() != ERROR_SHARING_VIOLATION) { return "Update cache unavailable."; }
+                if (closing_.stop_requested()) { return {}; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
             struct Unlock {
                 HANDLE handle;
                 ~Unlock() { CloseHandle(handle); }
             } unlock{writer};
             // GitHub redirects both feed and full package to the latest public
-            // stable release. No API token, media path or user ID is needed.
+            // stable release. Velopack adds package ID, version and staging ID.
+            if (closing_.stop_requested()) { return {}; }
             constexpr auto feed = "https://github.com/aryan-astra/Monosect/releases/latest/download/";
             vpkc_http_options_t options{nullptr, 0, 15000};
             if (!update_.open(vpkc_new_source_http_url_with_options(feed, &options))) {
                 return "Updates require a working MonoSect installation.";
             }
-            return update_.checkAndDownload();
+            return update_.checkAndDownload(closing_.get_token());
         });
     } catch (...) {
         status_ = "Could not start the update check.";
@@ -82,6 +92,7 @@ void UpdateSession::setAutomatic(bool enabled) {
 
 void UpdateSession::finish() noexcept {
     try {
+        closing_.request_stop();
         if (busy()) { task_.get(); }
         if (!ready()) { return; }
         CloseHandle(session_);

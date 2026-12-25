@@ -94,7 +94,7 @@ bool Update::verifiedPackage() const {
     return core::sha256HexOfFile(file) == expected;
 }
 
-std::string Update::checkAndDownload() {
+std::string Update::checkAndDownload(std::stop_token closing) {
     updaterHash_.clear();
     if (!manager_) { return "Updates require the Windows installer."; }
     vpkc_update_info_t* update = nullptr;
@@ -116,6 +116,7 @@ std::string Update::checkAndDownload() {
     }
     const auto cached = packages / asset->FileName;
     if (!verifiedPackage()) {
+        if (closing.stop_requested()) { return {}; }
         if (fs::exists(fs::symlink_status(cached)) && (!plainFile(cached) || !fs::remove(cached))) {
             return "Could not replace the cached update.";
         }

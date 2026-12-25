@@ -474,6 +474,11 @@ public:
                 std::filesystem::is_regular_file(root / "Update.exe", error) &&
                 !std::filesystem::exists(root / ".portable", error) && !error) {
                 updates_ = std::make_unique<updates::UpdateSession>(executableDirectory_, version_, data);
+                if (updates_->applyingElsewhere()) {
+                    // Another copy has already handed off to Update.exe.
+                    glfwSetWindowShouldClose(window_, GLFW_TRUE);
+                    return true;
+                }
             }
         }
 #endif
@@ -2215,13 +2220,14 @@ private:
             if (updates_) {
                 ImGui::TextWrapped("%s", updates_->status().c_str());
                 ImGui::BeginDisabled(updates_->busy() || updates_->ready());
-                if (ImGui::Button("Check for updates")) { updates_->check(); }
+                const bool checkNow = ImGui::Button("Check for updates");
                 bool automatic = updates_->automatic();
                 if (ImGui::Checkbox("Automatically download stable releases on startup", &automatic)) {
                     updates_->setAutomatic(automatic);
                 }
                 ImGui::EndDisabled();
-                ImGui::TextWrapped("Updates come from GitHub and install after you close MonoSect.");
+                if (checkNow) { updates_->check(); }
+                ImGui::TextWrapped("Updates install after you close MonoSect. Checks send the app ID, version and a random installation ID to GitHub.");
             } else {
                 ImGui::TextWrapped("Use the Windows installer to enable automatic updates.");
             }

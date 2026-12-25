@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <utility>
 
@@ -17,7 +18,7 @@ public:
         : root_(std::move(root)), current_(std::move(currentVersion)) {}
 
     bool open(vpkc_update_source_t* source, vpkc_locator_config_t* locator = nullptr);
-    std::string checkAndDownload();
+    std::string checkAndDownload(std::stop_token closing = {});
     bool ready() const { return !updaterHash_.empty(); }
     bool applyOnExit();
 
