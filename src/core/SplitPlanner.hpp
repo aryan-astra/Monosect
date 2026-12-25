@@ -50,6 +50,7 @@ struct PlannerSettings {
 struct PlannerStats {
     int parts = 0;
     int candidateEvaluations = 0;
+    int candidateGridBuilds = 0;
     int keyframeSnapped = 0;
     int exactBoundaries = 0;
     int estimatedBoundaries = 0;
@@ -87,9 +88,6 @@ private:
     [[nodiscard]] bool boundaryIsKeyframe(const Rational& time) const;
     [[nodiscard]] Rational nextKeyframeAtOrAfter(const Rational& time) const;
     [[nodiscard]] Rational keyframeAtOrBefore(const Rational& time) const;
-    /// Smallest candidate boundary strictly after `time`, used to describe the
-    /// smallest part the source can produce when a limit cannot be satisfied.
-    [[nodiscard]] std::optional<Rational> nextCandidateAfter(const Rational& time) const;
 
     [[nodiscard]] ByteCount payloadInRange(const Rational& start, const Rational& end) const;
     [[nodiscard]] ByteCount predictedFileBytes(ByteCount payload) const;
@@ -108,7 +106,7 @@ private:
 
     /// Largest end position that satisfies every hard limit, or a failed choice.
     [[nodiscard]] Choice chooseEnd(const Rational& start, const Rational& hardEnd,
-                                   bool allowExactTime) const;
+                                   bool allowExactTime, const std::vector<Rational>& candidates) const;
 
     [[nodiscard]] SegmentPlan makeSegment(const SplitPlan& plan, const Rational& start, const Rational& end,
                                           int index, int total, const BoundaryPlan& boundary) const;

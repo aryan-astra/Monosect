@@ -145,6 +145,28 @@ MONOSECT_TEST(retries_preserve_the_original_start_even_when_the_end_moves) {
     }
 }
 
+MONOSECT_TEST(a_long_split_builds_the_ordered_boundary_grid_once_per_planning_pass) {
+    // A keyframe every 0.2 s. The last keyframe inside 0.5 s is at 0.4 s.
+    const auto source = makeSyntheticSource(1000, 5, 25, 0, 44100, false);
+    UserConstraint constraint;
+    constraint.duration = DurationLimit{Rational{1, 2}};
+    SplitPlanner planner(source.model, source.index, constraint, {}, {});
+    const auto plan = planner.plan("out");
+    CHECK(plan && plan.value().planned);
+    CHECK_EQ(1, planner.stats().candidateGridBuilds);
+    CHECK_EQ(100u, plan.value().partCount());
+    for (const auto& part : plan.value().segments) {
+        CHECK_EQ((Rational{2 * (part.index - 1), 5}), part.startSeconds);
+        CHECK_EQ((Rational{2 * part.index, 5}), part.endSeconds);
+    }
+    const auto replanned = planner.replanRemaining(plan.value(), 20);
+    CHECK(replanned && replanned.value().planned);
+    CHECK_EQ(1, planner.stats().candidateGridBuilds);
+    CHECK_EQ(plan.value().partCount(), replanned.value().partCount());
+    CHECK_EQ(plan.value().segments.at(20).endSeconds, replanned.value().segments.at(20).endSeconds);
+    CHECK(replanned.value().segments.back().endsAtSourceEnd);
+}
+
 MONOSECT_TEST(an_impossible_part_count_is_refused_with_a_reason) {
     const SyntheticSource source = makeSyntheticSource();
     UserConstraint constraint;
