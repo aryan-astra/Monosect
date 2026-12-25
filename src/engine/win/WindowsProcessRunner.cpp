@@ -206,8 +206,11 @@ public:
         HANDLE stderrWrite = nullptr;
         if (!::CreatePipe(&stdoutRead, &stdoutWrite, &attributes, 0) ||
             !::CreatePipe(&stderrRead, &stderrWrite, &attributes, 0)) {
+            const DWORD error = ::GetLastError();
+            if (stdoutRead) { ::CloseHandle(stdoutRead); }
+            if (stdoutWrite) { ::CloseHandle(stdoutWrite); }
             result.launchError = "the pipes for the child process could not be created: " +
-                                 windowsErrorMessage(::GetLastError());
+                                 windowsErrorMessage(error);
             return result;
         }
         // The reading ends are used by this process only; the child must not
@@ -234,16 +237,16 @@ public:
         const BOOL created = ::CreateProcessW(nullptr, wideCommand.data(), nullptr, nullptr, TRUE, flags, nullptr,
                                               wideWorkingDirectory.empty() ? nullptr : wideWorkingDirectory.c_str(),
                                               &startup, &process);
+        const DWORD launchError = created ? ERROR_SUCCESS : ::GetLastError();
         ::CloseHandle(stdoutWrite);
         ::CloseHandle(stderrWrite);
         if (startup.hStdInput != INVALID_HANDLE_VALUE && startup.hStdInput != nullptr) {
             ::CloseHandle(startup.hStdInput);
         }
         if (!created) {
-            const DWORD error = ::GetLastError();
             ::CloseHandle(stdoutRead);
             ::CloseHandle(stderrRead);
-            result.launchError = windowsErrorMessage(error);
+            result.launchError = windowsErrorMessage(launchError);
             return result;
         }
 
@@ -252,7 +255,18 @@ public:
         if (spec.lowPriority) {
             ::SetPriorityClass(process.hProcess, BELOW_NORMAL_PRIORITY_CLASS);
         }
-        ::ResumeThread(process.hThread);
+        if (::ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+            const DWORD error = ::GetLastError();
+            terminateChild(process.hProcess, job);
+            jobsByProcess_.erase(process.hProcess);
+            if (job) { ::CloseHandle(job); }
+            ::CloseHandle(process.hThread);
+            ::CloseHandle(process.hProcess);
+            ::CloseHandle(stdoutRead);
+            ::CloseHandle(stderrRead);
+            result.launchError = windowsErrorMessage(error);
+            return result;
+        }
         launchLock.unlock();
 
         // Keep recent diagnostics even after the text capture fills. Reuse these
