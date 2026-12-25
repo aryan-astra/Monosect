@@ -117,6 +117,8 @@ public:
                 say(JobState::Executing, "Writing part " + std::to_string(index + 1));
             }
             if (runSleepsUntilCanceled) {
+                say(JobState::Executing, "Writing the first part");
+                if (events.onLog) { events.onLog("waiting for cancellation"); }
                 while (!(events.shouldCancel && events.shouldCancel())) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
@@ -786,6 +788,32 @@ MONOSECT_TEST(pausing_is_only_claimed_once_the_runner_has_paused) {
     }
     controller.waitForJob();
     CHECK(controller.snapshot().phase == SessionPhase::Completed);
+}
+
+MONOSECT_TEST(a_pending_pause_survives_queued_worker_updates_and_can_be_cancelled) {
+    FakeEngine engine;
+    engine.runSleepsUntilCanceled = true;
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.start("out");
+    controller.requestPause();
+    for (int attempt = 0; attempt < 500; ++attempt) {
+        controller.poll();
+        if (controller.snapshot().log.back() == "waiting for cancellation") { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_EQ(std::string("waiting for cancellation"), controller.snapshot().log.back());
+    CHECK(controller.snapshot().phase == SessionPhase::Pausing);
+    CHECK(controller.preview().has_value());
+    controller.requestCancel();
+    controller.start("other");
+    CHECK(controller.snapshot().phase == SessionPhase::Cancelling);
+    CHECK(controller.statusLine().detail.find("discarding the unfinished part") != std::string::npos);
+    controller.waitForJob();
+    CHECK(controller.snapshot().canceled);
+    CHECK_EQ(1, engine.runCalls);
 }
 
 MONOSECT_TEST(the_resource_panel_reports_unavailable_metrics_as_unavailable) {

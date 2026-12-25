@@ -480,7 +480,10 @@ JobEvents UiController::makeEvents() {
         // The final status and verification details must appear together.
         if (state == JobState::Completed || state == JobState::Cancelled || state == JobState::Failed) { return; }
         post([this, state, message] {
-            if (!cancelRequested_) { applyState(state, message); }
+            // An older progress event can arrive after Pause, or a repeated
+            // pause acknowledgement after Resume. Keep the latest user intent.
+            if (cancelRequested_ || pauseRequested_.load() != (state == JobState::Paused)) { return; }
+            applyState(state, message);
         });
     };
     events.onPlanReady = [this](const SplitPlan& plan) {
@@ -500,7 +503,8 @@ JobEvents UiController::makeEvents() {
 }
 
 void UiController::start(const std::string& outputDirectory) {
-    if (jobRunning() || mergeRunning()) {
+    if (jobRunning()) { return; }
+    if (mergeRunning()) {
         snapshot_.statusDetail = "Another job is already running.";
         return;
     }
