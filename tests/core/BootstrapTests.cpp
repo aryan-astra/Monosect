@@ -2,7 +2,11 @@
 #include "engine/FFmpegBootstrap.hpp"
 #include "engine/JobStore.hpp"
 #include "engine/ProcessRunners.hpp"
+#include "core/Utf8Path.hpp"
 
+#include <windows.h>
+#include <chrono>
+#include <future>
 #include <cstdlib>
 #include <fstream>
 
@@ -78,4 +82,36 @@ MONOSECT_TEST(windows_process_keeps_recent_diagnostics_after_text_capture_fills)
     for (std::size_t i = 0; i < result.stderrTail.size(); ++i) {
         CHECK_EQ("line-" + std::to_string(i + 20), result.stderrTail[i]);
     }
+}
+
+MONOSECT_TEST(cancelling_a_windows_process_keeps_its_peer_alive) {
+    using namespace monosect::core;
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+    CHECK(length > 0 && length < 32768);
+    if (!length || length >= 32768) { return; }
+    const auto folder = std::filesystem::temp_directory_path() / makeJobId();
+    std::filesystem::create_directory(folder);
+    ProcessSpec spec;
+    spec.program = utf8FromWide(executable);
+    spec.arguments = {"--wait-for-release"};
+    spec.workingDirectory = utf8FromPath(folder);
+    auto& runner = windowsProcessRunner();
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    ProcessCallbacks peer;
+    peer.onStdoutLine = [&](const std::string& line) {
+        if (line == "ready") { ready.set_value(); }
+    };
+    auto surviving = std::async(std::launch::async, [&] { return runner.run(spec, peer); });
+    CHECK(started.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    ProcessCallbacks cancel;
+    cancel.shouldCancel = [] { return true; };
+    const auto stopped = runner.run(spec, cancel);
+    CHECK(stopped.launched && stopped.canceled);
+    std::ofstream(folder / "release").put('1');
+    const auto result = surviving.get();
+    CHECK(result.launched && !result.canceled && result.exitCode == 0);
+    std::filesystem::remove(folder / "release");
+    std::filesystem::remove(folder);
 }

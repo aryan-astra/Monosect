@@ -6,7 +6,10 @@
 // non-zero - that is all a CI job needs.
 #include "TestSupport.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <thread>
 #include <exception>
 #include <string>
 #include <vector>
@@ -61,6 +64,20 @@ void reportFalse(const char* file, int line, const char* expression) {
 } // namespace monosect::test
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // A real child with a bounded wait. The parent releases the surviving peer
+    // only after the other process has been cancelled.
+    if (argc == 2 && std::string_view(argv[1]) == "--wait-for-release") {
+        std::puts("ready");
+        std::fflush(stdout);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!std::filesystem::exists("release")) {
+            if (std::chrono::steady_clock::now() >= deadline) { return 2; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return 0;
+    }
+#endif
     // --verbose prints each test name as it starts, which is how a crash inside a
     // test (rather than a failed check) is located.
     bool verbose = false;
