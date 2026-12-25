@@ -699,17 +699,19 @@ def section_cancel(cli: str, fixtures: Path, work: Path) -> None:
     creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     with open(log, "w", encoding="utf-8") as handle:
         process = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT,
-                                   creationflags=creation_flags)
-        time.sleep(1.5)
+                                   creationflags=creation_flags,
+                                   env={**os.environ, "MONOSECT_TEST_WAIT_FOR_INTERRUPT": "1"})
         interrupted = False
-        try:
-            if os.name == "nt":
-                process.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                process.send_signal(signal.SIGINT)
-            interrupted = True
-        except (OSError, ValueError) as error:
-            print(f"  --   could not deliver the interrupt: {error}")
+        deadline = time.monotonic() + 60
+        while process.poll() is None and time.monotonic() < deadline:
+            if b"[ready-for-interrupt]" in log.read_bytes():
+                try:
+                    process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                    interrupted = True
+                except (OSError, ValueError) as error:
+                    print(f"  --   could not deliver the interrupt: {error}")
+                break
+            time.sleep(0.02)
         try:
             process.wait(timeout=180)
         except subprocess.TimeoutExpired:
@@ -717,12 +719,10 @@ def section_cancel(cli: str, fixtures: Path, work: Path) -> None:
             process.wait(timeout=30)
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
 
-    if not interrupted:
-        REPORT.skip("cancellation", "the platform refused to deliver an interrupt")
-        return
-    REPORT.ok(f"an interrupted split does not report success (exit {process.returncode})",
-              process.returncode != 0, text[-2000:])
-    REPORT.ok("the log says the job was cancelled", "cancel" in text.lower(), text[-2000:])
+    REPORT.ok("the second part reached the console interrupt checkpoint", interrupted, text[-2000:])
+    REPORT.ok(f"an interrupted split returns the cancelled exit code (exit {process.returncode})",
+              process.returncode == 3, text[-2000:])
+    REPORT.ok("the log says the job was cancelled", "[cancelled]" in text.lower(), text[-2000:])
     records = [json.loads(line) for line in database.read_text(encoding="utf-8").splitlines() if line.strip()] if database.exists() else []
     REPORT.ok("cancellation is recorded as cancelled rather than failed",
               bool(records) and records[-1].get("state") == "cancelled", str(records[-1:]))
@@ -730,7 +730,7 @@ def section_cancel(cli: str, fixtures: Path, work: Path) -> None:
     present = [p for p in out.glob("*") if p.is_file() and not p.name.startswith(".")] if out.exists() else []
     REPORT.ok(f"every file in the output folder is a published (verified) part: "
               f"{len(present)} present, {published} published",
-              len(present) <= published)
+              len(present) == published == 1 and present[0].stat().st_size > 0)
     temporary = [p.name for p in out.rglob(".monosect-*")] if out.exists() else []
     REPORT.ok("the cancelled job left no working folder behind", not temporary, ", ".join(temporary))
     incomplete = [p.name for p in present if p.suffix == ".partial"]

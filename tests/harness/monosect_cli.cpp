@@ -24,6 +24,8 @@
 #include "engine/ProcessRunners.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -53,9 +55,10 @@ namespace {
 /// console delivers CTRL_C_EVENT through SetConsoleCtrlHandler (there is no
 /// SIGINT), while POSIX delivers a signal.  Both handlers do the same one thing -
 /// flip the flag - and nothing else may be done inside a console-control handler.
-volatile ::sig_atomic_t g_cancelRequested = 0;
-
 #if defined(_WIN32)
+// Windows dispatches the console callback on a separate thread.
+std::atomic<bool> g_cancelRequested{false};
+
 BOOL WINAPI handleConsoleControl(DWORD type) {
     switch (type) {
         case CTRL_C_EVENT:
@@ -72,6 +75,7 @@ BOOL WINAPI handleConsoleControl(DWORD type) {
 
 void installCancelHandler() { ::SetConsoleCtrlHandler(handleConsoleControl, TRUE); }
 #else
+volatile ::sig_atomic_t g_cancelRequested = 0;
 extern "C" void handleCancelSignal(int /*signal*/) {
     g_cancelRequested = 1;
 }
@@ -591,7 +595,19 @@ int commandSplit(const Options& options) {
 
     JobEvents events;
     const bool quiet = options.quiet;
+    bool publishedFirstPart = false;
     events.onState = [&](JobState state, const std::string& message) {
+        // Let the test send a real console interrupt while the second part
+        // is scheduled, even when the entire fixture finishes in a second.
+        if (state == JobState::Executing && publishedFirstPart &&
+            std::getenv("MONOSECT_TEST_WAIT_FOR_INTERRUPT")) {
+            std::cout << "\n[ready-for-interrupt]" << std::endl;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!g_cancelRequested && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            publishedFirstPart = false;
+        }
         // Harness-only injection makes verification cancellation reproducible.
         if (state == JobState::Verifying && std::getenv("MONOSECT_TEST_CANCEL_ON_VERIFY") != nullptr) {
             g_cancelRequested = 1;
@@ -614,6 +630,7 @@ int commandSplit(const Options& options) {
         }
     };
     events.onProgress = [&](int partIndex, int partCount, double fraction, const std::string& stage) {
+        publishedFirstPart = partIndex == 1 && partCount > 1;
         if (quiet || options.json) {
             return;
         }
