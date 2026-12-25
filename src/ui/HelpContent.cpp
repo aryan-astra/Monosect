@@ -277,7 +277,7 @@ const std::vector<HelpTopic>& topicList() {
             "Two facts decide the design: a machine cannot be recognised as \"the same person\" after a reinstall "
             "without a persistent secret (an account, a recovery key or a synced credential), and a media tool that "
             "uploads file names by accident is a privacy problem.\n"
-            "So: nothing leaves the machine today. When synchronisation is enabled it will carry metadata only - "
+            "Your files and history stay local. Setup can download tools and installed copies can check GitHub for updates. If sync is added, it will carry metadata only - "
             "never media, never file contents - it will be opt-in, and it will be built on an explicit recovery key "
             "the user can print, not on a hardware fingerprint.",
             "The history file stays in %LOCALAPPDATA%\\MonoSect\\jobs.jsonl until the user turns synchronisation on.",
