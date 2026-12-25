@@ -2177,7 +2177,8 @@ private:
                 logOffsets_.push_back(logOffsets_.back() + height + spacing);
             }
             const float scroll = ImGui::GetScrollY();
-            const auto first = std::upper_bound(logOffsets_.begin() + 1, logOffsets_.end(), scroll);
+            const float top = scroll - ImGui::GetStyle().WindowPadding.y;
+            const auto first = std::upper_bound(logOffsets_.begin() + 1, logOffsets_.end(), top);
             std::size_t i = static_cast<std::size_t>(first - logOffsets_.begin() - 1);
             if (i) { ImGui::Dummy(ImVec2(0, logOffsets_[i] - spacing)); }
             const float bottom = scroll + ImGui::GetWindowHeight();
