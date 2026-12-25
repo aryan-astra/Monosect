@@ -1129,6 +1129,7 @@ private:
         ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
         ImGui::InputText("##outdir", outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_),
                          ImGuiInputTextFlags_ReadOnly);
+        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", outputDirectoryBuffer_); }
         ImGui::SameLine();
         if (ImGui::Button("...##outdir", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
             const std::string folder = chooseFolderDialog(L"Output folder for the parts", nativeWindow());
@@ -1303,7 +1304,7 @@ private:
         }
         if (plan->segments.empty()) { return; }
         drawPartTable("##parts", plan->segments,
-                      {{"Part", 2}, {"Time range", 10}, {"Estimate", 5.5f}, {"Method", 5}, {"Boundary", 28}},
+                      {{"Part", 2}, {"Time range", 10}, {"Estimate", 5.5f}, {"Method", 5}, {"Start cut", 9}},
                       [](const SegmentPlan& segment) {
             const auto line = UiModel::partLine(segment);
             ImGui::TableSetColumnIndex(0);
@@ -1317,9 +1318,9 @@ private:
             ImGui::TextUnformatted(line.method.c_str());
             ImGui::TableSetColumnIndex(4);
             if (line.exactBoundary) {
-                ImGui::TextColored(toneColor(StatusTone::Good), "%s", line.boundary.c_str());
+                ImGui::TextColored(toneColor(StatusTone::Good), "%s", line.cut.c_str());
             } else {
-                ImGui::TextUnformatted(line.boundary.c_str());
+                ImGui::TextUnformatted(line.cut.c_str());
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.boundary.c_str()); }
         });
@@ -1344,7 +1345,7 @@ private:
         }
         if (snapshot.parts.empty()) { return; }
         drawPartTable("##results", snapshot.parts,
-                      {{"Part", 2}, {"Status", 5}, {"File", 11}, {"Size", 6}, {"Time range", 10}, {"Checks", 18}},
+                      {{"Part", 2}, {"Status", 5}, {"Size", 6}, {"File", 11}, {"Time range", 10}, {"Checks", 18}},
                       [](const SegmentOutcome& part) {
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%d", part.index);
@@ -1356,11 +1357,15 @@ private:
             } else {
                 ImGui::TextDisabled("planned");
             }
+            if (ImGui::IsItemHovered() && !part.verificationSummary.empty()) {
+                ImGui::SetTooltip("%s", part.verificationSummary.c_str());
+            }
             ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", formatBytesExact(part.fileSizeBytes).c_str()); }
+            ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.path.c_str()); }
-            ImGui::TableSetColumnIndex(3);
-            ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
             ImGui::TableSetColumnIndex(4);
             const std::string range =
                 formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
@@ -2211,7 +2216,10 @@ private:
         if (!showAbout_) {
             return;
         }
-        ImGui::SetNextWindowSize(ImVec2(580.0f, 390.0f), ImGuiCond_FirstUseEver);
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(580.0f, viewport->WorkSize.x - 24.0f),
+                                        std::min(390.0f, viewport->WorkSize.y - 24.0f)), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("About MonoSect", &showAbout_)) {
             ImGui::Text("MonoSect %s", version_.c_str());
             ImGui::TextWrapped("Split by file size or duration, or join compatible media. Files stay on this computer.");
