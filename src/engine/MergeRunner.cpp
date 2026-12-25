@@ -10,6 +10,7 @@
 #include <map>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 
 namespace monosect::core {
@@ -41,62 +42,69 @@ private:
     std::int64_t position_ = -1;
 };
 
-/// True when every NAL unit of `part` also appears in `merged`, and the units
-/// that are only in `merged` are parameter sets (SPS/PPS/SEI for H.264, the
-/// equivalent types for HEVC).
-///
-/// This is the check behind "the merge added nothing but redundant headers": the
-/// concat demuxer writes the next input's parameter sets in band when it switches
-/// file, which changes the packet's bytes but not a single decoded sample.
-[[nodiscard]] bool packetDiffersOnlyByParameterSets(const std::string& merged, const std::string& part) {
-    const auto parse = [](const std::string& data, std::vector<std::string>* units) -> bool {
-        std::size_t offset = 0;
-        while (offset + 4 <= data.size()) {
-            const std::uint32_t length = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset])) << 24) |
-                                         (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 1])) << 16) |
-                                         (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 2])) << 8) |
-                                         static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 3]));
-            offset += 4;
-            if (length == 0 || offset + length > data.size()) {
-                return false;
-            }
-            units->emplace_back(data, offset, length);
-            offset += length;
-        }
-        return offset == data.size() && !units->empty();
-    };
-    std::vector<std::string> mergedUnits;
-    std::vector<std::string> partUnits;
-    if (!parse(merged, &mergedUnits) || !parse(part, &partUnits)) {
+[[nodiscard]] std::string_view nextNalUnit(std::string_view& packet) {
+    if (packet.size() < 4) {
+        return {};
+    }
+    std::uint32_t length = 0;
+    for (const unsigned char byte : packet.substr(0, 4)) {
+        length = (length << 8) | byte;
+    }
+    packet.remove_prefix(4);
+    if (!length || length > packet.size()) {
+        return {};
+    }
+    const auto unit = packet.substr(0, length);
+    packet.remove_prefix(length);
+    return unit;
+}
+
+/// At a junction FFmpeg may insert parameter sets or SEI. Every original
+/// length-prefixed NAL unit must still be present in the original order.
+[[nodiscard]] bool packetDiffersOnlyByParameterSets(std::string_view merged, std::string_view part,
+                                                   const StreamSignature& stream) {
+    if (stream.kind != StreamKind::Video || (stream.codecName != "h264" && stream.codecName != "hevc") ||
+        merged.size() <= part.size() || part.empty()) {
         return false;
     }
-    for (const std::string& unit : partUnits) {
-        bool found = false;
-        for (auto it = mergedUnits.begin(); it != mergedUnits.end(); ++it) {
-            if (*it == unit) {
-                mergedUnits.erase(it);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            return false;
-        }
+    auto expected = nextNalUnit(part);
+    if (expected.empty()) {
+        return false;
     }
-    for (const std::string& unit : mergedUnits) {
+    while (!merged.empty()) {
+        const auto unit = nextNalUnit(merged);
         if (unit.empty()) {
             return false;
         }
-        const int type = static_cast<unsigned char>(unit[0]) & 0x1F;
-        // H.264: 6 = SEI, 7 = SPS, 8 = PPS.  HEVC: 39/40 = SEI, 33 = SPS, 34 = PPS.
-        const int hevcType = (static_cast<unsigned char>(unit[0]) >> 1) & 0x3F;
-        const bool parameterSet = type == 6 || type == 7 || type == 8 || hevcType == 33 || hevcType == 34 ||
-                                  hevcType == 39 || hevcType == 40;
-        if (!parameterSet) {
+        if (unit == expected) {
+            if (part.empty()) {
+                expected = {};
+            } else {
+                expected = nextNalUnit(part);
+                if (expected.empty()) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        const auto header = static_cast<unsigned char>(unit.front());
+        if (header & 0x80) {
             return false;
         }
+        if (stream.codecName == "h264") {
+            const int type = header & 0x1F;
+            if (type != 6 && type != 7 && type != 8) {
+                return false;
+            }
+        } else {
+            const int type = header >> 1;
+            if (unit.size() < 2 || (unit[1] & 7) == 0 ||
+                (type != 32 && type != 33 && type != 34 && type != 39 && type != 40)) {
+                return false;
+            }
+        }
     }
-    return true;
+    return expected.empty();
 }
 
 } // namespace
@@ -479,7 +487,8 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     if (expectedBytes == actualBytes) {
                         continue;
                     }
-                    if (i != 0 || !packetDiffersOnlyByParameterSets(actualBytes, expectedBytes)) {
+                    if (i != 0 || signature == measured.signatures.end() ||
+                        !packetDiffersOnlyByParameterSets(actualBytes, expectedBytes, *signature)) {
                         passed = false;
                         outcome.findings.push_back("A packet of stream " + std::to_string(track.streamIndex()) +
                                                    " differs from the input's packet (" +

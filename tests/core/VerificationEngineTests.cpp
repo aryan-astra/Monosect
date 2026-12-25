@@ -316,6 +316,39 @@ MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
     CHECK_EQ(9, probe.stats().packetProbes);
 }
 
+MONOSECT_TEST(merge_accepts_only_codec_specific_header_insertions_with_original_slices_in_order) {
+    TemporaryPart part;
+    const auto second = part.directory / "second.mp4";
+    const auto nal = [](char header) { return std::string("\0\0\0\2", 4) + header + '\1'; };
+    const std::string slices = nal(0x65) + nal(0x61);
+    std::ofstream(part.file, std::ios::binary) << slices;
+    std::ofstream(second, std::ios::binary) << slices;
+    VerificationRunner runner;
+    runner.containerJson = R"({"format":{"format_name":"mp4","duration":"1"},"streams":[
+        {"index":0,"codec_type":"video","codec_name":"h264","time_base":"1/25"}]})";
+    runner.packetJson = R"({"packets":[{"stream_index":0,"pts":0,"duration":25,"size":12,"pos":0}]})";
+    runner.mergedPacketJson = R"({"packets":[
+        {"stream_index":0,"pts":0,"duration":25,"size":12,"pos":0},
+        {"stream_index":0,"pts":25,"duration":25,"size":18,"pos":12}]})";
+    FFprobeService probe(runner, "ffprobe");
+    MergeRunner merge(probe, runner, "ffmpeg");
+    MergeJobRequest request;
+    request.inputs = {part.file.string(), second.string()};
+    request.outputDirectory = part.directory.string();
+    request.outputFileName = "joined.mp4";
+    request.recordHistory = false;
+    runner.mergedBytes = slices + nal(0x67) + nal(0x61) + nal(0x65);
+    const auto reordered = merge.run(request, {});
+    CHECK(!reordered && reordered.error().code == ErrorCode::VerificationFailed);
+    runner.mergedBytes = slices + nal(0x42) + slices; // HEVC SPS, but H.264 slice data.
+    const auto extraSlice = merge.run(request, {});
+    CHECK(!extraSlice && extraSlice.error().code == ErrorCode::VerificationFailed);
+    CHECK(!std::filesystem::exists(part.directory / request.outputFileName));
+    runner.mergedBytes = slices + nal(0x67) + slices;
+    const auto headers = merge.run(request, {});
+    CHECK(headers && headers.value().verified);
+}
+
 MONOSECT_TEST(merge_duration_allows_one_input_packet_per_junction_in_either_direction) {
     TemporaryPart part;
     const auto second = part.directory / "second.wav";
