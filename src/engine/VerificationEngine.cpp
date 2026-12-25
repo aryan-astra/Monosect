@@ -138,6 +138,11 @@ Result<VerificationResult> VerificationEngine::verifyPart(const SplitPlan& plan,
     }
 
     if (policy_.contentHashCheck) {
+        // Missing and unreadable files return a measurement before the hash pass.
+        if (!measurement.value().contentHash) {
+            return Error{ErrorCode::VerificationFailed, "The written part could not be read for hash verification.",
+                         file.string(), "The part was not published."};
+        }
         if (segment.method != SegmentMethod::Copy) {
             return Error{ErrorCode::UnsupportedOperation, "Source hash comparison requires stream-copy mode."};
         }

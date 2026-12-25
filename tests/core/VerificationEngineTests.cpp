@@ -203,6 +203,27 @@ MONOSECT_TEST(a_requested_hash_must_exist_and_match_even_on_the_last_part) {
     CHECK(!verifier.verifyPart(plan, segment, part.file, nullptr).has_value());
 }
 
+MONOSECT_TEST(missing_and_unreadable_parts_fail_hash_verification_before_probing_the_source) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationPolicy policy;
+    policy.contentHashCheck = true;
+    VerificationEngine verifier(probe, runner, "ffmpeg", policy);
+    SplitPlan plan;
+    plan.sourcePath = (part.directory / "source.wav").string();
+    std::ofstream(plan.sourcePath).put('s');
+    SegmentPlan segment;
+    segment.method = SegmentMethod::Copy;
+    const auto missing = verifier.verifyPart(plan, segment, part.directory / "missing.wav", nullptr);
+    CHECK(!missing && missing.error().code == ErrorCode::VerificationFailed);
+    CHECK_EQ(0, runner.calls);
+    runner.containerJson = "{}";
+    const auto unreadable = verifier.verifyPart(plan, segment, part.file, nullptr);
+    CHECK(!unreadable && unreadable.error().code == ErrorCode::VerificationFailed);
+    CHECK_EQ(1, runner.calls);
+}
+
 MONOSECT_TEST(packet_duration_cannot_be_hidden_by_shorter_container_metadata) {
     TemporaryPart part;
     VerificationRunner runner;
