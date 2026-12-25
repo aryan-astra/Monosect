@@ -9,6 +9,9 @@
 #include "engine/WatchFolder.hpp"
 #include "ui/Branding.hpp"
 #include "ui/UiController.hpp"
+#ifdef MONOSECT_VELOPACK
+#include "updates/UpdateSession.hpp"
+#endif
 
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -32,6 +35,7 @@
 #include <GLFW/glfw3native.h>
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <utility>
@@ -290,6 +294,9 @@ public:
             glfwDestroyWindow(window_);
         }
         glfwTerminate();
+#ifdef MONOSECT_VELOPACK
+        if (updates_ && !std::uncaught_exceptions()) { updates_->finish(); }
+#endif
         if (comInitialized_) {
             CoUninitialize();
             comInitialized_ = false;
@@ -460,6 +467,14 @@ public:
                 output = data / "output";
             }
             CoTaskMemFree(videos);
+            const auto root = executableDirectory_.parent_path();
+            std::error_code error;
+            if (executableDirectory_.filename() == "current" &&
+                std::filesystem::is_regular_file(executableDirectory_ / "sq.version", error) &&
+                std::filesystem::is_regular_file(root / "Update.exe", error) &&
+                !std::filesystem::exists(root / ".portable", error) && !error) {
+                updates_ = std::make_unique<updates::UpdateSession>(executableDirectory_, version_, data);
+            }
         }
 #endif
         std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", utf8FromPath(output).c_str());
@@ -2244,6 +2259,9 @@ private:
 
     // ---- state ----------------------------------------------------------------------
 
+#ifdef MONOSECT_VELOPACK
+    std::unique_ptr<updates::UpdateSession> updates_;
+#endif
     GLFWwindow* window_ = nullptr;
     bool comInitialized_ = false;
 

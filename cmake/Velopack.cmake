@@ -26,6 +26,7 @@ target_link_libraries(velopack INTERFACE "${sdk}/${dll}.lib")
 target_compile_definitions(velopack INTERFACE MONOSECT_VELOPACK=1)
 add_library(monosect_updates STATIC src/updates/Update.cpp)
 target_link_libraries(monosect_updates PUBLIC velopack monosect_core)
+target_sources(MonosectInstalled PRIVATE src/updates/UpdateSession.cpp)
 target_link_libraries(MonosectInstalled PRIVATE monosect_updates)
 add_custom_target(velopack_runtime
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MonosectInstalled>"
