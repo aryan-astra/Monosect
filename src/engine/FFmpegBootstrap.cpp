@@ -8,7 +8,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,134 +42,93 @@ bool splitPinnedUrl(const std::string& url, std::wstring& host, std::wstring& pa
     return true;
 }
 
-// Download a URL to a local file using WinHTTP. Follows one redirect level.
+// WinHTTP follows HTTPS redirects by default, including GitHub's signed asset URLs.
 bool downloadFile(const std::wstring& host, const std::wstring& path,
                   const std::filesystem::path& outputPath,
-                  const std::function<void(const std::string&)>& onStatus, std::stop_token stop) {
-    HINTERNET hSession = WinHttpOpen(L"Monosect/1.0",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return false;
-    WinHttpSetTimeouts(hSession, 5000, 10000, 10000, 5000);
-
-    auto cleanup = [&](HINTERNET h) { if (h) WinHttpCloseHandle(h); };
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(),
-                                        INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) { cleanup(hSession); return false; }
-
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(),
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            WINHTTP_FLAG_SECURE);
-    if (!hRequest) { cleanup(hConnect); cleanup(hSession); return false; }
-
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hRequest, nullptr)) {
-        cleanup(hRequest); cleanup(hConnect); cleanup(hSession);
+                  const std::function<void(const std::string&)>& onStatus,
+                  std::string& failureReason, std::stop_token stop) {
+    const auto networkError = [&failureReason]() {
+        const DWORD code = GetLastError();
+        failureReason = "FFmpeg download failed (WinHTTP error " + std::to_string(code) +
+                        "). Check your connection and retry.";
         return false;
+    };
+    using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    const HttpHandle session(WinHttpOpen(L"MonoSect", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0),
+                             WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 10000, 10000, 5000)) {
+        return networkError();
+    }
+    const HttpHandle connection(WinHttpConnect(session.get(), host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0),
+                                WinHttpCloseHandle);
+    if (!connection) {
+        return networkError();
+    }
+    const HttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr,
+                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
+    if (!request || !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                        WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        return networkError();
     }
 
-    // Check for redirect (302/301)
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
-    WinHttpQueryHeaders(hRequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-    if (statusCode >= 300 && statusCode < 400) {
-        // Get redirect location
-        DWORD locSize = 0;
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                            WINHTTP_NO_OUTPUT_BUFFER, &locSize, WINHTTP_NO_HEADER_INDEX);
-        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && locSize > 0) {
-            std::wstring location(locSize / sizeof(wchar_t), L'\0');
-            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                                location.data(), &locSize, WINHTTP_NO_HEADER_INDEX);
-            location.resize(locSize / sizeof(wchar_t));
-
-            cleanup(hRequest); cleanup(hConnect);
-
-            // Parse the redirect URL
-            URL_COMPONENTS urlComp{};
-            urlComp.dwStructSize = sizeof(urlComp);
-            wchar_t hostBuf[256]{};
-            wchar_t pathBuf[2048]{};
-            urlComp.lpszHostName = hostBuf;
-            urlComp.dwHostNameLength = 256;
-            urlComp.lpszUrlPath = pathBuf;
-            urlComp.dwUrlPathLength = 2048;
-
-            if (!WinHttpCrackUrl(location.c_str(), 0, 0, &urlComp)) {
-                cleanup(hSession);
-                return false;
-            }
-
-            hConnect = WinHttpConnect(hSession, hostBuf, urlComp.nPort, 0);
-            if (!hConnect) { cleanup(hSession); return false; }
-
-            // Combine path + extra info
-            std::wstring fullPath = pathBuf;
-            if (urlComp.lpszExtraInfo && urlComp.dwExtraInfoLength > 0) {
-                fullPath += urlComp.lpszExtraInfo;
-            }
-
-            hRequest = WinHttpOpenRequest(hConnect, L"GET", fullPath.c_str(),
-                                          nullptr, WINHTTP_NO_REFERER,
-                                          WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                          WINHTTP_FLAG_SECURE);
-            if (!hRequest) { cleanup(hConnect); cleanup(hSession); return false; }
-
-            if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-                !WinHttpReceiveResponse(hRequest, nullptr)) {
-                cleanup(hRequest); cleanup(hConnect); cleanup(hSession);
-                return false;
-            }
-
-            statusCode = 0;
-            statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(hRequest,
-                                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
-                                WINHTTP_NO_HEADER_INDEX);
-        }
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+        return networkError();
     }
-
     if (statusCode != 200) {
-        cleanup(hRequest); cleanup(hConnect); cleanup(hSession);
+        failureReason = "The FFmpeg download server returned HTTP " + std::to_string(statusCode) + ".";
         return false;
     }
 
-    // Stream body to file
+    DWORD contentLength = 0;
+    DWORD lengthSize = sizeof(contentLength);
+    const bool hasLength = WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                               WINHTTP_HEADER_NAME_BY_INDEX, &contentLength, &lengthSize,
+                                               WINHTTP_NO_HEADER_INDEX);
     std::ofstream out(outputPath, std::ios::binary);
-    if (!out.is_open()) {
-        cleanup(hRequest); cleanup(hConnect); cleanup(hSession);
+    if (!out) {
+        failureReason = "Cannot create the FFmpeg archive. Check write access to the tools folder.";
         return false;
     }
 
-    DWORD totalRead = 0;
-    DWORD available = 0;
+    constexpr std::uint64_t megabyte = 1024 * 1024;
+    std::uint64_t totalRead = 0;
     std::vector<char> buffer(65536);
-    while (!stop.stop_requested() && WinHttpQueryDataAvailable(hRequest, &available) && available > 0) {
-        DWORD toRead = std::min(available, static_cast<DWORD>(buffer.size()));
+    while (!stop.stop_requested()) {
         DWORD read = 0;
-        if (WinHttpReadData(hRequest, buffer.data(), toRead, &read) && read > 0) {
-            out.write(buffer.data(), read);
-            totalRead += read;
-            if (onStatus && (totalRead % (1024 * 1024) < read)) {
-                onStatus("Downloading FFmpeg... " + std::to_string(totalRead / (1024 * 1024)) + " MB");
-            }
-        } else {
+        if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
+            return networkError();
+        }
+        if (read == 0) {
             break;
         }
+        if (!out.write(buffer.data(), read)) {
+            failureReason = "Cannot write the FFmpeg archive. Check free disk space.";
+            return false;
+        }
+        totalRead += read;
+        if (onStatus && totalRead % megabyte < read) {
+            onStatus("Downloading FFmpeg... " + std::to_string(totalRead / megabyte) + " MB");
+        }
     }
-
     out.close();
-    cleanup(hRequest); cleanup(hConnect); cleanup(hSession);
-    return !stop.stop_requested() && totalRead > 0 && out.good();
+    if (stop.stop_requested()) {
+        return false;
+    }
+    if (!out) {
+        failureReason = "Cannot save the FFmpeg archive. Check free disk space.";
+        return false;
+    }
+    if (totalRead == 0 || (hasLength && totalRead != contentLength)) {
+        failureReason = "The FFmpeg download was incomplete. Check your connection and retry.";
+        return false;
+    }
+    return true;
 }
 
 // Only clean a directory we just created. A concurrent launch has its own
@@ -321,8 +282,9 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
     if (stop.stop_requested()) {
         return false;
     }
-    if (!downloadFile(host, path, zipPath, onStatus, stop)) {
-        report(stop.stop_requested() ? "FFmpeg download cancelled." : "The FFmpeg download failed.");
+    std::string downloadFailure;
+    if (!downloadFile(host, path, zipPath, onStatus, downloadFailure, stop)) {
+        report(stop.stop_requested() ? "FFmpeg download cancelled." : downloadFailure);
         return false;
     }
 
