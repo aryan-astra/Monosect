@@ -910,10 +910,7 @@ private:
     void drawStatusLine() {
         const JobStatusLine line = controller_->statusLine();
         ImGui::TextColored(toneColor(line.tone), "%s", line.headline.c_str());
-        if (controller_->previewIsStale()) {
-            ImGui::SameLine();
-            ImGui::TextColored(toneColor(StatusTone::Warning), "(the plan is out of date)");
-        } else if (controller_->snapshot().phase == SessionPhase::Planned) {
+        if (controller_->snapshot().phase == SessionPhase::Planned) {
             ImGui::SameLine();
             ImGui::TextUnformatted("Preview only. No files written.");
         } else if (!line.detail.empty()) {
@@ -1239,8 +1236,9 @@ private:
         const auto& state = controller_->snapshot();
         ImGui::TextWrapped("%s", state.planSummary.c_str());
         if (controller_->previewIsStale()) {
-            ImGui::TextColored(toneColor(StatusTone::Warning),
-                               "These limits changed after this plan was made. Plan again before starting.");
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
+            ImGui::TextWrapped("The split settings changed. Preview again to see the updated plan.");
+            ImGui::PopStyleColor();
         }
         if (!state.planNotes.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
@@ -1328,7 +1326,9 @@ private:
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
         });
         if (ImGui::Button("Open the output folder")) {
-            const std::string folder = controller_->outputDirectory();
+            // The destination field may already point at the next split.
+            const auto& folder = snapshot.plan && !snapshot.plan->outputDirectory.empty()
+                                     ? snapshot.plan->outputDirectory : controller_->outputDirectory();
             if (!folder.empty()) {
                 // The output folder is a UTF-8 std::string, and ShellExecuteW
                 // needs UTF-16.  Widening it one byte at a time - which is what
