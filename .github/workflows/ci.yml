@@ -28,14 +28,15 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-python
+            mingw-w64-x86_64-mesa
 
       - name: Configure
         shell: msys2 {0}
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON -DMONOSECT_BUILD_INSTALLER=ON
 
       - name: Build
         shell: msys2 {0}
-        run: cmake --build build
+        run: cmake --build build -j 4
 
       - name: Run quality checks
         shell: msys2 {0}
@@ -55,3 +56,9 @@ jobs:
           name: e2e-log
           path: e2e-work/e2e.log
           if-no-files-found: ignore
+
+      - name: Package both editions and verify a clean installation
+        shell: pwsh
+        run: |
+          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
+          ./tools/test-installer.ps1 -ToolsDirectory ffmpeg -UseSoftwareOpenGl
