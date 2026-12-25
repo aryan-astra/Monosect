@@ -1,9 +1,30 @@
-# Release candidate readiness
+# Windows release checks
 
-This records the production hardening performed on 2026-10-27. The original
-[audit](audits/PROJECT_AUDIT_AND_ROADMAP.md) remains a historical snapshot. The
-implementation branch is `codex/production-hardening`. GitHub run and release
-status must be checked separately from these local validation results.
+## 3.0.0
+
+Both release builds use the same core and artwork. Review the CI run for the
+exact commit, then the tag build and draft assets. A successful local build
+cannot establish which files GitHub attached.
+
+- Compare the version and source revision in both build manifests with the tag.
+- Verify the ZIP, Setup, full package and feed against `SHA256SUMS.txt`. Check
+  the Windows installer test, including the native install hook and installed
+  file hashes. The public packages must exclude FFmpeg, FFprobe and test drivers.
+- Review the update feed's package ID, channel, version, filename, size and hash.
+  The update client trusts the release published on GitHub. Feed checksums do
+  not provide an independent publisher signature.
+- Keep user data outside the installation tree. On a disposable installation,
+  check an upgrade, an offline start and update opt-out. After publication,
+  confirm that the latest stable download URLs resolve to the reviewed files.
+- Check signing status separately. Git signatures authenticate source revisions.
+  Windows code signing and the workflow's optional checksum signature are separate.
+- Test representative media, high DPI, keyboard access and cancellation before
+  broad deployment. See the limitations in the historical review below.
+
+## Historical 2.x review
+
+The [original audit](audits/PROJECT_AUDIT_AND_ROADMAP.md) and the results
+below describe earlier builds. They are retained for comparison.
 
 ## Completed
 
