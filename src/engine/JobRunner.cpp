@@ -18,6 +18,29 @@ constexpr double kProgressThrottleSeconds = 0.15;
 constexpr double kClosenessThreshold = 0.02;        // 2 % of the limit
 constexpr ByteCount kClosenessThresholdBytes = 1 * kMiB;
 
+// Copy renders have no size until verification. Use the same measurement for
+// retry selection, overhead calibration and the outcome shown to the user.
+SizeObservation recordMeasurement(const SegmentPlan& segment, const SegmentMeasurement& measurement,
+                                  const VerificationResult& verification, SegmentOutcome& outcome) {
+    outcome.fileSizeBytes = measurement.fileSizeBytes;
+    if (measurement.durationKnown) {
+        outcome.duration = measurement.duration;
+    }
+    outcome.verificationSummary = verification.summary;
+    for (const auto& finding : verification.findings) {
+        if (finding.severity != FindingSeverity::Info) {
+            outcome.findings.push_back(finding.message);
+        }
+    }
+    // Charge any difference from the booked payload to the overhead model.
+    SizeObservation observation;
+    observation.predictedPayloadBytes = segment.predictedPayloadBytes;
+    observation.actualPayloadBytes = segment.predictedPayloadBytes;
+    observation.actualFileBytes = measurement.fileSizeBytes;
+    observation.duration = measurement.durationKnown ? measurement.duration : segment.predictedDuration;
+    return observation;
+}
+
 } // namespace
 
 ByteCount JobOutcome::largestPublishedBytes() const {
@@ -1009,31 +1032,7 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                 stampExecution();
                 return outcome;
             }
-            for (const auto& finding : verification.value().findings) {
-                if (finding.severity != FindingSeverity::Info) {
-                    partOutcome.findings.push_back(finding.message);
-                }
-            }
-
-            // The duration the user is shown and the job record stores is the one
-            // the verifier *measured* on the written file, never the prediction
-            // from the plan.
-            if (measurements.size() > measurementsBefore && measurements.back().durationKnown) {
-                partOutcome.duration = measurements.back().duration;
-            }
-
-            // Learn the container overhead from what really landed on disk.  The
-            // "payload" that the model compares against is the payload the planner
-            // booked, so any prediction error is absorbed by the model.
-            SizeObservation observation;
-            observation.predictedPayloadBytes = segment.predictedPayloadBytes;
-            observation.actualPayloadBytes = segment.predictedPayloadBytes;
-            observation.actualFileBytes = partOutcome.fileSizeBytes;
-            observation.duration = measurements.size() > measurementsBefore
-                                       ? measurements.back().duration
-                                       : segment.predictedDuration;
-            observation.packetCount = 0;
-            observation.keyframeCount = 0;
+            const auto observation = recordMeasurement(segment, measurements.back(), verification.value(), partOutcome);
 
             if (verification.value().passed) {
                 // Optional closeness pass: write the largest still-safe part once
@@ -1067,7 +1066,8 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                                         verifier.verifyPart(plan, bigger.value(), retryPath, &measurements,
                                                             events.shouldCancel);
                                     if (retryVerification.has_value() && retryVerification.value().passed &&
-                                        renderedRetry.value().outcome.fileSizeBytes > partOutcome.fileSizeBytes) {
+                                        measurements.size() > beforeRetry &&
+                                        measurements.back().fileSizeBytes > partOutcome.fileSizeBytes) {
                                         log("part " + std::to_string(segment.index) + ": the first result used " +
                                             formatBytesShort(slack) + " less than the limit; the larger boundary " +
                                             formatDuration(bigger.value().endSeconds) + " was written and verified");
@@ -1080,26 +1080,17 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                                         partOutcome = renderedRetry.value().outcome;
                                         plan = std::move(remaining.value());
                                         segment = plan.segments[index];
+                                        // Replace the discarded attempt and calibrate against
+                                        // the larger boundary's own payload.
+                                        measurements.erase(measurements.begin() +
+                                                           static_cast<std::ptrdiff_t>(measurementsBefore));
+                                        sizeModel.observe(recordMeasurement(segment, measurements.back(),
+                                                                            retryVerification.value(), partOutcome));
+                                        plan.sizeModel = sizeModel;
                                         if (events.onPlanReady) {
                                             events.onPlanReady(plan);
                                         }
                                         outcome.partsRewrittenForCloseness++;
-                                        if (measurements.size() > beforeRetry) {
-                                            // The retry is the file that is kept, so its
-                                            // measurement replaces the discarded part's.
-                                            const SegmentMeasurement retryMeasurement = measurements.back();
-                                            measurements.erase(measurements.begin() +
-                                                               static_cast<std::ptrdiff_t>(measurementsBefore));
-                                            if (retryMeasurement.durationKnown) {
-                                                partOutcome.duration = retryMeasurement.duration;
-                                            }
-                                            SizeObservation retryObservation = observation;
-                                            retryObservation.actualFileBytes = partOutcome.fileSizeBytes;
-                                            retryObservation.duration = retryMeasurement.durationKnown
-                                                                            ? retryMeasurement.duration
-                                                                            : bigger.value().predictedDuration;
-                                            sizeModel.observe(retryObservation);
-                                        }
                                     } else {
                                         committer.discard(retryPath);
                                         if (measurements.size() > beforeRetry) {
@@ -1164,7 +1155,6 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
                         partOutcome.fileSizeBytes = static_cast<ByteCount>(publishedSize);
                     }
                 }
-                partOutcome.verificationSummary = verification.value().summary;
                 outcome.parts.push_back(partOutcome);
                 outcome.publishedFiles.push_back(finalPath);
                 log("published " + finalPath.filename().string() + " (" +
@@ -1182,7 +1172,6 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
             // ---- the part failed verification -----------------------------
             std::string findings = verification.value().renderFindings();
             log("part " + std::to_string(segment.index) + " did not pass verification:\n" + findings);
-            partOutcome.verificationSummary = verification.value().summary;
             partOutcome.wrote = true;
             sizeModel.observe(observation);
             committer.discard(temporaryPath);

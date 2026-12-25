@@ -94,6 +94,43 @@ public:
     }
     void terminateAll() override {}
 };
+
+// Four independent one-second packets in a single Matroska track. The trim
+// command controls the payload, while the mux overhead is fixed per output.
+class CopySplitRunner final : public IProcessRunner {
+public:
+    ByteCount packetBytes = 40000;
+    ByteCount overhead = 30000;
+    std::vector<int> attempts;
+
+    ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
+        if (spec.program == "ffprobe") {
+            const int count = attempts.empty() ? 4 : attempts.back();
+            VerificationRunner probe;
+            probe.containerJson = R"({"format":{"format_name":"matroska","duration":")" +
+                                  std::to_string(count) + R"("},"streams":[
+                {"index":0,"codec_type":"video","codec_name":"h264","time_base":"1/25"}]})";
+            probe.packetJson = R"({"packets":[)";
+            for (int i = 0; i < count; ++i) {
+                if (i) { probe.packetJson += ","; }
+                probe.packetJson += R"({"stream_index":0,"flags":"K__","duration":25,"pts":)" +
+                                    std::to_string(25 * i) + R"(,"size":)" + std::to_string(packetBytes) + "}";
+            }
+            probe.packetJson += "]}";
+            return probe.run(spec, callbacks);
+        }
+        const auto count = std::find(spec.arguments.begin(), spec.arguments.end(), "-frames:0");
+        if (count == spec.arguments.end() || count + 1 == spec.arguments.end()) { return {}; }
+        attempts.push_back(std::stoi(*(count + 1)));
+        std::ofstream(spec.arguments.back(), std::ios::binary).put('x');
+        std::filesystem::resize_file(spec.arguments.back(), attempts.back() * packetBytes + overhead);
+        ProcessResult result;
+        result.launched = true;
+        result.exitCode = 0;
+        return result;
+    }
+    void terminateAll() override {}
+};
 }
 
 MONOSECT_TEST(an_unmeasurable_part_size_is_an_error_before_probing) {
@@ -297,6 +334,64 @@ MONOSECT_TEST(refused_split_previews_and_jobs_release_the_probed_source) {
     CHECK(outcome && !outcome.value().succeeded);
     CHECK(probe.probeAll(part.file).has_value());
     CHECK_EQ(4, probe.stats().packetProbes);
+}
+
+MONOSECT_TEST(oversized_copy_replans_from_the_measured_file_size_and_keeps_every_packet) {
+    TemporaryPart part;
+    CopySplitRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    JobRunner split(probe, runner, "ffmpeg");
+    JobRequest request;
+    request.sourcePath = (part.directory / "source.mkv").string();
+    std::ofstream(request.sourcePath).put('s');
+    std::filesystem::resize_file(request.sourcePath, 4 * runner.packetBytes);
+    request.outputDirectory = part.directory.string();
+    request.recordHistory = false;
+    request.constraint.size = SizeLimit{100000, std::nullopt};
+    const auto result = split.run(request, {});
+    CHECK(result && result.value().succeeded);
+    CHECK((runner.attempts == std::vector<int>{2, 1, 1, 1, 1}));
+    CHECK_EQ(1, result.value().partsRewrittenAfterFailure);
+    CHECK_EQ(4u, result.value().parts.size());
+    CHECK_EQ(70000, result.value().largestPublishedBytes());
+    const auto& observations = result.value().plan.sizeModel.observations();
+    CHECK(!observations.empty());
+    if (!observations.empty()) {
+        CHECK_EQ(110000, observations.front().actualFileBytes);
+        CHECK_EQ(30000, observations.front().observedOverhead());
+    }
+}
+
+MONOSECT_TEST(copy_closeness_retry_keeps_the_larger_verified_part_and_replans_the_tail) {
+    TemporaryPart part;
+    CopySplitRunner runner;
+    runner.packetBytes = kMiB;
+    runner.overhead = 8 * kKiB;
+    FFprobeService probe(runner, "ffprobe");
+    JobRunner split(probe, runner, "ffmpeg");
+    JobRequest request;
+    request.sourcePath = (part.directory / "source.mkv").string();
+    std::ofstream(request.sourcePath).put('s');
+    std::filesystem::resize_file(request.sourcePath, 4 * runner.packetBytes + 1536 * kKiB);
+    request.outputDirectory = part.directory.string();
+    request.recordHistory = false;
+    request.constraint.size = SizeLimit{4 * kMiB, std::nullopt};
+    const auto result = split.run(request, {});
+    CHECK(result && result.value().succeeded);
+    CHECK((runner.attempts == std::vector<int>{2, 3, 1}));
+    CHECK_EQ(1, result.value().partsRewrittenForCloseness);
+    CHECK_EQ(2u, result.value().parts.size());
+    CHECK_EQ(3 * kMiB + runner.overhead, result.value().largestPublishedBytes());
+    const auto& observations = result.value().plan.sizeModel.observations();
+    CHECK_EQ(2u, observations.size());
+    if (observations.size() == 2) {
+        CHECK_EQ(3 * kMiB, observations.back().predictedPayloadBytes);
+        CHECK_EQ(runner.overhead, observations.back().observedOverhead());
+    }
+    if (result.value().parts.size() == 2) {
+        CHECK_EQ(Rational{3}, result.value().parts.front().duration);
+        CHECK_EQ(Rational{3}, result.value().parts.back().startSeconds);
+    }
 }
 
 MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
