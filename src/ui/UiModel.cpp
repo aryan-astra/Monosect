@@ -101,7 +101,9 @@ UiModel::PartLine UiModel::partLine(const SegmentPlan& segment) {
     line.exactBoundary = boundaryIsExact(segment);
     if (!segment.startBoundary.requested) {
         line.boundary = "start of the file";
+        line.cut = "File start";
     } else {
+        line.cut = line.exactBoundary ? "Exact" : "Adjusted";
         line.boundary = "requested " + formatDuration(segment.startBoundary.requestedSeconds) + ", actual " +
                         formatDuration(segment.startBoundary.actualSeconds);
         const Rational delta = subtractRational(segment.startBoundary.actualSeconds,
@@ -110,6 +112,7 @@ UiModel::PartLine UiModel::partLine(const SegmentPlan& segment) {
         if (!delta.isZero()) {
             const bool late = delta.isPositive();
             const Rational magnitude = late ? delta : Rational{-delta.numerator, delta.denominator};
+            line.cut = formatDuration(magnitude) + (late ? " later" : " earlier");
             line.boundary += " (" + std::string(late ? "later" : "earlier") + " by " +
                              formatDuration(magnitude) + ")";
         }

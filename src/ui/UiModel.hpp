@@ -102,6 +102,7 @@ public:
         std::string size;              // "201.4 KiB (206,233 bytes)"
         std::string method;
         std::string boundary;          // requested vs actual, or "start of file"
+        std::string cut;               // compact offset for the preview table
         bool exactBoundary = false;
     };
     [[nodiscard]] static PartLine partLine(const SegmentPlan& segment);
