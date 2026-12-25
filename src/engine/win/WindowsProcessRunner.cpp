@@ -39,9 +39,11 @@
 
 #include <windows.h>
 
+#include <array>
 #include <chrono>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace monosect::core {
@@ -255,11 +257,29 @@ public:
         }
         ::ResumeThread(process.hThread);
 
+        // Keep recent diagnostics even after the text capture fills. Reuse these
+        // strings instead of allocating one string per progress line on exit.
+        std::array<std::string, 16> diagnostics;
+        std::size_t nextDiagnostic = 0;
+        ProcessLineCallback onStderr = [&, report = callbacks.onStderrLine](const std::string& line) {
+            if (!line.empty()) {
+                // Avoid splitting a UTF-8 file name at the diagnostic limit.
+                std::size_t limit = 4096;
+                while (limit > 0 && limit < line.size() && (static_cast<unsigned char>(line[limit]) & 0xc0u) == 0x80u) {
+                    --limit;
+                }
+                diagnostics[nextDiagnostic].assign(line, 0, limit);
+                nextDiagnostic = (nextDiagnostic + 1) % diagnostics.size();
+            }
+            if (report) {
+                report(line);
+            }
+        };
         std::string stdoutCapture;
         std::string stderrCapture;
         std::thread stdoutThread(drainPipe, stdoutRead, callbacks.onStdoutLine, &stdoutCapture,
                                  spec.maxCapturedBytes, spec.onStdoutBytes);
-        std::thread stderrThread(drainPipe, stderrRead, callbacks.onStderrLine, &stderrCapture,
+        std::thread stderrThread(drainPipe, stderrRead, std::move(onStderr), &stderrCapture,
                                  spec.maxCapturedBytes, nullptr);
 
         bool canceled = false;
@@ -301,9 +321,14 @@ public:
         result.launched = true;
         result.canceled = canceled;
         result.exitCode = static_cast<int>(exitCode);
-        result.stdoutText = stdoutCapture;
-        result.stderrText = stderrCapture;
-        result.stderrTail = splitLines(stderrCapture);
+        result.stdoutText = std::move(stdoutCapture);
+        result.stderrText = std::move(stderrCapture);
+        for (std::size_t i = 0; i < diagnostics.size(); ++i) {
+            auto& line = diagnostics[(nextDiagnostic + i) % diagnostics.size()];
+            if (!line.empty()) {
+                result.stderrTail.push_back(std::move(line));
+            }
+        }
         result.wallSeconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
         return result;

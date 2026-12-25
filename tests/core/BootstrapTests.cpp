@@ -1,7 +1,9 @@
 #include "TestSupport.hpp"
 #include "engine/FFmpegBootstrap.hpp"
 #include "engine/JobStore.hpp"
+#include "engine/ProcessRunners.hpp"
 
+#include <cstdlib>
 #include <fstream>
 
 MONOSECT_TEST(cancelled_bootstrap_never_downloads_or_creates_files) {
@@ -52,4 +54,28 @@ MONOSECT_TEST(bootstrap_rejects_a_file_in_place_of_the_tools_folder_before_downl
     CHECK(status.find("folder") != std::string::npos);
     CHECK_EQ(4u, std::filesystem::file_size(file));
     std::filesystem::remove(file);
+}
+
+MONOSECT_TEST(windows_process_keeps_recent_diagnostics_after_text_capture_fills) {
+    const char* shell = std::getenv("ComSpec");
+    CHECK(shell != nullptr);
+    if (!shell) { return; }
+    monosect::core::ProcessSpec spec;
+    spec.program = shell;
+    spec.arguments = {"/d", "/q", "/c", "echo ready& (for /l %i in (1,1,35) do @echo line-%i) 1>&2"};
+    spec.captureStdout = true;
+    spec.captureStderr = true;
+    spec.maxCapturedBytes = 7; // Only the first stderr line fits.
+    int lines = 0;
+    monosect::core::ProcessCallbacks callbacks;
+    callbacks.onStderrLine = [&](const std::string&) { ++lines; };
+    const auto result = monosect::core::windowsProcessRunner().run(spec, callbacks);
+    CHECK(result.launched && result.exitCode == 0);
+    CHECK_EQ("ready\n", result.stdoutText);
+    CHECK_EQ("line-1\n", result.stderrText);
+    CHECK_EQ(35, lines);
+    CHECK_EQ(16u, result.stderrTail.size());
+    for (std::size_t i = 0; i < result.stderrTail.size(); ++i) {
+        CHECK_EQ("line-" + std::to_string(i + 20), result.stderrTail[i]);
+    }
 }
