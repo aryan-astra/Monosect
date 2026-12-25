@@ -875,6 +875,23 @@ private:
         ImGui::SameLine(0.0f, 0.0f);
     }
 
+    // Key the fade by the last frame in which a panel was visible. A new
+    // layout, scroll position or job event never replays an open animation.
+    struct Panel {
+        Transition fade;
+        int lastFrame = -1;
+    };
+
+    template<class Draw>
+    void reveal(Panel& panel, Draw draw) {
+        const int frame = ImGui::GetFrameCount();
+        const bool entering = panel.lastFrame != frame - 1;
+        panel.lastFrame = frame;
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(panel.fade, entering));
+        draw();
+        ImGui::PopStyleVar();
+    }
+
     void drawDockspace() {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         const float statusBarHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().WindowPadding.y;
@@ -908,8 +925,10 @@ private:
                 remaining -= leftWidth_ + kSplitterWidth;
                 ImGui::BeginChild("##left", ImVec2(leftWidth_, 0), ImGuiChildFlags_Border);
             }
-            drawSourcePanel();
-            drawConstraintPanel();
+            reveal(sourcePanel_, [this] {
+                drawSourcePanel();
+                drawConstraintPanel();
+            });
             if (!stacked) {
                 ImGui::EndChild();
                 dragColumnSplitter("##splitterLeft", leftWidth_, 1.0f);
@@ -921,25 +940,27 @@ private:
         }
         if (!stacked) { ImGui::BeginChild("##task", ImVec2(remaining, 0), ImGuiChildFlags_Border); }
         if (merging) {
-            drawMergePanel();
+            reveal(mergePanel_, [this] { drawMergePanel(); });
         } else if (home) {
             drawHome();
         } else {
-            drawRunPanel();
-            if (controller_->preview() && controller_->snapshot().parts.empty()) { drawPlanPanel(); }
+            reveal(runPanel_, [this] { drawRunPanel(); });
+            if (controller_->preview() && controller_->snapshot().parts.empty()) {
+                reveal(planPanel_, [this] { drawPlanPanel(); });
+            }
             if (!controller_->snapshot().parts.empty() || !controller_->snapshot().warnings.empty()) {
-                drawResultsPanel();
+                reveal(resultsPanel_, [this] { drawResultsPanel(); });
             }
         }
-        if (showLog_ && !technical_) { drawLogPanel(); }
+        if (showLog_ && !technical_) { reveal(logPanel_, [this] { drawLogPanel(); }); }
         if (!stacked && sidebar) { ImGui::EndChild(); }
         if (sidebar) {
             dragColumnSplitter("##splitterRight", rightWidth_, -1.0f);
             ImGui::BeginChild("##right", ImVec2(0, 0), ImGuiChildFlags_Border);
         }
-        if (technical_) { drawTechnicalPanel(); }
-        if (showResources_) { drawResourcesPanel(); }
-        if (showHistory_) { drawHistoryPanel(); }
+        if (technical_) { reveal(technicalPanel_, [this] { drawTechnicalPanel(); }); }
+        if (showResources_) { reveal(resourcesPanel_, [this] { drawResourcesPanel(); }); }
+        if (showHistory_) { reveal(historyPanel_, [this] { drawHistoryPanel(); }); }
         if (!stacked) { ImGui::EndChild(); }
         ImGui::End();
     }
@@ -2156,6 +2177,7 @@ private:
         ImGui::SetNextWindowSize(ImVec2(860.0f, 620.0f), ImGuiCond_FirstUseEver);
         bool open = true;
         if (ImGui::Begin("Help##helpwindow", &open)) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(helpFade_, ImGui::IsWindowAppearing()));
             ImGui::SetNextItemWidth(320.0f);
             if (ImGui::InputTextWithHint("##helpsearch", "search the help", helpQueryBuffer_,
                                          sizeof(helpQueryBuffer_))) {
@@ -2215,6 +2237,7 @@ private:
                 }
             }
             ImGui::EndChild();
+            ImGui::PopStyleVar();
         }
         ImGui::End();
         if (!open) {
@@ -2242,6 +2265,7 @@ private:
         ImGui::SetNextWindowSize(ImVec2(std::min(580.0f, viewport->WorkSize.x - 24.0f),
                                         std::min(390.0f, viewport->WorkSize.y - 24.0f)), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("About MonoSect", &showAbout_)) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(aboutFade_, ImGui::IsWindowAppearing()));
             ImGui::Text("MonoSect %s", version_.c_str());
             ImGui::TextWrapped("Split by file size or duration, or join compatible media. Files stay on this computer.");
             ImGui::Separator();
@@ -2277,6 +2301,7 @@ private:
             ImGui::TextWrapped("FFmpeg: %s", ffmpegShown.empty() ? "not ready" : ffmpegShown.c_str());
             ImGui::TextWrapped("FFprobe: %s", ffprobeShown.empty() ? "not ready" : ffprobeShown.c_str());
             ImGui::TextWrapped("MonoSect verifies each tool before use and records its version in the job history.");
+            ImGui::PopStyleVar();
         }
         ImGui::End();
     }
@@ -2311,6 +2336,9 @@ private:
     std::unique_ptr<updates::UpdateSession> updates_;
 #endif
     Interaction motion_;
+    Panel sourcePanel_, runPanel_, mergePanel_, planPanel_, resultsPanel_;
+    Panel technicalPanel_, historyPanel_, resourcesPanel_, logPanel_;
+    Transition aboutFade_, helpFade_;
     GLFWwindow* window_ = nullptr;
     bool comInitialized_ = false;
 
