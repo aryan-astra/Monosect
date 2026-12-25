@@ -7,6 +7,9 @@
 #include "ui/MainWindow.hpp"
 
 #include <windows.h>
+#ifdef MONOSECT_VELOPACK
+#include <Velopack.h>
+#endif
 
 #include <exception>
 #include <string>
@@ -70,5 +73,13 @@ int main(int argc, char** argv) {
 #endif
     const auto arguments = monosect::core::utf8CommandLineArguments(argc, argv);
     const bool smokeTest = arguments.size() == 2 && arguments[1] == "--smoke-test";
+#ifdef MONOSECT_VELOPACK
+    if (!smokeTest) {
+        // Handle setup and update callbacks before starting GLFW. Only our
+        // verified staged package may be applied, never an unchecked cache.
+        vpkc_app_set_auto_apply_on_startup(false);
+        vpkc_app_run(nullptr);
+    }
+#endif
     return runWithReporting(version, smokeTest);
 }

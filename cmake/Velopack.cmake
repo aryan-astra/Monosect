@@ -24,9 +24,19 @@ add_library(velopack INTERFACE)
 target_include_directories(velopack INTERFACE "${sdk}/include")
 target_link_libraries(velopack INTERFACE "${sdk}/${dll}.lib")
 target_compile_definitions(velopack INTERFACE MONOSECT_VELOPACK=1)
-target_link_libraries(MonosectInstalled PRIVATE velopack)
+add_library(monosect_updates STATIC src/updates/Update.cpp)
+target_link_libraries(monosect_updates PUBLIC velopack monosect_core)
+target_link_libraries(MonosectInstalled PRIVATE monosect_updates)
 add_custom_target(velopack_runtime
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MonosectInstalled>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${sdk}/${dll}" "$<TARGET_FILE_DIR:MonosectInstalled>/velopack_libc.dll" VERBATIM)
 add_dependencies(MonosectInstalled velopack_runtime)
+
+if (MONOSECT_BUILD_TESTS)
+    add_executable(monosect-update-tests tests/updates/UpdateTests.cpp)
+    target_link_libraries(monosect-update-tests PRIVATE monosect_updates)
+    set_target_properties(monosect-update-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/installed")
+    add_dependencies(monosect-update-tests velopack_runtime)
+    add_test(NAME monosect-updates COMMAND monosect-update-tests)
+endif ()
