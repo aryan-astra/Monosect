@@ -503,6 +503,8 @@ void UiController::start(const std::string& outputDirectory) {
     }
     poll();
     outputDirectory_ = outputDirectory;
+    // A rejected request must not inherit verified parts from an earlier run.
+    resetSplit();
     if (outputDirectory_.empty()) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Warning;
@@ -520,7 +522,6 @@ void UiController::start(const std::string& outputDirectory) {
         return;
     }
 
-    resetSplit();
     snapshot_.phase = SessionPhase::Running;
     snapshot_.tone = StatusTone::Working;
     snapshot_.statusHeadline = "Starting";

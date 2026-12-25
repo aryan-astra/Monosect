@@ -580,6 +580,45 @@ MONOSECT_TEST(starting_requires_a_source_a_folder_and_a_valid_request) {
     CHECK(controller.snapshot().statusHeadline.find("cannot be started") != std::string::npos);
 }
 
+MONOSECT_TEST(a_refused_start_clears_the_previous_results_but_keeps_the_source_and_log) {
+    FakeEngine engine;
+    engine.runWarning = "Previous split warning";
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+
+    const auto run = [&] {
+        controller.start("out");
+        controller.waitForJob();
+        CHECK(controller.snapshot().verified);
+        CHECK(!controller.snapshot().parts.empty());
+    };
+    const auto checkRefused = [&] {
+        const auto& state = controller.snapshot();
+        CHECK(state.phase == SessionPhase::Failed);
+        CHECK(!state.verified);
+        CHECK(state.jobId.empty());
+        CHECK(state.parts.empty());
+        CHECK(state.warnings.empty());
+        CHECK_EQ(0, state.partsDone);
+        CHECK_EQ(0, state.bytesWritten);
+        CHECK(!controller.preview());
+        CHECK(!controller.previewIsStale());
+        CHECK(controller.probedSource() != nullptr);
+        CHECK(!state.log.empty());
+    };
+
+    run();
+    controller.start("");
+    checkRefused();
+    run();
+    controller.setSizeLimitBytes(0);
+    controller.start("out");
+    checkRefused();
+    CHECK_EQ(2, engine.runCalls);
+}
+
 MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     FakeEngine engine;
     engine.runWarning = "A sequence warning";
