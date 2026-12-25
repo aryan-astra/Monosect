@@ -49,6 +49,11 @@ start cut to compare requested and actual times. For example, a 3-second limit
 with keyframes every 2 seconds can give you a cut 1 second early. The results
 table shows measured sizes and opens the folder used for that job.
 
+Controls and panels use short transitions that follow the Windows animation
+setting. Progress counts update immediately. The log draws only visible
+entries, and **Copy** includes the full retained log. For long split jobs,
+the planner sorts potential cut positions once per planning pass.
+
 ## Updates
 
 Installed copies check the [latest published stable release](https://github.com/aryan-astra/Monosect/releases/latest)
