@@ -9,14 +9,10 @@
 //  * The argument string is built with the quoting rules documented for
 //    CommandLineToArgvW (backslashes are only special in front of a quote), so
 //    what the child parses is exactly the vector the caller passed.
-//  * The child is created suspended, assigned to a Job Object, and only then
-//    resumed.  The job object has JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (Job Objects
-//    documentation), so when MonoSect exits - normally or by crashing - every
-//    FFmpeg process it started is terminated by the kernel.  This is why the
-//    runner can promise that a cancelled or crashed job never leaves an encoder
-//    writing in the background.
-//  * Cancelling terminates the *job* (TerminateJobObject), which kills the
-//    whole tree - FFmpeg alone does not always kill its own children.
+//  * Each child starts suspended so we can assign its own Job Object with
+//    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before resuming it. Cancelling one
+//    command terminates its process tree independently of other commands.
+//    If Windows denies job assignment or termination, cancel the child directly.
 //  * stdout/stderr are read with ReadFile on anonymous pipes from dedicated
 //    threads; the pipe is drained continuously, because FFmpeg blocks writing to
 //    a full pipe and would otherwise deadlock (a documented pitfall of
@@ -41,6 +37,8 @@
 
 #include <array>
 #include <chrono>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,7 +47,7 @@
 namespace monosect::core {
 namespace {
 
-constexpr double kTerminationGraceSeconds = 5.0;
+constexpr DWORD kTerminationGraceMs = 5000;
 
 /// Quotes one argument for CreateProcessW according to the CommandLineToArgvW
 /// rules.  A quote inside an argument is escaped with a backslash, and the
@@ -166,24 +164,25 @@ void drainPipe(HANDLE handle, const ProcessLineCallback& onLine, std::string* ca
     ::CloseHandle(handle);
 }
 
-/// A job object per runner instance.  Everything the runner starts goes into it,
-/// and closing the handle (which happens when MonoSect exits, even after a
-/// crash) kills whatever is still running.
-HANDLE ensureJobObject() {
-    static HANDLE job = []() -> HANDLE {
-        HANDLE created = ::CreateJobObjectW(nullptr, nullptr);
-        if (created == nullptr) {
-            return nullptr;
-        }
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!::SetInformationJobObject(created, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-            ::CloseHandle(created);
-            return nullptr;
-        }
-        return created;
-    }();
+HANDLE createChildJob(HANDLE process) {
+    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) {
+        return nullptr;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !::AssignProcessToJobObject(job, process)) {
+        ::CloseHandle(job);
+        return nullptr;
+    }
     return job;
+}
+
+void terminateChild(HANDLE process, HANDLE job) {
+    if (job == nullptr || !::TerminateJobObject(job, 1)) {
+        ::TerminateProcess(process, 1);
+    }
 }
 
 } // namespace
@@ -198,6 +197,9 @@ public:
         attributes.nLength = sizeof(attributes);
         attributes.bInheritHandle = TRUE;
 
+        // A simultaneous launch must not inherit this child's pipe writers:
+        // otherwise its lifetime could block the canceled child's reader joins.
+        std::unique_lock launchLock(childrenMutex_);
         HANDLE stdoutRead = nullptr;
         HANDLE stdoutWrite = nullptr;
         HANDLE stderrRead = nullptr;
@@ -245,17 +247,13 @@ public:
             return result;
         }
 
-        // Assign to the job object *before* the child runs a single instruction,
-        // so a crash of MonoSect between here and the first read cannot leave the
-        // child behind.
-        HANDLE job = ensureJobObject();
-        if (job != nullptr) {
-            ::AssignProcessToJobObject(job, process.hProcess);
-        }
+        HANDLE job = createChildJob(process.hProcess);
+        jobsByProcess_.emplace(process.hProcess, job);
         if (spec.lowPriority) {
             ::SetPriorityClass(process.hProcess, BELOW_NORMAL_PRIORITY_CLASS);
         }
         ::ResumeThread(process.hThread);
+        launchLock.unlock();
 
         // Keep recent diagnostics even after the text capture fills. Reuse these
         // strings instead of allocating one string per progress line on exit.
@@ -291,25 +289,23 @@ public:
             }
             if (callbacks.shouldCancel && callbacks.shouldCancel() && !canceled) {
                 canceled = true;
-                if (job != nullptr) {
-                    ::TerminateJobObject(job, 1);
-                } else {
+                terminateChild(process.hProcess, job);
+                if (::WaitForSingleObject(process.hProcess, kTerminationGraceMs) != WAIT_OBJECT_0) {
                     ::TerminateProcess(process.hProcess, 1);
-                }
-                // Grace: give the process a moment to die after termination.
-                const auto deadline = std::chrono::steady_clock::now() +
-                                      std::chrono::milliseconds(static_cast<int>(kTerminationGraceSeconds * 1000));
-                while (std::chrono::steady_clock::now() < deadline) {
-                    if (::WaitForSingleObject(process.hProcess, 50) == WAIT_OBJECT_0) {
-                        break;
-                    }
                 }
                 break;
             }
         }
 
-        // Wait for the reader threads: the process has ended, so the pipes see
-        // end-of-file and both threads finish.
+        // Unregister before closing handles that terminateAll() might use.
+        // Close the job before joining so descendants release their pipe writers.
+        {
+            std::lock_guard lock(childrenMutex_);
+            jobsByProcess_.erase(process.hProcess);
+        }
+        if (job != nullptr) {
+            ::CloseHandle(job);
+        }
         stdoutThread.join();
         stderrThread.join();
 
@@ -335,10 +331,15 @@ public:
     }
 
     void terminateAll() override {
-        if (HANDLE job = ensureJobObject(); job != nullptr) {
-            ::TerminateJobObject(job, 1);
+        std::lock_guard lock(childrenMutex_);
+        for (const auto& [process, job] : jobsByProcess_) {
+            terminateChild(process, job);
         }
     }
+
+private:
+    std::mutex childrenMutex_;
+    std::map<HANDLE, HANDLE> jobsByProcess_;
 };
 
 IProcessRunner& windowsProcessRunner() {
