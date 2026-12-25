@@ -61,7 +61,7 @@ namespace {
 
 /// A line the toolchain thread uses to report its own failure; drained by the UI
 /// thread, so no string crosses the thread boundary outside the queue's mutex.
-constexpr const char* kBootstrapFailureMark = "!error! ";
+constexpr const char* kBootstrapFailureMark = "!error!";
 
 
 ImVec4 toneColor(StatusTone tone) {
@@ -541,6 +541,8 @@ private:
     // ---- startup --------------------------------------------------------------------
 
     void startToolBootstrap() {
+        bootstrapError_.clear();
+        bootstrapStatus_.clear();
         bootstrapRunning_ = true;
         bootstrapThread_ = std::jthread([this](std::stop_token stop) {
             const bool ok = vsm::ensureFFmpeg(executableDirectory_, [this](const std::string& line) {
@@ -549,10 +551,7 @@ private:
             }, stop);
             if (!ok) {
                 std::lock_guard<std::mutex> lock(bootstrapMutex_);
-                bootstrapLog_.push_back(kBootstrapFailureMark +
-                                        std::string("FFmpeg and FFprobe could not be prepared. Place ffmpeg.exe "
-                                                    "and ffprobe.exe next to MonoSect.exe, or point MonoSect at "
-                                                    "an existing installation."));
+                bootstrapLog_.push_back(kBootstrapFailureMark);
                 return;
             }
             // The lock is held across the assignment and the log line, not just around
@@ -614,8 +613,11 @@ private:
             drained.swap(bootstrapLog_);
         }
         for (std::string& line : drained) {
-            if (line.rfind(kBootstrapFailureMark, 0) == 0) {
-                bootstrapError_ = line.substr(std::strlen(kBootstrapFailureMark));
+            if (line == kBootstrapFailureMark) {
+                // The last status contains the specific setup error, even if
+                // it was already displayed during an earlier frame.
+                bootstrapError_ = bootstrapStatus_.empty() ? "FFmpeg and FFprobe could not be prepared."
+                                                           : bootstrapStatus_;
                 bootstrapRunning_ = false;
                 continue;
             }
@@ -901,6 +903,8 @@ private:
             ImGui::TextUnformatted("Ready   |   Files are processed on this computer");
         } else if (controller_) {
             drawStatusLine();
+        } else if (!bootstrapError_.empty()) {
+            ImGui::TextUnformatted("FFmpeg setup failed.");
         } else {
             ImGui::TextUnformatted(bootstrapRunning_ ? "Preparing the FFmpeg toolchain..." : "MonoSect is starting.");
         }
@@ -933,7 +937,14 @@ private:
             ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f),
                                "downloading when needed");
         } else if (!bootstrapError_.empty()) {
-            ImGui::TextColored(toneColor(StatusTone::Bad), "%s", bootstrapError_.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
+            ImGui::TextWrapped("%s", bootstrapError_.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::Button("Retry")) {
+                startToolBootstrap();
+                return;
+            }
+            ImGui::SameLine();
             if (ImGui::Button("Locate ffmpeg.exe...")) {
                 const std::string path = genericFilePathDialog(L"Select ffmpeg.exe", false,
                                                                L"ffmpeg\0ffmpeg.exe\0All files\0*.*\0", nativeWindow());
