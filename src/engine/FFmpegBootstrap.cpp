@@ -1,16 +1,15 @@
 #include "engine/FFmpegBootstrap.hpp"
 
 #include "core/DependencyPin.hpp"
+#include "engine/JobStore.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
-#include <shlwapi.h>
 
-#include <cstdio>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <string>
-#include <string_view>
 #include <vector>
 
 // winhttp.lib is linked via CMakeLists.txt
@@ -18,12 +17,6 @@
 namespace vsm {
 
 namespace {
-
-bool containsUnsafeProcessContent(std::wstring_view value) {
-    return value.find(L'\0') != std::wstring_view::npos ||
-           value.find(L'\n') != std::wstring_view::npos ||
-           value.find(L'\r') != std::wstring_view::npos;
-}
 
 // Splits the pinned https:// URL into the host and the path the downloader
 // takes.  The URL is a compile-time constant so a malformed one is a build
@@ -45,48 +38,6 @@ bool splitPinnedUrl(const std::string& url, std::wstring& host, std::wstring& pa
     host.assign(hostPart.begin(), hostPart.end());
     path.assign(pathPart.begin(), pathPart.end());
     return true;
-}
-
-// Verifies the two tools against the pins.  `onStatus` is told what happened in
-// the same words the verification uses, so the window and the job log cannot
-// disagree about whether the tools were identified.
-bool verifyToolchain(const std::filesystem::path& appDirectory,
-                     const std::function<void(const std::string&)>& onStatus,
-                     bool discardOnFailure) {
-    const std::vector<std::pair<std::filesystem::path, monosect::core::DependencyPin>> tools = {
-        {appDirectory / "ffmpeg.exe", monosect::core::pinnedFfmpeg()},
-        {appDirectory / "ffprobe.exe", monosect::core::pinnedFfprobe()},
-    };
-    bool allOk = true;
-    for (const auto& [toolPath, pin] : tools) {
-        const monosect::core::DependencyCheck check = monosect::core::verifyToolFile(toolPath, pin);
-        if (onStatus) {
-            onStatus(pin.name + ": " + check.message);
-        }
-        if (!check.ok()) {
-            allOk = false;
-            if (discardOnFailure) {
-                std::error_code error;
-                std::filesystem::remove(toolPath, error);
-                std::filesystem::remove(pin.sidecarPath(toolPath), error);
-            }
-        }
-    }
-    return allOk;
-}
-
-std::wstring toPowerShellSingleQuotedLiteral(const std::filesystem::path& path) {
-    std::wstring value = path.wstring();
-    std::wstring escaped;
-    escaped.reserve(value.size() + 8);
-    for (const wchar_t ch : value) {
-        if (ch == L'\'') {
-            escaped += L"''";
-        } else {
-            escaped.push_back(ch);
-        }
-    }
-    return L"'" + escaped + L"'";
 }
 
 // Download a URL to a local file using WinHTTP. Follows one redirect level.
@@ -219,85 +170,51 @@ bool downloadFile(const std::wstring& host, const std::wstring& path,
     return !stop.stop_requested() && totalRead > 0 && out.good();
 }
 
-// Extract ffmpeg.exe and ffprobe.exe from a verified zip.
-//
-// Why PowerShell: Windows has no documented API that reads a ZIP container.
-// `cabapi.dll` decompresses XPRESS/LZMS, not the raw DEFLATE (RFC 1951) that a
-// ZIP entry uses, and `RtlDecompressBuffer` offers the same formats.  Writing a
-// native inflate would be a few hundred lines of new parsing code on the
-// installation path - a much larger risk than the dependency it removes - so the
-// documented, shipped implementation (`Expand-Archive`) is used.  The decision is
-// recorded here so it is not re-litigated without new information.
-//
-// What is fixed relative to the previous implementation, and why it matters:
-//   * the wait result is checked.  `WaitForSingleObject` returning WAIT_TIMEOUT
-//     used to be discarded, `GetExitCodeProcess` then reported 259
-//     (STILL_ACTIVE) and the caller concluded "failed" - while the PowerShell
-//     child kept running, and its last statement deleted the archive.  On a slow
-//     or large extraction that is a silently wedged, half-installed toolchain.
-//     A timeout now terminates the child and waits for it to die.
-//   * nothing is written into the destination directory.  Extraction happens in
-//     a temporary folder that is verified *before* anything is moved into place,
-//     so a failed verification can never have half-replaced a working toolchain.
-//   * the command no longer passes `-ExecutionPolicy Bypass`.  Inline
-//     `-Command` is not subject to the script execution policy, so the bypass was
-//     both unnecessary and a suppression of a machine's policy.
-bool extractFFmpegFromZip(const std::filesystem::path& zipPath,
-                          const std::filesystem::path& destinationDir,
-                          const std::function<void(const std::string&)>& onStatus,
-                          std::string& failureReason, std::stop_token stop) {
-    if (onStatus) onStatus("Extracting FFmpeg binaries...");
+// Only clean a directory we just created. A concurrent launch has its own
+// archive and staging area, and a failed install never deletes existing tools.
+struct StagingDirectory {
+    std::filesystem::path path;
 
-    const std::filesystem::path tempDir = destinationDir / "ffmpeg_extract_tmp";
+    ~StagingDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
 
-    const std::wstring zipPathWide = zipPath.wstring();
-    const std::wstring tempDirWide = tempDir.wstring();
-
-    if (zipPathWide.empty() || tempDirWide.empty()) {
-        failureReason = "Extraction aborted: the archive or working path is empty.";
+bool extractFFmpegFromZip(const std::filesystem::path& staging, std::string& failureReason,
+                          std::stop_token stop) {
+    wchar_t systemDirectory[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        failureReason = "Windows PowerShell could not be located.";
         return false;
     }
-    if (containsUnsafeProcessContent(zipPathWide) || containsUnsafeProcessContent(tempDirWide)) {
-        failureReason = "Extraction aborted: a path contains a NUL or a line break.";
-        return false;
-    }
+    const auto powershell = std::filesystem::path(systemDirectory) / L"WindowsPowerShell\\v1.0\\powershell.exe";
 
-    std::error_code error;
-    std::filesystem::remove_all(tempDir, error);
-    error.clear();
-
-    // Every path goes through the single-quoted PowerShell literal, which is the
-    // only quoting form in which nothing in a Windows path is interpreted: an
-    // apostrophe in a user name ("C:\Users\O'Brien\...") would otherwise end the
-    // string, and a `$` or a backtick would be expanded.
-    std::wstring command = L"powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"";
-    command += L"$ErrorActionPreference='Stop'; ";
-    command += L"$zip=" + toPowerShellSingleQuotedLiteral(zipPath) + L"; ";
-    command += L"$tmp=" + toPowerShellSingleQuotedLiteral(tempDir) + L"; ";
-    command += L"Expand-Archive -Path $zip -DestinationPath $tmp -Force; ";
-    command += L"$ff=Get-ChildItem -Path $tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1; ";
-    command += L"$fp=Get-ChildItem -Path $tmp -Recurse -Filter ffprobe.exe | Select-Object -First 1; ";
-    command += L"if(-not $ff){throw 'the archive does not contain ffmpeg.exe'}; ";
-    command += L"if(-not $fp){throw 'the archive does not contain ffprobe.exe'}; ";
-    command += L"Copy-Item -LiteralPath $ff.FullName -Destination (Join-Path $tmp 'extracted-ffmpeg.exe') -Force; ";
-    command += L"Copy-Item -LiteralPath $fp.FullName -Destination (Join-Path $tmp 'extracted-ffprobe.exe') -Force; ";
-    command += L"\"";
+    // Run in the private staging directory. No user path is PowerShell source,
+    // and no archive entry gets to choose a destination path.
+    std::wstring command =
+        L"powershell.exe -NoLogo -NoProfile -NonInteractive -Command \""
+        L"$ErrorActionPreference='Stop'; "
+        L"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        L"$zip=[IO.Compression.ZipFile]::OpenRead('ffmpeg.zip'); "
+        L"try { foreach ($name in 'ffmpeg.exe','ffprobe.exe') { "
+        L"$entries=@($zip.Entries | Where-Object { $_.Name -eq $name }); "
+        L"if ($entries.Count -ne 1) { throw 'Missing or duplicate tool' }; "
+        L"[IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $name) "
+        L"} } finally { $zip.Dispose() }\"";
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
-                        &pi)) {
-        failureReason = "Extraction failed: PowerShell could not be started (Windows error " +
-                        std::to_string(static_cast<unsigned long>(::GetLastError())) + ").";
+    if (!CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, staging.c_str(), &si, &pi)) {
+        failureReason = "Windows PowerShell could not be started (Windows error " +
+                        std::to_string(GetLastError()) + ").";
         return false;
     }
 
-    constexpr DWORD kExtractionTimeoutMs = 300000;   // 5 minutes for a ~200 MB archive
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kExtractionTimeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
     DWORD waited = WAIT_TIMEOUT;
     while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
         waited = WaitForSingleObject(pi.hProcess, 100);
@@ -305,39 +222,21 @@ bool extractFFmpegFromZip(const std::filesystem::path& zipPath,
             break;
         }
     }
-    bool timedOut = false;
     if (waited != WAIT_OBJECT_0) {
-        timedOut = true;
-        // Terminate and *wait*: a child that is still alive after this point would
-        // keep writing into the folder the caller is about to delete.
-        ::TerminateProcess(pi.hProcess, 1);
+        TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 10000);
     }
     DWORD exitCode = 1;
-    ::GetExitCodeProcess(pi.hProcess, &exitCode);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-
-    if (timedOut) {
-        failureReason = stop.stop_requested() ? "Extraction was cancelled." :
-                       "Extraction did not finish within " + std::to_string(kExtractionTimeoutMs / 1000) +
-                        " seconds and was stopped. Retry, or extract ffmpeg.exe and ffprobe.exe from the archive "
-                        "yourself and place them next to MonoSect.exe.";
-        std::filesystem::remove_all(tempDir, error);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (waited != WAIT_OBJECT_0) {
+        failureReason = stop.stop_requested() ? "Extraction was cancelled." : "FFmpeg extraction timed out or stopped.";
         return false;
     }
     if (exitCode != 0) {
-        failureReason = "Extraction failed (PowerShell exit code " + std::to_string(static_cast<unsigned long>(exitCode)) +
-                        "). The archive may be incomplete; retry the download.";
-        std::filesystem::remove_all(tempDir, error);
-        return false;
-    }
-
-    const std::filesystem::path extractedFfmpeg = tempDir / "extracted-ffmpeg.exe";
-    const std::filesystem::path extractedFfprobe = tempDir / "extracted-ffprobe.exe";
-    if (!std::filesystem::exists(extractedFfmpeg) || !std::filesystem::exists(extractedFfprobe)) {
-        failureReason = "Extraction reported success but the two tools are not there.";
-        std::filesystem::remove_all(tempDir, error);
+        failureReason = "FFmpeg extraction failed (PowerShell exit code " + std::to_string(exitCode) +
+                        "). Check free disk space and access to Windows PowerShell.";
         return false;
     }
     return true;
@@ -345,165 +244,148 @@ bool extractFFmpegFromZip(const std::filesystem::path& zipPath,
 
 } // namespace
 
-bool ensureFFmpeg(const std::filesystem::path& appDirectory,
+bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
                   const std::function<void(const std::string&)>& onStatus, std::stop_token stop) {
-    if (stop.stop_requested()) {
-        return false;
-    }
-    const std::filesystem::path ffmpegPath = appDirectory / "ffmpeg.exe";
-    const std::filesystem::path ffprobePath = appDirectory / "ffprobe.exe";
-    const std::filesystem::path zipPath = appDirectory / "ffmpeg_download.zip";
-    const monosect::core::DependencyPin archivePin = monosect::core::pinnedArchive();
-
     const auto report = [&onStatus](const std::string& line) {
         if (onStatus) {
             onStatus(line);
         }
     };
-    const auto cleanupArchive = [&zipPath]() {
-        std::error_code error;
-        std::filesystem::remove(zipPath, error);
-    };
-    const auto discardTools = [&appDirectory, &ffmpegPath, &ffprobePath]() {
-        std::error_code error;
-        std::filesystem::remove(ffmpegPath, error);
-        std::filesystem::remove(ffprobePath, error);
-        std::filesystem::remove(monosect::core::pinnedFfmpeg().sidecarPath(ffmpegPath), error);
-        std::filesystem::remove(monosect::core::pinnedFfprobe().sidecarPath(ffprobePath), error);
-        (void)appDirectory;
-    };
-
-    // ---- 1. Are the tools already there, and are they identifiable? ---------
-    //
-    // The files still have to pass verification.  A tool that was swapped,
-    // patched or half-written is not run silently, and - importantly - an
-    // existing good toolchain is not thrown away before the replacement has been
-    // verified either.
-    if (std::filesystem::exists(ffmpegPath) && std::filesystem::exists(ffprobePath)) {
-        if (verifyToolchain(appDirectory, onStatus, /*discardOnFailure=*/false)) {
-            report("FFmpeg ready: the tools next to MonoSect are the pinned release.");
-            return true;
-        }
-        report("The tools next to MonoSect are not the pinned release. A fresh copy will be downloaded.");
+    if (stop.stop_requested()) {
+        return false;
+    }
+    if (toolsDirectory.empty() || toolsDirectory.native().find(L'\0') != std::wstring::npos) {
+        report("The FFmpeg tools folder is invalid.");
+        return false;
     }
 
-    // ---- 2. Download the pinned archive -------------------------------------
+    std::error_code error;
+    std::filesystem::create_directories(toolsDirectory, error);
+    if (error) {
+        report("The FFmpeg tools folder could not be created. Check folder permissions (error " +
+               std::to_string(error.value()) + ").");
+        return false;
+    }
+
+    struct Tool {
+        monosect::core::DependencyPin pin;
+        bool ready = false;
+    };
+    std::array tools{Tool{monosect::core::pinnedFfmpeg()}, Tool{monosect::core::pinnedFfprobe()}};
+    bool needsDownload = false;
+    for (auto& tool : tools) {
+        if (stop.stop_requested()) {
+            return false;
+        }
+        const auto file = toolsDirectory / tool.pin.name;
+        if (std::filesystem::exists(file, error)) {
+            if (!std::filesystem::is_regular_file(file, error)) {
+                report("The FFmpeg tools folder contains an invalid file named " + tool.pin.name + ".");
+                return false;
+            }
+            const auto check = monosect::core::verifyToolFile(file, tool.pin);
+            report(check.message);
+            tool.ready = check.ok();
+        } else if (error) {
+            report("Could not check " + tool.pin.name + " in the FFmpeg tools folder (error " +
+                   std::to_string(error.value()) + ").");
+            return false;
+        }
+        needsDownload |= !tool.ready;
+    }
+    if (stop.stop_requested()) {
+        return false;
+    }
+    if (!needsDownload) {
+        report("FFmpeg and FFprobe are ready.");
+        return true;
+    }
+
+    const auto archivePin = monosect::core::pinnedArchive();
     std::wstring host;
     std::wstring path;
     if (!splitPinnedUrl(archivePin.url, host, path)) {
-        report("The pinned FFmpeg address is not a valid https URL, which is a build defect: " + archivePin.url);
+        report("The FFmpeg download address in this build is invalid.");
         return false;
     }
+
+    const auto stagingPath = toolsDirectory / (".ffmpeg-" + monosect::core::makeJobId());
+    if (!std::filesystem::create_directory(stagingPath, error)) {
+        report("Cannot prepare the FFmpeg download. Check write access to the tools folder (error " +
+               std::to_string(error.value()) + ").");
+        return false;
+    }
+    const StagingDirectory staging{stagingPath};
+    const auto zipPath = staging.path / "ffmpeg.zip";
     report("Downloading the pinned FFmpeg build: " + archivePin.version);
+    if (stop.stop_requested()) {
+        return false;
+    }
     if (!downloadFile(host, path, zipPath, onStatus, stop)) {
-        cleanupArchive();
-        report("The FFmpeg download failed. Place ffmpeg.exe and ffprobe.exe next to MonoSect.exe to use MonoSect "
-               "without downloading anything.");
+        report(stop.stop_requested() ? "FFmpeg download cancelled." : "The FFmpeg download failed.");
         return false;
     }
 
-    // ---- 3. Verify the archive BEFORE anything opens it ----------------------
-    //
-    // This is the trust anchor: a hash mismatch means the bytes on disk are not
-    // the bytes the release published, and the file is deleted rather than
-    // unpacked.  When this build pins no archive hash the check is skipped rather
-    // than faked, and that is said out loud.
     report("Download complete. Verifying the archive...");
-    const monosect::core::DependencyCheck archiveCheck =
-        monosect::core::verifyToolFile(zipPath, archivePin, /*recordWhenUnpinned=*/false);
-    report(archiveCheck.message);
-    if (!archiveCheck.ok()) {
-        cleanupArchive();
-        report("The downloaded archive was discarded because it is not the pinned release. MonoSect will not "
-               "execute a tool it cannot identify.");
+    if (stop.stop_requested()) {
         return false;
     }
-    if (!archivePin.hasPinnedHash()) {
-        report("This build of MonoSect does not pin an archive digest, so the download could only be checked for "
-               "being readable. A release build pins it.");
+    const auto archiveCheck = monosect::core::verifyToolFile(zipPath, archivePin, /*recordWhenUnpinned=*/false);
+    report(archiveCheck.message);
+    if (!archiveCheck.ok() || stop.stop_requested()) {
+        return false;
     }
 
-    // ---- 4. Extract into a temporary folder ----------------------------------
+    report("Extracting FFmpeg and FFprobe...");
+    if (stop.stop_requested()) {
+        return false;
+    }
     std::string extractionFailure;
-    if (!extractFFmpegFromZip(zipPath, appDirectory, onStatus, extractionFailure, stop)) {
-        cleanupArchive();
+    if (!extractFFmpegFromZip(staging.path, extractionFailure, stop)) {
         report(extractionFailure);
         return false;
     }
 
-    // ---- 5. Verify the extracted executables BEFORE installing them -----------
-    const std::filesystem::path staging = appDirectory / "ffmpeg_extract_tmp";
-    const std::filesystem::path stagedFfmpeg = staging / "extracted-ffmpeg.exe";
-    const std::filesystem::path stagedFfprobe = staging / "extracted-ffprobe.exe";
-    const std::vector<std::pair<std::filesystem::path, monosect::core::DependencyPin>> staged = {
-        {stagedFfmpeg, monosect::core::pinnedFfmpeg()},
-        {stagedFfprobe, monosect::core::pinnedFfprobe()},
-    };
-    bool stagedOk = true;
-    for (const auto& [toolPath, pin] : staged) {
-        const monosect::core::DependencyCheck check =
-            monosect::core::verifyToolFile(toolPath, pin, /*recordWhenUnpinned=*/false);
-        report(pin.name + ": " + check.message);
+    // Check the entire pair before modifying either destination.
+    for (const auto& tool : tools) {
+        if (stop.stop_requested()) {
+            return false;
+        }
+        const auto check = monosect::core::verifyToolFile(staging.path / tool.pin.name, tool.pin,
+                                                         /*recordWhenUnpinned=*/false);
+        report(check.message);
         if (!check.ok()) {
-            stagedOk = false;
+            return false;
         }
     }
-    if (!stagedOk) {
-        std::error_code stagingError;
-        std::filesystem::remove_all(staging, stagingError);
-        cleanupArchive();
-        discardTools();
-        report("The tools inside the archive did not match the pinned release, so nothing was installed. MonoSect "
-               "will not run a tool it cannot identify.");
+    if (stop.stop_requested()) {
         return false;
     }
 
-    // ---- 6. Install ----------------------------------------------------------
-    //
-    // Verified files are moved into place.  MoveFileExW with
-    // MOVEFILE_REPLACE_EXISTING is used because a broken toolchain may still be
-    // sitting there from the step-1 failure, and leaving it would be worse than
-    // replacing it.  Only after the move is the staging folder removed, so the
-    // verified bytes are never deleted before they are installed.
-    std::error_code error;
-    if (!MoveFileExW(stagedFfmpeg.wstring().c_str(), ffmpegPath.wstring().c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ||
-        !MoveFileExW(stagedFfprobe.wstring().c_str(), ffprobePath.wstring().c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD code = ::GetLastError();
-        std::filesystem::remove_all(staging, error);
-        cleanupArchive();
-        discardTools();
-        report("The verified tools could not be installed next to MonoSect (Windows error " +
-               std::to_string(static_cast<unsigned long>(code)) +
-               "). Choose a folder you can write to.");
-        return false;
-    }
-    std::filesystem::remove_all(staging, error);
-    cleanupArchive();
-
-    // A build without executable pins records what it just installed, so a later
-    // substitution of either file is detected even though the archive was
-    // verified.  This runs *after* the verified files are in place, so the
-    // sidecar records the file that is actually going to be used.
-    for (const auto& [toolPath, pin] : std::vector<std::pair<std::filesystem::path, monosect::core::DependencyPin>>{
-             {ffmpegPath, monosect::core::pinnedFfmpeg()},
-             {ffprobePath, monosect::core::pinnedFfprobe()}}) {
-        if (pin.hasPinnedHash()) {
+    // Each replacement is atomic on this volume. Leave a successfully installed
+    // file in place if the companion is locked. The next retry can reuse it.
+    for (const auto& [pin, ready] : tools) {
+        if (ready) {
             continue;
         }
-        const monosect::core::DependencyCheck record =
-            monosect::core::verifyToolFile(toolPath, pin, /*recordWhenUnpinned=*/true);
-        report(record.message);
+        const auto source = staging.path / pin.name;
+        const auto destination = toolsDirectory / pin.name;
+        if (!MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD code = GetLastError();
+            report("Could not install " + pin.name + " (Windows error " + std::to_string(code) +
+                   "). Close programs using the file and check write access to the tools folder.");
+            return false;
+        }
     }
-
-    if (!verifyToolchain(appDirectory, onStatus, /*discardOnFailure=*/true)) {
-        discardTools();
-        report("The installed tools did not pass verification and were removed.");
-        return false;
+    for (const auto& tool : tools) {
+        const auto check = monosect::core::verifyToolFile(toolsDirectory / tool.pin.name, tool.pin);
+        report(check.message);
+        if (!check.ok()) {
+            return false;
+        }
     }
     report("FFmpeg ready: " + archivePin.version);
     return true;
 }
 
-}
+} // namespace vsm
