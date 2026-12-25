@@ -6,10 +6,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <map>
 #include <fstream>
-#include <sstream>
 #include <string_view>
 #include <system_error>
 
@@ -212,33 +212,47 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         setState(JobState::Cancelled, outcome.message);
         return std::move(outcome);
     };
-    const auto frameHashes = [&](const std::filesystem::path& file, int streamIndex,
-                                 std::vector<std::string>* out) -> bool {
+    constexpr std::size_t hashChars = 64; // SHA-256 in hexadecimal
+    bool frameCheckCanceled = false;
+    const auto frameHashes = [&](const std::filesystem::path& file, int streamIndex, auto consume) -> bool {
         ProcessSpec spec;
         spec.program = ffmpegPath_;
         spec.arguments = frameHashArgs(file.string(), streamIndex);
-        spec.captureStdout = true;
-        spec.captureStderr = true;
+        // The text capture is capped. Process every line, even on long videos.
+        spec.maxCapturedBytes = 0;
+        bool sawFrame = false;
+        bool valid = true;
         ProcessCallbacks callbacks;
         callbacks.shouldCancel = events.shouldCancel;
-        const ProcessResult result = runner_.run(spec, callbacks);
-        if (!result.launched || result.exitCode != 0) {
-            return false;
-        }
-        // framemd5 prints "stream, dts, pts, duration, size, hash".  Only the
-        // hash identifies the decoded samples: the index and the timestamps of a
-        // merged file legitimately differ from the inputs' (the file is one long
-        // timeline), the samples must not.
-        std::istringstream lines(result.stdoutText);
-        std::string line;
-        while (std::getline(lines, line)) {
-            if (line.empty() || line[0] == '#') {
-                continue;
+        callbacks.onStdoutLine = [&](std::string_view line) {
+            if (!valid || line.empty() || line.front() == '#') {
+                return;
             }
-            const std::size_t comma = line.rfind(',');
-            out->push_back(comma == std::string::npos ? line : line.substr(comma + 1));
-        }
-        return true;
+            // framemd5 emits stream, DTS, PTS, duration, size, hash, then optional side data.
+            for (int field = 0; field < 5; ++field) {
+                const auto comma = line.find(',');
+                if (comma == std::string_view::npos) {
+                    valid = false;
+                    return;
+                }
+                line.remove_prefix(comma + 1);
+            }
+            while (line.starts_with(' ')) { line.remove_prefix(1); }
+            const auto hash = line.substr(0, line.find(','));
+            if (hash.size() != hashChars || hash.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos) {
+                valid = false;
+                return;
+            }
+            try {
+                consume(hash);
+                sawFrame = true;
+            } catch (const std::exception&) {
+                valid = false; // Keep draining the pipe if the reader thread runs out of memory.
+            }
+        };
+        const ProcessResult result = runner_.run(spec, callbacks);
+        frameCheckCanceled = result.canceled;
+        return result.launched && !result.canceled && result.exitCode == 0 && valid && sawFrame;
     };
 
     if (request.inputs.size() < 2) {
@@ -575,36 +589,43 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
             if (signature.kind != StreamKind::Video) {
                 continue;
             }
-            std::vector<std::string> mergedFrames;
-            if (!frameHashes(temporaryPath, signature.index, &mergedFrames)) {
+            std::string mergedHashes;
+            const auto remember = [&](std::string_view hash) { mergedHashes.append(hash); };
+            if (!frameHashes(temporaryPath, signature.index, remember)) {
                 passed = false;
                 outcome.findings.push_back("The merged video stream could not be decoded for the frame check.");
                 break;
             }
-            std::vector<std::string> inputFrames;
+            const auto mergedCount = mergedHashes.size() / hashChars;
+            std::size_t inputCount = 0;
+            bool matches = true;
+            const auto compare = [&](std::string_view hash) {
+                if (inputCount >= mergedCount || mergedHashes.compare(inputCount * hashChars, hashChars, hash) != 0) {
+                    matches = false;
+                }
+                ++inputCount;
+            };
             for (const std::string& input : request.inputs) {
-                std::vector<std::string> frames;
-                if (!frameHashes(input, signature.index, &frames)) {
+                if (!frameHashes(input, signature.index, compare)) {
                     passed = false;
                     outcome.findings.push_back("The video stream of " + input + " could not be decoded for the "
                                                "frame check.");
                     break;
                 }
-                inputFrames.insert(inputFrames.end(), frames.begin(), frames.end());
             }
-            if (passed && inputFrames != mergedFrames) {
+            if (passed && (!matches || inputCount != mergedCount)) {
                 passed = false;
                 outcome.findings.push_back("The merged video frames are not the inputs' frames in order (" +
-                                           std::to_string(mergedFrames.size()) + " against " +
-                                           std::to_string(inputFrames.size()) + " frame(s)).");
+                                           std::to_string(mergedCount) + " against " +
+                                           std::to_string(inputCount) + " frame(s)).");
             } else if (passed) {
                 log("decoded video frames match the inputs frame by frame (" +
-                    std::to_string(mergedFrames.size()) + " frame(s))");
+                    std::to_string(mergedCount) + " frame(s))");
             }
         }
     }
 
-    if (canceled()) { return discardCancelled(); }
+    if (frameCheckCanceled || canceled()) { return discardCancelled(); }
     if (!passed) {
         for (const std::string& finding : outcome.findings) {
             log("not verified: " + finding);

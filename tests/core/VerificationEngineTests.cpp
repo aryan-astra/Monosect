@@ -37,6 +37,8 @@ public:
     std::string mergedPacketJson;
     std::string mergedPath;
     std::string mergedBytes;
+    std::vector<std::string> mergedFrameLines;
+    std::vector<std::string> inputFrameLines;
     ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
         ++calls;
         ProcessResult result;
@@ -66,6 +68,19 @@ public:
                     result.stdoutText.clear();
                 }
             }
+        } else if (std::find(spec.arguments.begin(), spec.arguments.end(), "framemd5") != spec.arguments.end()) {
+            // Simulate a capped capture. Only the callback receives every frame.
+            result.stdoutText = "#hash: SHA256\n";
+            if (callbacks.onStdoutLine) {
+                callbacks.onStdoutLine("#hash: SHA256");
+                const bool merged = std::find(spec.arguments.begin(), spec.arguments.end(), mergedPath) != spec.arguments.end();
+                for (const auto& line : merged ? mergedFrameLines : inputFrameLines) {
+                    callbacks.onStdoutLine(line);
+                }
+            }
+        } else if (std::find(spec.arguments.begin(), spec.arguments.end(), "null") != spec.arguments.end()) {
+            result.exitCode = checkExitCode;
+            result.canceled = cancel;
         } else if (!mergedPacketJson.empty()) {
             mergedPath = spec.arguments.back();
             std::ofstream(mergedPath, std::ios::binary) << mergedBytes;
@@ -314,6 +329,41 @@ MONOSECT_TEST(merged_packets_must_match_each_input_and_fit_the_file) {
     CHECK(correct && correct.value().verified && correct.value().succeeded);
     CHECK(std::filesystem::exists(output));
     CHECK_EQ(9, probe.stats().packetProbes);
+}
+
+MONOSECT_TEST(deep_merge_check_requires_complete_decoded_frame_hashes_beyond_the_capture_limit) {
+    TemporaryPart part;
+    const auto second = part.directory / "second.mp4";
+    std::ofstream(second).put('y');
+    VerificationRunner runner;
+    runner.containerJson = R"({"format":{"format_name":"mp4","duration":"1"},"streams":[
+        {"index":0,"codec_type":"video","codec_name":"h264","time_base":"1/48000"}]})";
+    runner.mergedPacketJson = R"({"packets":[
+        {"stream_index":0,"pts":0,"duration":48000,"size":1,"pos":0},
+        {"stream_index":0,"pts":48000,"duration":48000,"size":1,"pos":1}]})";
+    runner.mergedBytes = "xy";
+    FFprobeService probe(runner, "ffprobe");
+    MergeRunner merge(probe, runner, "ffmpeg");
+    MergeJobRequest request;
+    request.inputs = {part.file.string(), second.string()};
+    request.outputDirectory = part.directory.string();
+    request.outputFileName = "joined.mp4";
+    request.recordHistory = false;
+    request.verification.decodeCheck = true;
+    const auto headersOnly = merge.run(request, {});
+    CHECK(!headersOnly && headersOnly.error().code == ErrorCode::VerificationFailed);
+    const std::string frame = "0, 0, 0, 1, 384, " + std::string(64, 'a');
+    runner.inputFrameLines = {frame};
+    runner.mergedFrameLines = {frame, frame.substr(0, frame.size() - 1)};
+    const auto malformed = merge.run(request, {});
+    CHECK(!malformed && malformed.error().code == ErrorCode::VerificationFailed);
+    runner.mergedFrameLines.back().push_back('b');
+    const auto changed = merge.run(request, {});
+    CHECK(!changed && changed.error().code == ErrorCode::VerificationFailed);
+    CHECK(!std::filesystem::exists(part.directory / request.outputFileName));
+    runner.mergedFrameLines.back() = "0, 1, 1, 1, 384, " + std::string(64, 'a');
+    const auto correct = merge.run(request, {});
+    CHECK(correct && correct.value().verified);
 }
 
 MONOSECT_TEST(merge_accepts_only_codec_specific_header_insertions_with_original_slices_in_order) {
