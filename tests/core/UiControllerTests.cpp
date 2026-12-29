@@ -782,6 +782,19 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     CHECK_EQ(count + " of " + count + " parts verified", controller.verificationLine().detail);
     CHECK(controller.progressView().partsDone == controller.snapshot().partsDone);
 
+    controller.addMergeInput("pending.mkv");
+    CHECK(!controller.queueVerifiedPartsForMerge());
+    CHECK_EQ(std::string("pending.mkv"), controller.merge().inputs.front());
+    controller.clearMergeInputs();
+    CHECK(controller.queueVerifiedPartsForMerge());
+    CHECK(controller.mergeVisible());
+    CHECK(!controller.merge().planned);
+    CHECK_EQ(controller.snapshot().parts.size(), controller.merge().inputs.size());
+    for (std::size_t i = 0; i < controller.merge().inputs.size(); ++i) {
+        CHECK_EQ(controller.snapshot().parts[i].path, controller.merge().inputs[i]);
+    }
+    CHECK(!controller.queueVerifiedPartsForMerge());
+
     // A part that was not verified must never be reported as verified.
     FakeEngine unverified;
     unverified.runVerifiesEverything = false;
@@ -793,6 +806,7 @@ MONOSECT_TEST(a_finished_job_reports_verified_only_when_every_part_verified) {
     CHECK(waitForTerminal(second));
     second.waitForJob();
     CHECK(!second.snapshot().verified);
+    CHECK(!second.queueVerifiedPartsForMerge());
     CHECK_EQ(std::string("Finished (not verified)"), second.statusLine().headline);
     CHECK_EQ(std::string("Not verified"), second.verificationLine().headline);
     CHECK_EQ(std::string("the size check did not run"), second.verificationLine().detail);

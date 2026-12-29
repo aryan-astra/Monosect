@@ -930,6 +930,21 @@ const JobStatusLine& UiController::verificationLine() const {
 
 
 
+bool UiController::queueVerifiedPartsForMerge() {
+    if (jobRunning() || mergeRunning() || !merge_.inputs.empty() ||
+        !snapshot_.verified || snapshot_.parts.size() < 2) { return false; }
+    std::vector<std::string> inputs;
+    inputs.reserve(snapshot_.parts.size());
+    for (const auto& part : snapshot_.parts) {
+        if (!part.committed || !part.verified || part.path.empty()) { return false; }
+        inputs.push_back(part.path);
+    }
+    merge_.inputs = std::move(inputs);
+    invalidateMergePreview();
+    showMerge();
+    return true;
+}
+
 void UiController::showMerge() {
     if (jobRunning()) { return; }
     merge_.active = true;

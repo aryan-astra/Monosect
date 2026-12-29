@@ -309,6 +309,7 @@ public:
     /// separate sessions on purpose: a merge has no size or duration limit to edit,
     /// so sharing the constraint panel would show controls that cannot mean anything.
     void showMerge();
+    [[nodiscard]] bool queueVerifiedPartsForMerge();
     void hideMerge();
     [[nodiscard]] bool mergeVisible() const noexcept { return merge_.active; }
     [[nodiscard]] const MergeSession& merge() const noexcept { return merge_; }
