@@ -2,11 +2,13 @@
 // intact so Velopack calls the real obsolete and updated hooks.
 #include "core/DependencyPin.hpp"
 #include "core/Utf8Path.hpp"
-#include "updates/Update.hpp"
+#include "updates/UpdateSession.hpp"
 
 #include <windows.h>
 
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <iostream>
 #include <iterator>
 #include <string_view>
@@ -39,20 +41,29 @@ int main(int argc, char** argv) try {
 
     vpkc_app_set_auto_apply_on_startup(false);
     vpkc_app_run(nullptr);
-    monosect::updates::Update update(root, "3.0.0");
+    // Use the same background startup check, progress state and exclusive
+    // handoff as the GUI. The only substitute is a local release source.
     const auto feed = monosect::core::utf8FromPath(work / "feed");
-    if (!update.open(vpkc_new_source_file(feed.c_str()))) {
-        std::cerr << "Could not open the local portable feed.\n";
+    monosect::updates::UpdateSession update(current, "3.0.0", work / "profile",
+        [&feed] { return vpkc_new_source_file(feed.c_str()); });
+    using namespace std::chrono_literals;
+    const auto timeout = std::chrono::steady_clock::now() + 60s;
+    while (update.busy() && std::chrono::steady_clock::now() < timeout) {
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto state = update.snapshot();
+    if (!state.automatic || !update.ready() || state.version != MONOSECT_VERSION_STR) {
+        std::cerr << "Automatic staging failed. " << state.message << '\n';
         return 4;
     }
-    const auto status = update.checkAndDownload();
     const auto package = root / "packages" / ("MonoSect.Desktop-" MONOSECT_VERSION_STR "-win-x64-full.nupkg");
-    if (!update.ready() || sha256HexOfFile(package) != argv[2] ||
+    if (sha256HexOfFile(package) != argv[2] ||
         sha256HexOfFile(root / "Update.exe") != "894a01813469d3d41f268d0b3fccdf8003079ae8a966dcc89a164b13135b86e1" ||
-        !fs::is_regular_file(root / ".portable") || !update.applyOnExit()) {
-        std::cerr << "Failed to stage or schedule the verified update. " << status << '\n';
+        !fs::is_regular_file(root / ".portable") || !update.reserveForExit()) {
+        std::cerr << "Failed to stage or schedule the verified update. " << state.message << '\n';
         return 5;
     }
+    update.finish();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
