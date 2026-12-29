@@ -63,9 +63,9 @@ jobs:
         shell: msys2 {0}
         run: ctest --test-dir build -E monosect-end-to-end --output-on-failure
 
-      - name: Bundle and verify the pinned FFmpeg
+      - name: Verify first-run setup in the Windows GUI
         shell: pwsh
-        run: ./tools/prepare-ffmpeg.ps1 -Destination release
+        run: ./tools/test-first-run.ps1 -BuildDirectory build -Destination ffmpeg -UseSoftwareOpenGl
 
       - name: Run the end-to-end suite
         shell: msys2 {0}
@@ -81,7 +81,7 @@ jobs:
       - name: Package and smoke-test both Windows editions
         shell: pwsh
         run: |
-          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory release -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
+          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
           $version = (Get-Content version.txt -Raw).Trim()
           $zip = [IO.Compression.ZipFile]::OpenRead("release/Monosect-$version-portable.zip")
           try {
@@ -95,7 +95,7 @@ jobs:
 
       - name: Verify Setup, installed payload and offline GUI
         shell: pwsh
-        run: ./tools/test-installer.ps1 -ToolsDirectory release -UseSoftwareOpenGl
+        run: ./tools/test-installer.ps1 -ToolsDirectory ffmpeg -UseSoftwareOpenGl
 
       - name: Collect release files and optionally sign checksums
         id: prepare_assets

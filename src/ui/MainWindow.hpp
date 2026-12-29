@@ -19,9 +19,10 @@
 
 namespace monosect::ui {
 
-/// Opens the window, runs the message/draw loop and returns the process exit
-/// code (0 = the window closed normally).
-/// smokeTest renders the home, Technical, merge and About views offline in a hidden window.
-[[nodiscard]] int runApplicationWindow(std::string appVersion, bool smokeTest = false);
+/// Both test modes render the home, Technical, merge and About views in a hidden
+/// window. Only FirstRunTest allows setup to install missing tools.
+enum class LaunchMode { Interactive, OfflineTest, FirstRunTest };
+
+[[nodiscard]] int runApplicationWindow(std::string appVersion, LaunchMode mode);
 
 } // namespace monosect::ui

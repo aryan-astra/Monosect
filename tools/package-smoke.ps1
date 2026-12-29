@@ -43,7 +43,7 @@ function Copy-ImportedLibraries([string]$RootBinary, [Collections.Generic.List[s
     }
 }
 
-function Invoke-PackageSmokeTest([string]$Stage, [switch]$BundleMediaTools) {
+function Invoke-PackageSmokeTest([string]$Stage, [switch]$BundleMediaTools, [switch]$FirstRun) {
     $Stage = (Resolve-Path -LiteralPath $Stage).Path
     $smokeOutput = Join-Path $Stage 'smoke-stdout.log'
     $smokeError = Join-Path $Stage 'smoke-stderr.log'
@@ -67,7 +67,9 @@ function Invoke-PackageSmokeTest([string]$Stage, [switch]$BundleMediaTools) {
             }
             $env:GALLIUM_DRIVER = 'llvmpipe'
         }
-        foreach ($tool in 'ffmpeg', 'ffprobe') {
+        # First-run testing must start without temporary copies of the media tools.
+        $toolsToStage = if (!$FirstRun) { 'ffmpeg', 'ffprobe' }
+        foreach ($tool in $toolsToStage) {
             $binary = (Get-Item -LiteralPath (Join-Path $ToolsDirectory "$tool.exe")).FullName
             $key = if ($tool -eq 'ffmpeg') { 'MONOSECT_FFMPEG_EXE_SHA256' } else { 'MONOSECT_FFPROBE_EXE_SHA256' }
             if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $pin.$key) {
@@ -89,10 +91,12 @@ function Invoke-PackageSmokeTest([string]$Stage, [switch]$BundleMediaTools) {
         }
 
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-        $process = Start-Process -FilePath (Join-Path $Stage 'Monosect.exe') -ArgumentList '--smoke-test' `
+        $mode = if ($FirstRun) { '--smoke-test-setup' } else { '--smoke-test' }
+        $timeout = if ($FirstRun) { [TimeSpan]::FromMinutes(16) } else { [TimeSpan]::FromSeconds(30) }
+        $process = Start-Process -FilePath (Join-Path $Stage 'Monosect.exe') -ArgumentList $mode `
             -WorkingDirectory $Stage -WindowStyle Hidden -PassThru -RedirectStandardOutput $smokeOutput -RedirectStandardError $smokeError
         try {
-            if (!$process.WaitForExit(30000)) {
+            if (!$process.WaitForExit($timeout)) {
                 $process.Kill($true)
                 $process.WaitForExit()
                 throw "GUI smoke test timed out in $Stage"

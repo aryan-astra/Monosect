@@ -372,7 +372,8 @@ public:
         return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled;
     }
 
-    bool initialize(bool smokeTest = false) {
+    bool initialize(LaunchMode mode) {
+        const bool smokeTest = mode != LaunchMode::Interactive;
         // Before glfwInit: DPI awareness is set once per process and must be in place
         // before a window exists, so it cannot be left to whoever creates one.
         makeDpiAware();
@@ -463,7 +464,7 @@ public:
 #ifdef MONOSECT_VELOPACK
         // Velopack replaces current/ in its entirety. Keep tools, output and
         // history elsewhere, including when Videos is redirected by Windows.
-        if (!smokeTest) {
+        if (mode != LaunchMode::OfflineTest) {
             const auto data = JobStore::defaultStore().path().parent_path();
             toolsDirectory_ = data / "tools";
             PWSTR videos = nullptr;
@@ -475,7 +476,7 @@ public:
             CoTaskMemFree(videos);
             const auto root = executableDirectory_.parent_path();
             std::error_code error;
-            if (executableDirectory_.filename() == "current" &&
+            if (!smokeTest && executableDirectory_.filename() == "current" &&
                 std::filesystem::is_regular_file(executableDirectory_ / "sq.version", error) &&
                 std::filesystem::is_regular_file(root / "Update.exe", error) &&
                 !std::filesystem::exists(root / ".portable", error) && !error) {
@@ -494,7 +495,7 @@ public:
         std::snprintf(durationValueBuffer_, sizeof(durationValueBuffer_), "%s", "00:10:00");
         std::snprintf(databaseBuffer_, sizeof(databaseBuffer_), "%s",
                       utf8FromPath(JobStore::defaultStore().path()).c_str());
-        if (smokeTest) {
+        if (mode == LaunchMode::OfflineTest) {
             // Check the pins compiled into this executable, not only the packaging script's JSON.
             if (!verifyToolFile(toolsDirectory_ / "ffmpeg.exe", pinnedFfmpeg(), false).ok() ||
                 !verifyToolFile(toolsDirectory_ / "ffprobe.exe", pinnedFfprobe(), false).ok()) {
@@ -518,7 +519,7 @@ public:
         bool animate = false;
         while (!glfwWindowShouldClose(window_)) {
             const bool active = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
-            if (first || smokeTest) {
+            if (first || (smokeTest && controller_)) {
                 glfwPollEvents();
             } else {
                 // Bound refresh even when a driver ignores the swap interval.
@@ -567,7 +568,12 @@ public:
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window_);
             if (smokeTest) {
-                if (!controller_ || ImGui::GetDrawData()->TotalVtxCount == 0 || glGetError() != GL_NO_ERROR) {
+                if (!controller_) {
+                    if (bootstrapError_.empty()) { continue; }
+                    std::fprintf(stderr, "FFmpeg setup failed: %s\n", bootstrapError_.c_str());
+                    return 1;
+                }
+                if (ImGui::GetDrawData()->TotalVtxCount == 0 || glGetError() != GL_NO_ERROR) {
                     std::fprintf(stderr, "Failed to render MonoSect smoke test frame %d.\n", ImGui::GetFrameCount());
                     return 1;
                 }
@@ -2456,15 +2462,15 @@ private:
     std::vector<float> gpuHistory_;
 };
 
-int runApplicationWindow(std::string appVersion, bool smokeTest) {
+int runApplicationWindow(std::string appVersion, LaunchMode mode) {
     MainWindow window(appVersion.empty() ? std::string(MONOSECT_VERSION_STR) : std::move(appVersion));
-    if (!window.initialize(smokeTest)) {
-        if (!smokeTest) {
+    if (!window.initialize(mode)) {
+        if (mode == LaunchMode::Interactive) {
             MessageBoxW(nullptr, L"MonoSect could not open its window.", L"MonoSect", MB_ICONERROR | MB_OK);
         }
         return 1;
     }
-    return window.run(smokeTest);
+    return window.run(mode != LaunchMode::Interactive);
 }
 
 } // namespace monosect::ui

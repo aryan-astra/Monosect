@@ -26,10 +26,11 @@ namespace {
 /// termination" box and offers to report the fault to Microsoft - the least
 /// useful thing that can happen to a user in the middle of a job.  A product
 /// that promises never to lose or corrupt a file must not die that way.
-int runWithReporting(const std::string& version, bool smokeTest) {
+int runWithReporting(const std::string& version, monosect::ui::LaunchMode mode) {
+    const bool smokeTest = mode != monosect::ui::LaunchMode::Interactive;
     int result = 1;
     try {
-        result = monosect::ui::runApplicationWindow(version, smokeTest);
+        result = monosect::ui::runApplicationWindow(version, mode);
     } catch (const std::exception& failure) {
         if (smokeTest) {
             return 1;
@@ -72,14 +73,17 @@ int main(int argc, char** argv) {
     const std::string version;
 #endif
     const auto arguments = monosect::core::utf8CommandLineArguments(argc, argv);
-    const bool smokeTest = arguments.size() == 2 && arguments[1] == "--smoke-test";
+    using monosect::ui::LaunchMode;
+    auto mode = LaunchMode::Interactive;
+    if (arguments.size() == 2 && arguments[1] == "--smoke-test") { mode = LaunchMode::OfflineTest; }
+    if (arguments.size() == 2 && arguments[1] == "--smoke-test-setup") { mode = LaunchMode::FirstRunTest; }
 #ifdef MONOSECT_VELOPACK
-    if (!smokeTest) {
+    if (mode == LaunchMode::Interactive) {
         // Handle setup and update callbacks before starting GLFW. Only our
         // verified staged package may be applied, never an unchecked cache.
         vpkc_app_set_auto_apply_on_startup(false);
         vpkc_app_run(nullptr);
     }
 #endif
-    return runWithReporting(version, smokeTest);
+    return runWithReporting(version, mode);
 }
