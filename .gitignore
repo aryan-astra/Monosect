@@ -5,6 +5,7 @@ third_party/
 imgui.ini
 monosect.settings
 release/
+/ffmpeg/
 *.exe
 *.zip
 *.log
@@ -27,4 +28,5 @@ repomix-output.xml
 # their contents.
 docs/RESEARCH.md
 docs/LIMITATIONS.md
+/docs/local/
 MONOSECT_LOCAL_AUDIT.md
