@@ -8,8 +8,8 @@
 namespace vsm {
 
 // Ensures ffmpeg.exe and ffprobe.exe are verified in the supplied tools folder.
-// If missing, downloads the pinned FFmpeg essentials archive
-// and extracts the binaries. Returns true on success.
+// Installs missing or invalid tools from the pinned archive, or directly
+// from the executable in local offline builds. Returns true on success.
 //
 // The `onStatus` callback is invoked with progress messages suitable for UI display.
 [[nodiscard]] bool ensureFFmpeg(

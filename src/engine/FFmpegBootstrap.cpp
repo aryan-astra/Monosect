@@ -6,7 +6,11 @@
 #include "engine/ProcessRunners.hpp"
 
 #include <windows.h>
+#ifdef MONOSECT_OFFLINE
+#include "engine/win/EmbeddedFile.hpp"
+#else
 #include <winhttp.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -16,12 +20,30 @@
 #include <string>
 #include <vector>
 
-// winhttp.lib is linked via CMakeLists.txt
-
 namespace vsm {
 
 namespace {
 
+// Each launch owns its staging area. Failed setup never removes other files.
+struct StagingDirectory {
+    std::filesystem::path path;
+
+    ~StagingDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+#ifdef MONOSECT_OFFLINE
+bool stageEmbeddedFile(const std::filesystem::path& destination) {
+    const auto bytes = embeddedFile(destination.filename() == L"ffmpeg.exe" ? L"FFMPEG_BIN" : L"FFPROBE_BIN");
+    if (bytes.empty()) { return false; }
+    std::ofstream out(destination, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return out.good();
+}
+#else
 // Splits the pinned https:// URL into the host and the path the downloader
 // takes.  The URL is a compile-time constant so a malformed one is a build
 // error in the release process, not something a user can influence.
@@ -185,17 +207,6 @@ bool downloadFile(const std::string& url, const std::filesystem::path& outputPat
     return false;
 }
 
-// Only clean a directory we just created. A concurrent launch has its own
-// archive and staging area, and a failed install never deletes existing tools.
-struct StagingDirectory {
-    std::filesystem::path path;
-
-    ~StagingDirectory() {
-        std::error_code ignored;
-        std::filesystem::remove_all(path, ignored);
-    }
-};
-
 bool extractFFmpegFromZip(const std::filesystem::path& staging, std::string& failureReason,
                           std::stop_token stop) {
     wchar_t systemDirectory[MAX_PATH]{};
@@ -257,6 +268,7 @@ bool extractFFmpegFromZip(const std::filesystem::path& staging, std::string& fai
     return true;
 }
 
+#endif
 } // namespace
 
 bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
@@ -287,7 +299,7 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
         bool ready = false;
     };
     std::array tools{Tool{monosect::core::pinnedFfmpeg()}, Tool{monosect::core::pinnedFfprobe()}};
-    bool needsDownload = false;
+    bool needsSetup = false;
     for (auto& tool : tools) {
         if (stop.stop_requested()) {
             return false;
@@ -306,12 +318,12 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
                    std::to_string(error.value()) + ").");
             return false;
         }
-        needsDownload |= !tool.ready;
+        needsSetup |= !tool.ready;
     }
     if (stop.stop_requested()) {
         return false;
     }
-    if (!needsDownload) {
+    if (!needsSetup) {
         report("FFmpeg and FFprobe are ready.");
         return true;
     }
@@ -319,11 +331,21 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
     const auto archivePin = monosect::core::pinnedArchive();
     const auto stagingPath = toolsDirectory / (".ffmpeg-" + monosect::core::makeJobId());
     if (!std::filesystem::create_directory(stagingPath, error)) {
-        report("Cannot prepare the FFmpeg download. Check write access to the tools folder (error " +
+        report("Cannot prepare FFmpeg. Check write access to the tools folder (error " +
                std::to_string(error.value()) + ").");
         return false;
     }
     const StagingDirectory staging{stagingPath};
+#ifdef MONOSECT_OFFLINE
+    report("Preparing the included FFmpeg and FFprobe files...");
+    for (const auto& [pin, ready] : tools) {
+        if (stop.stop_requested()) { return false; }
+        if (!ready && !stageEmbeddedFile(staging.path / pin.name)) {
+            report("Could not unpack " + pin.name + ". Check free disk space and folder permissions.");
+            return false;
+        }
+    }
+#else
     const auto zipPath = staging.path / "ffmpeg.zip";
     report("Downloading the pinned FFmpeg build: " + archivePin.version);
     if (stop.stop_requested()) {
@@ -354,9 +376,11 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
         report(extractionFailure);
         return false;
     }
+#endif
 
-    // Check the entire pair before modifying either destination.
+    // Check every replacement before modifying either destination.
     for (const auto& tool : tools) {
+        if (tool.ready) { continue; }
         if (stop.stop_requested()) {
             return false;
         }

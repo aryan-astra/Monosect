@@ -4,6 +4,12 @@
 #include <gdiplus.h>
 #include <GLFW/glfw3.h>
 
+#ifdef MONOSECT_OFFLINE
+#include "engine/win/EmbeddedFile.hpp"
+#include <shlwapi.h>
+#include <memory>
+#endif
+
 #include <cstddef>
 #include <vector>
 
@@ -36,8 +42,17 @@ GdiPlusScope& gdiPlus() {
 bool loadBitmap32(const std::filesystem::path& path, ImageRgba& outImage) {
     gdiPlus();
 
-    const auto wide = path.wstring();
-    Gdiplus::Bitmap bitmap(wide.c_str());
+#ifdef MONOSECT_OFFLINE
+    const auto image = embeddedFile(path.filename() == L"Monosect-icon-square.png" ? L"SQUARE_ICON" : L"FULL_LOGO");
+    if (image.empty()) { return false; }
+    const auto release = [](IStream* stream) { stream->Release(); };
+    const std::unique_ptr<IStream, decltype(release)> stream(
+        SHCreateMemStream(image.data(), static_cast<UINT>(image.size())), release);
+    if (!stream) { return false; }
+    Gdiplus::Bitmap bitmap(stream.get());
+#else
+    Gdiplus::Bitmap bitmap(path.c_str());
+#endif
     if (bitmap.GetLastStatus() != Gdiplus::Ok) {
         return false;
     }

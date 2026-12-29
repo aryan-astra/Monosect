@@ -461,9 +461,9 @@ public:
         if (smokeTest && !branded) { return false; }
         toolsDirectory_ = executableDirectory_;
         auto output = executableDirectory_ / "output";
-#ifdef MONOSECT_VELOPACK
-        // Velopack replaces current/ in its entirety. Keep tools, output and
-        // history elsewhere, including when Videos is redirected by Windows.
+#if defined(MONOSECT_VELOPACK) || defined(MONOSECT_OFFLINE)
+        // Installed and standalone copies share the verified per-user tools.
+        // Keep outputs outside the app folder, even when Videos is redirected.
         if (mode != LaunchMode::OfflineTest) {
             const auto data = JobStore::defaultStore().path().parent_path();
             toolsDirectory_ = data / "tools";
@@ -474,6 +474,7 @@ public:
                 output = data / "output";
             }
             CoTaskMemFree(videos);
+#ifdef MONOSECT_VELOPACK
             const auto root = executableDirectory_.parent_path();
             std::error_code error;
             if (!smokeTest && executableDirectory_.filename() == "current" &&
@@ -487,6 +488,7 @@ public:
                     return true;
                 }
             }
+#endif
         }
 #endif
         std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", utf8FromPath(output).c_str());
@@ -1017,7 +1019,7 @@ private:
         ImGui::SeparatorText("First run");
         if (bootstrapRunning_) {
             ImGui::TextWrapped("%s", bootstrapStatus_.empty() ? "Checking for FFmpeg and FFprobe..." : bootstrapStatus_.c_str());
-            motion_.busy("Downloading when needed");
+            motion_.busy("Preparing media tools");
         } else if (!bootstrapError_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
             ImGui::TextWrapped("%s", bootstrapError_.c_str());
@@ -1052,7 +1054,11 @@ private:
                 }
             }
         }
-        ImGui::TextWrapped("Media stays on your computer. The first run downloads FFmpeg if needed; its SHA-256 is checked before use.");
+#ifdef MONOSECT_OFFLINE
+        ImGui::TextWrapped("FFmpeg and FFprobe are included. Setup works offline.");
+#else
+        ImGui::TextWrapped("Media stays on your computer. MonoSect downloads missing tools and checks them before use.");
+#endif
         return;
     }
 
@@ -2315,6 +2321,8 @@ private:
             } else {
                 ImGui::TextWrapped("Use the Windows installer to enable automatic updates.");
             }
+#elif defined(MONOSECT_OFFLINE)
+            ImGui::TextWrapped("Offline edition. FFmpeg and FFprobe are included. Updates are manual.");
 #else
             ImGui::TextWrapped("Portable edition. Download a new ZIP from GitHub to update, or use Setup for automatic updates.");
 #endif

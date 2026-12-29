@@ -1,0 +1,5 @@
+// Only the explicitly requested local offline target embeds these files.
+FFMPEG_BIN RCDATA "@MONOSECT_OFFLINE_TOOLS@/ffmpeg.exe"
+FFPROBE_BIN RCDATA "@MONOSECT_OFFLINE_TOOLS@/ffprobe.exe"
+SQUARE_ICON RCDATA "@CMAKE_SOURCE_DIR@/Monosect-icon-square.png"
+FULL_LOGO RCDATA "@CMAKE_SOURCE_DIR@/Monosect-full-logo.png"
