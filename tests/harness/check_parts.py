@@ -68,15 +68,21 @@ def packets_of(path: str) -> dict[int, list[dict]]:
     data = json.loads(
         run(
             [
-                FFPROBE, "-v", "error", "-show_packets",
+                FFPROBE, "-v", "error", "-show_packets", "-show_data_hash", "sha256",
                 "-show_entries",
-                "packet=stream_index,pts,pts_time,dts,dts_time,duration,duration_time,size,pos,flags",
+                "format=format_name:packet=stream_index,pts_time,size,pos,flags,data_hash",
                 "-of", "json", path,
             ]
         )
     )
+    # A Matroska packet's file position can point to a block header shared
+    # by several packets. Compare demuxed payload hashes for every container.
+    # Only MP4 needs raw sample offsets to inspect extra NALs at a junction.
+    mp4 = "mp4" in data["format"]["format_name"].split(",")
     per_stream: dict[int, list[dict]] = {}
     for packet in data.get("packets", []):
+        if not mp4:
+            packet.pop("pos", None)
         per_stream.setdefault(int(packet["stream_index"]), []).append(packet)
     return per_stream
 
@@ -232,7 +238,6 @@ def command_part(source: str, part: str, start: str, end: str) -> int:
         # Locate the part's packet run inside the source's packet run.  Matching on
         # the bytes rather than on timestamps is what makes this check
         # independent of MonoSect's own idea of where the boundary was.
-        offsets = [int(p["pos"]) for p in stream_packets if p.get("pos") is not None]
         matches: list[int] = []
         found = False
         for start_offset in range(0, max(0, len(stream_packets) - len(got) + 1)):
@@ -245,10 +250,7 @@ def command_part(source: str, part: str, start: str, end: str) -> int:
                 if expected.get("flags") != actual.get("flags"):
                     identical = False
                     break
-                if expected.get("pos") is None or actual.get("pos") is None:
-                    continue
-                if read_bytes(source, expected["pos"], expected["size"]) != \
-                        read_bytes(part, actual["pos"], actual["size"]):
+                if expected["data_hash"] != actual["data_hash"]:
                     identical = False
                     break
             if identical:
@@ -316,9 +318,9 @@ def command_merged(merged: str, inputs: list[str]) -> int:
     size = os.path.getsize(merged)
     print(f"  merged file: {size} bytes, {len(merged_info)} stream(s)")
 
-    for index in sorted(merged_packets):
+    for index in sorted(set(merged_packets).union(*input_packets)):
         expected_total = sum(len(per.get(index, [])) for per in input_packets)
-        got = merged_packets[index]
+        got = merged_packets.get(index, [])
         codec = merged_info.get(index, {}).get("codec_name", "?")
         if len(got) != expected_total:
             print(f"  stream {index} ({codec}): packet count {len(got)} != sum of inputs {expected_total}")
@@ -339,7 +341,8 @@ def command_merged(merged: str, inputs: list[str]) -> int:
                 position += 1
                 if expected["size"] != actual["size"]:
                     first_of_input = offset == 0
-                    if first_of_input and expected.get("pos") is not None and actual.get("pos") is not None:
+                    if (first_of_input and codec in ("h264", "hevc") and int(actual["size"]) > int(expected["size"])
+                            and expected.get("pos") is not None and actual.get("pos") is not None):
                         expected_bytes = read_bytes(inputs[number], expected["pos"], expected["size"])
                         actual_bytes = read_bytes(merged, actual["pos"], actual["size"])
                         if differs_only_by_parameter_sets(actual_bytes, expected_bytes):
@@ -348,10 +351,7 @@ def command_merged(merged: str, inputs: list[str]) -> int:
                             continue
                     mismatches += 1
                     continue
-                if expected.get("pos") is None or actual.get("pos") is None:
-                    continue
-                if read_bytes(inputs[number], expected["pos"], expected["size"]) != \
-                        read_bytes(merged, actual["pos"], actual["size"]):
+                if expected["data_hash"] != actual["data_hash"]:
                     mismatches += 1
         print(f"  stream {index} ({codec}): {len(got)} packet(s) (sum of inputs {expected_total}), "
               f"byte mismatches={mismatches}, junction packets with in-band parameter sets={junction_packets} "
