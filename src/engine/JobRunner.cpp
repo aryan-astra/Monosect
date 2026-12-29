@@ -5,9 +5,11 @@
 #include "engine/JobStore.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <span>
 #include <system_error>
 #include <thread>
 
@@ -17,6 +19,128 @@ namespace {
 constexpr double kProgressThrottleSeconds = 0.15;
 constexpr double kClosenessThreshold = 0.02;        // 2 % of the limit
 constexpr ByteCount kClosenessThresholdBytes = 1 * kMiB;
+
+// FFmpeg stops the entire output when *either* -frames limit is reached.
+// A time-bounded copy can replace the separate trims only when both decode
+// timelines are continuous and coincide with their presentation timelines.
+bool canCopyMp4Together(const ProbeSnapshot& source, const SplitPlan& plan, const JobRequest& request,
+                        const CancelCheck& shouldCancel) {
+    const auto& model = source.container;
+    if (plan.outputExtension != "mp4" || model.streams.size() != 2 || model.frameRate.variable ||
+        !model.startTime.isValid() || !model.startTime.isZero() ||
+        (plan.constraint.preservation != PreservationMode::KeyframeAligned &&
+         plan.constraint.preservation != PreservationMode::StreamCopy) ||
+        !request.verification.checkStreamSignatures || !request.verification.requireKeyframeStart ||
+        !request.verification.enforceSizeLimit || !request.verification.enforceDurationLimit) {
+        return false;
+    }
+    const auto& video = model.streams[0];
+    const auto& audio = model.streams[1];
+    if (video.index != 0 || !video.isVideo() || video.codecName != "h264" || video.hasBFrames != 0 ||
+        video.attachedPicture.value_or(0) || audio.index != 1 || !audio.isAudio() || audio.codecName != "aac" ||
+        !audio.sampleRate || *audio.sampleRate <= 0 || audio.timebase != Rational{1, *audio.sampleRate}) {
+        return false;
+    }
+    Rational end;
+    for (const auto& stream : model.streams) {
+        const auto* track = source.packets.track(stream.index);
+        if (!track || track->empty() || !stream.timebaseKnown || stream.timebase.numerator != 1 ||
+            stream.startPts != 0 || track->hasReordering() || track->untimedPacketCount() != 0) {
+            return false;
+        }
+        const auto& packets = track->packets();
+        Rational next{0};
+        for (std::size_t i = 0; i < packets.size(); ++i) {
+            if (i % 16384 == 0 && shouldCancel && shouldCancel()) { return false; }
+            const auto& packet = packets[i];
+            if (!packet.hasPts || !packet.hasDts || !packet.hasDuration || packet.durationTicks <= 0 ||
+                packet.sizeBytes <= 0 || !packet.endSeconds.isValid() || packet.endSeconds <= packet.presentationSeconds ||
+                (packet.flags & static_cast<std::uint8_t>(PacketFlag::Corrupt))) {
+                return false;
+            }
+            // Like the exact trims, omit a single AAC priming packet flagged
+            // for discard immediately before zero. Never drop timed media.
+            if (stream.isAudio() && i == 0 && packet.isDiscard() && packet.durationTicks == 1024 &&
+                packet.endSeconds.isZero()) {
+                continue;
+            }
+            if (packet.isDiscard() || packet.presentationSeconds != next ||
+                (stream.isVideo() && packet.durationTicks != packets.front().durationTicks) ||
+                (stream.isAudio() && (packet.durationTicks > 1024 ||
+                                      (i + 1 < packets.size() && packet.durationTicks != 1024)))) {
+                return false;
+            }
+            next = packet.endSeconds;
+        }
+        if (!next.isPositive() || (stream.isAudio() && end != next)) { return false; }
+        end = next;
+    }
+    return true;
+}
+
+// The observer runs on the probe reader thread. These spans point into the
+// immutable source index and are checked only after verifyPart has joined it.
+struct Mp4CopyCheck {
+    struct Track {
+        std::span<const PacketRecord> remaining;
+        Rational timebase;
+        std::int64_t origin = 0;
+    };
+    std::array<Track, 2> tracks;
+    bool matched = true;
+
+    bool prepare(const PacketIndex& source, const SegmentPlan& part) {
+        if (!part.isCopy() || part.copiedStreamIndexes.size() != 2 || part.copiedStreamIndexes[0] != 0 ||
+            part.copiedStreamIndexes[1] != 1 || !part.reencodedStreamIndexes.empty() ||
+            !part.startSeconds.isValid() || !part.endSeconds.isValid() ||
+            part.startSeconds < Rational{0} || part.endSeconds <= part.startSeconds ||
+            1000000 % part.startSeconds.denominator || 1000000 % part.endSeconds.denominator) {
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto* track = source.track(i);
+            const auto start = divideRational(part.startSeconds, track->timebase());
+            const auto end = divideRational(part.endSeconds, track->timebase());
+            if (!start || !end || start.value().denominator != 1 || end.value().denominator != 1) {
+                return false;
+            }
+            const auto& packets = track->packets();
+            const auto first = std::ranges::lower_bound(packets, start.value().numerator, {}, &PacketRecord::ptsTicks);
+            const auto last = std::ranges::lower_bound(packets, end.value().numerator, {}, &PacketRecord::ptsTicks);
+            if (first == last || (i == 0 && (!first->isKeyframe() || first->presentationSeconds != part.startSeconds ||
+                                             (last - 1)->endSeconds != part.endSeconds ||
+                                             (last != packets.end() && !last->isKeyframe())))) {
+                return false;
+            }
+            tracks[i] = {std::span(first, last), track->timebase(), start.value().numerator};
+        }
+        return true;
+    }
+
+    void observe(const PacketRecord& packet) {
+        if (!matched || packet.streamIndex < 0 || packet.streamIndex > 1) {
+            matched = false;
+            return;
+        }
+        auto& track = tracks[packet.streamIndex];
+        if (track.remaining.empty()) {
+            matched = false;
+            return;
+        }
+        const auto& expected = track.remaining.front();
+        matched = packet.hasPts && packet.hasDts && packet.hasDuration && packet.ptsTicks == packet.dtsTicks &&
+                  packet.ptsTicks == expected.ptsTicks - track.origin && packet.durationTicks == expected.durationTicks &&
+                  packet.flags == expected.flags && packet.sizeBytes == expected.sizeBytes;
+        track.remaining = track.remaining.subspan(1);
+    }
+
+    bool complete(const SegmentMeasurement& measured) const {
+        return matched && measured.signatures.size() == 2 &&
+               tracks[0].remaining.empty() && tracks[1].remaining.empty() &&
+               measured.signatures[0].timebase == tracks[0].timebase &&
+               measured.signatures[1].timebase == tracks[1].timebase;
+    }
+};
 
 // Copy renders have no size until verification. Use the same measurement for
 // retry selection, overhead calibration and the outcome shown to the user.
@@ -659,9 +783,9 @@ Result<JobRunner::RenderResult> JobRunner::renderSmartCut(const SplitPlan& plan,
     return renderResult;
 }
 
-Result<JobRunner::RenderResult> JobRunner::renderReencode(const SplitPlan& plan, const SegmentPlan& segment,
-                                                          const std::filesystem::path& temporaryPath,
-                                                          const JobRequest& request, const JobEvents& events) {
+Result<JobRunner::RenderResult> JobRunner::renderSinglePass(const SplitPlan& plan, const SegmentPlan& segment,
+                                                            const std::filesystem::path& temporaryPath,
+                                                            const JobRequest& request, const JobEvents& events) {
     SegmentRenderRequest render;
     render.input = plan.sourcePath;
     render.output = temporaryPath.string();
@@ -671,8 +795,13 @@ Result<JobRunner::RenderResult> JobRunner::renderReencode(const SplitPlan& plan,
     render.containerFormat = containerNameForExtension(plan.outputExtension);
     render.threads = request.ffmpegThreads;
     render.lowPriority = request.lowPriority;
-    render.startIsKeyframe = false;
-    describeSourceVideo(&render);
+    render.startIsKeyframe = segment.isCopy();
+    if (segment.isCopy()) {
+        render.discardAudioPreroll = true;
+        render.movieTimescale = *source_.container.streams[1].sampleRate;
+    } else {
+        describeSourceVideo(&render);
+    }
     for (std::size_t i = 0; i < segment.reencodedStreamIndexes.size(); ++i) {
         SegmentRenderRequest::ReencodedStream stream;
         stream.index = segment.reencodedStreamIndexes[i];
@@ -729,7 +858,7 @@ Result<JobRunner::RenderResult> JobRunner::renderPart(const SplitPlan& plan, con
         case SegmentMethod::SmartCut:
             return renderSmartCut(plan, segment, temporaryPath, request, events);
         case SegmentMethod::ReEncode:
-            return renderReencode(plan, segment, temporaryPath, request, events);
+            return renderSinglePass(plan, segment, temporaryPath, request, events);
     }
     return Error{ErrorCode::Internal, "The plan contains an unknown part method.", ""};
 }
@@ -934,6 +1063,7 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
             std::chrono::duration<double>(std::chrono::steady_clock::now() - executionStart).count();
     };
 
+    bool allowCombinedCopy = canCopyMp4Together(source_, plan, request, events.shouldCancel);
     for (std::size_t index = 0; index < plan.segments.size(); ++index) {
         // Pause takes effect between parts; the part that is being written is
         // always finished so that no partial file is ever produced.
@@ -992,7 +1122,23 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
             // and cannot be published" after throwing away a good 36 MiB part it had
             // already written and verified, and published nothing.
             std::filesystem::path verifiedPath = temporaryPath;
-            auto rendered = renderPart(plan, segment, temporaryPath, request, events);
+            Mp4CopyCheck packetCheck;
+            const bool combined = allowCombinedCopy && packetCheck.prepare(source_.packets, segment);
+            auto rendered = combined ? renderSinglePass(plan, segment, temporaryPath, request, events)
+                                     : renderPart(plan, segment, temporaryPath, request, events);
+            // Retry the same boundary once using the independent trims. The
+            // optional route must not consume a size correction attempt.
+            const auto retrySeparately = [&] {
+                committer.discard(temporaryPath);
+                allowCombinedCopy = false;
+                --attempt;
+                log("the combined MP4 copy could not be verified; retrying with separate stream trims");
+                setState(JobState::Executing, "Writing part " + std::to_string(segment.index) + " again");
+            };
+            if (combined && !rendered && rendered.error().code == ErrorCode::ProcessFailed && !canceled()) {
+                retrySeparately();
+                continue;
+            }
             if (!rendered.has_value()) {
                 committer.discard(temporaryPath);
                 if (rendered.error().code == ErrorCode::ProcessCanceled) {
@@ -1017,9 +1163,29 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
             setState(JobState::Verifying, "Verifying part " + std::to_string(segment.index));
             const auto verificationStart = std::chrono::steady_clock::now();
             const std::size_t measurementsBefore = measurements.size();
-            auto verification = verifier.verifyPart(plan, segment, temporaryPath, &measurements, events.shouldCancel);
+            PacketObserver onPacket;
+            if (combined) {
+                onPacket = [&packetCheck](const PacketRecord& packet) { packetCheck.observe(packet); };
+            }
+            auto verification = verifier.verifyPart(plan, segment, temporaryPath, &measurements, events.shouldCancel,
+                                                    onPacket);
             outcome.verificationSeconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - verificationStart).count();
+            if (combined && canceled()) {
+                verification = Error{ErrorCode::ProcessCanceled, "Verification was cancelled."};
+            } else if (combined) {
+                const bool mismatch = verification
+                    ? !verification.value().passed || measurements.size() != measurementsBefore + 1 ||
+                      !packetCheck.complete(measurements.back())
+                    : verification.error().code == ErrorCode::VerificationFailed ||
+                      verification.error().code == ErrorCode::DecodeFailed ||
+                      verification.error().code == ErrorCode::ProbeFailed;
+                if (mismatch) {
+                    measurements.resize(measurementsBefore);
+                    retrySeparately();
+                    continue;
+                }
+            }
             if (!verification.has_value()) {
                 committer.discard(temporaryPath);
                 cleanUpWorkingFolder(request);

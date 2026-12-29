@@ -276,6 +276,12 @@ std::vector<std::string> renderSegmentArgs(const SegmentRenderRequest& request) 
         arguments.push_back("-avoid_negative_ts");
         arguments.push_back("make_zero");
     }
+    if (request.movieTimescale > 0) {
+        // The default 1000 Hz MP4 edit list rounds an AAC stream's initial
+        // offset down to milliseconds. Keep the offset exact to one sample.
+        arguments.push_back("-movie_timescale");
+        arguments.push_back(numberText(request.movieTimescale));
+    }
     if (!request.containerFormat.empty()) {
         arguments.push_back("-f");
         arguments.push_back(request.containerFormat);

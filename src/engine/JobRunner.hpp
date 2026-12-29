@@ -173,9 +173,10 @@ private:
     [[nodiscard]] Result<RenderResult> renderSmartCut(const SplitPlan& plan, const SegmentPlan& segment,
                                                       const std::filesystem::path& temporaryPath,
                                                       const JobRequest& request, const JobEvents& events);
-    [[nodiscard]] Result<RenderResult> renderReencode(const SplitPlan& plan, const SegmentPlan& segment,
-                                                      const std::filesystem::path& temporaryPath,
-                                                      const JobRequest& request, const JobEvents& events);
+    /// Full re-encode or a guarded, time-bounded MP4 stream copy.
+    [[nodiscard]] Result<RenderResult> renderSinglePass(const SplitPlan& plan, const SegmentPlan& segment,
+                                                       const std::filesystem::path& temporaryPath,
+                                                       const JobRequest& request, const JobEvents& events);
 
     [[nodiscard]] Error interpretFfmpegFailure(const ProcessResult& result, const std::filesystem::path& output,
                                                const std::string& commandLine) const;
