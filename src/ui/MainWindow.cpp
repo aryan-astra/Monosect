@@ -87,7 +87,13 @@ void helpMarker(const HelpTopic* topic, const std::function<void(HelpTopicId)>& 
         return;
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("(?)");
+    ImGui::PushID(static_cast<int>(topic->id));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ImGui::GetFontSize());
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+    const float diameter = ImGui::GetFontSize() * 1.13f;
+    const bool clicked = ImGui::Button("?", {diameter, diameter});
+    ImGui::PopStyleVar(2);
+    ImGui::PopID();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
         ImGui::BeginTooltip();
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
@@ -98,7 +104,7 @@ void helpMarker(const HelpTopic* topic, const std::function<void(HelpTopicId)>& 
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
-    if (ImGui::IsItemClicked() && open) {
+    if (clicked && open) {
         open(topic->id);
     }
 }
@@ -418,7 +424,7 @@ public:
             }
             CoTaskMemFree(videos);
 #ifdef MONOSECT_VELOPACK
-            if (!smokeTest && updates::UpdateSession::managed(executableDirectory_)) {
+            if (!smokeTest && updates::UpdateSession::recognized(executableDirectory_)) {
                 updates_ = std::make_unique<updates::UpdateSession>(executableDirectory_, version_, data);
                 if (updates_->applyingElsewhere()) {
                     // Another copy has already handed off to Update.exe.
@@ -1160,146 +1166,203 @@ private:
         return;
     }
 
-    void drawSourcePanel() {
-        ImGui::SeparatorText("Source");
-        ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
-        if (motion_.button("Add files...")) {
-            chooseFiles();
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!controller_->selected());
-        if (motion_.button("Remove")) {
-            controller_->removeSource(controller_->selectedId());
-        }
-        ImGui::SameLine();
-        if (motion_.button("Read")) {
-            controller_->probeSelectedAsync();
-        }
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::SetTooltip("Probe the container and index every packet. Nothing is written.");
-        }
+    void heading(const char* title) const {
+        ImGui::PushFont(appearance_.heading);
+        ImGui::TextWrapped("%s", title);
+        ImGui::PopFont();
+    }
 
-        if (ImGui::BeginTable("##queue", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-            ImGui::TableSetupColumn("##selected", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
-            ImGui::TableSetupColumn("source", ImGuiTableColumnFlags_WidthStretch);
-            for (const QueueItem& item : controller_->queue()) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                const bool isSelected = item.id == controller_->selectedId();
-                if (ImGui::RadioButton((std::string("##sel") + std::to_string(item.id)).c_str(), isSelected)) {
-                    controller_->select(item.id);
-                }
-                ImGui::TableSetColumnIndex(1);
-                ImGui::PushID(item.id);
-                if (ImGui::Selectable(item.displayName.c_str(), isSelected)) {
-                    controller_->select(item.id);
-                }
-                ImGui::PopID();
-                if (!item.problem.empty()) {
-                    ImGui::TextWrapped("%s", item.problem.c_str());
-                } else {
-                    ImGui::TextDisabled("  %s", item.status.c_str());
+    void section(const char* title) const {
+        ImGui::PushFont(appearance_.strong);
+        ImGui::SeparatorText(title);
+        ImGui::PopFont();
+    }
+
+    static void hint(const char* text) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", text);
+        ImGui::PopStyleColor();
+    }
+
+    static void tooltip(const std::string& text) {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) { return; }
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(30 * ImGui::GetFontSize());
+        ImGui::TextUnformatted(text.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+
+    void drawSourcePanel() {
+        const auto& queue = controller_->queue();
+        const float font = ImGui::GetFontSize();
+        ImGui::BeginDisabled(!idle());
+        ImGui::PushFont(appearance_.strong);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Source%s", queue.size() > 1 ? "s" : "");
+        ImGui::PopFont();
+        const float square = ImGui::GetFrameHeight();
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        ImGui::SameLine(right - 5.4f * font);
+        if (iconButton(motion_, "##add-source", "Add", Symbol::Plus, {5.4f * font, square}, false,
+                       "Add files   Ctrl+O")) { chooseFiles(); }
+
+        if (queue.size() > 1) {
+            const float row = font * 1.75f;
+            const auto height = std::min<std::size_t>(queue.size(), 4) * row + 4;
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+            ImGui::BeginChild("##queue", {0, height});
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(queue.size()), row);
+            int selected = 0;
+            const int active = controller_->selectedId();
+            if (queueFocus_ != active) {
+                const auto it = std::ranges::lower_bound(queue, active, {}, &QueueItem::id);
+                if (it != queue.end()) { clipper.IncludeItemByIndex(static_cast<int>(it - queue.begin())); }
+            }
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const QueueItem& item = queue[static_cast<std::size_t>(i)];
+                    ImGui::PushID(item.id);
+                    const auto p = ImGui::GetCursorScreenPos();
+                    if (ImGui::Selectable("##file", item.id == active, 0, {0, row})) { selected = item.id; }
+                    ImGui::GetWindowDrawList()->AddText({p.x + font * 0.4f, p.y + (row - font) * 0.5f},
+                        ImGui::GetColorU32(item.id == active ? ImGuiCol_Text : ImGuiCol_TextDisabled),
+                        item.displayName.c_str());
+                    tooltip(item.path);
+                    if (item.id == active && queueFocus_ != active) { ImGui::SetScrollHereY(0.5f); }
+                    ImGui::PopID();
                 }
             }
-            ImGui::EndTable();
+            queueFocus_ = active;
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            if (selected && selected != active) {
+                controller_->select(selected);
+                controller_->probeSelectedAsync();
+            }
+        } else if (const auto* item = controller_->selected()) {
+            ImGui::TextWrapped("%s", item->displayName.c_str());
+            tooltip(item->path);
+        }
+        const auto* source = controller_->selected();
+        if (source) {
+            if (source->probed) {
+                const auto info = formatBytesShort(source->sizeBytes) + "   ·   " +
+                    (source->duration.isPositive() ? formatDuration(source->duration) : "Unknown duration") +
+                    "   ·   " + std::to_string(source->streamCount) + (source->streamCount == 1 ? " track" : " tracks");
+                hint(info.c_str());
+            } else if (!source->problem.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
+                ImGui::TextWrapped("%s", source->problem.c_str());
+                ImGui::PopStyleColor();
+            }
+            const float width = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2);
+            if (motion_.button(source->probed ? "Read again" : "Read", {width, 0})) {
+                controller_->probeSelectedAsync();
+            }
+            tooltip("Read the container and index its packets without writing files.");
+            ImGui::SameLine();
+            if (motion_.button("Remove", {width, 0})) {
+                controller_->removeSource(controller_->selectedId());
+                if (controller_->selected()) { controller_->probeSelectedAsync(); }
+            }
+            tooltip("Remove the selection from the queue. The original file stays on disk.");
         }
         ImGui::EndDisabled();
     }
 
     void drawConstraintPanel() {
-        ImGui::SeparatorText("Limits");
+        if (!controller_->selected()) { return; }
+        section("Limits per part");
         UserConstraint& constraint = controller_->constraint();
         ImGui::BeginDisabled(controller_->jobRunning() || controller_->mergeRunning());
 
-        // --- size limit ---------------------------------------------------------------
-        if (motion_.checkbox("Maximum size per part", &sizeLimitEnabled_)) {
-            applySettingsToController();
-        }
+        const auto font = ImGui::GetFontSize();
+        const auto width = ImGui::GetContentRegionAvail().x;
+        const auto input = std::min(width * 0.46f, font * 8);
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        if (motion_.checkbox("Maximum size", &sizeLimitEnabled_)) { applySettingsToController(); }
         helpMarker(HelpContent::find(HelpTopicId::SizeLimit), [this](HelpTopicId id) { controller_->showHelp(id); });
         if (sizeLimitEnabled_) {
-            ImGui::SetNextItemWidth(120.0f);
+            ImGui::SetNextItemWidth(width - input - gap);
             if (ImGui::InputText("##sizevalue", sizeValueBuffer_, sizeof(sizeValueBuffer_),
-                                 ImGuiInputTextFlags_CharsDecimal)) {
-                applySettingsToController();
-            }
+                                 ImGuiInputTextFlags_CharsDecimal)) { applySettingsToController(); }
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(90.0f);
+            ImGui::SetNextItemWidth(input);
             if (ImGui::Combo("##sizeunit", &sizeUnitIndex_, sizeUnits, IM_ARRAYSIZE(sizeUnits))) {
                 applySettingsToController();
             }
             if (constraint.hasSizeLimit()) {
-                ImGui::TextDisabled("%s", formatBytesExact(constraint.size->maxBytes).c_str());
+                tooltip(formatBytesExact(constraint.size->maxBytes));
+                if (technical_) { hint(formatBytesExact(constraint.size->maxBytes).c_str()); }
             }
         }
 
-        // --- duration limit -----------------------------------------------------------
-        if (motion_.checkbox("Maximum duration per part", &durationLimitEnabled_)) {
-            applySettingsToController();
-        }
+        if (motion_.checkbox("Maximum duration", &durationLimitEnabled_)) { applySettingsToController(); }
         helpMarker(HelpContent::find(HelpTopicId::DurationLimit), [this](HelpTopicId id) { controller_->showHelp(id); });
         if (durationLimitEnabled_) {
-            ImGui::SetNextItemWidth(140.0f);
-            if (ImGui::InputText("##duration", durationValueBuffer_, sizeof(durationValueBuffer_), 0)) {
+            ImGui::SetNextItemWidth(input);
+            if (ImGui::InputText("##duration", durationValueBuffer_, sizeof(durationValueBuffer_))) {
                 applySettingsToController();
             }
             ImGui::SameLine();
-            ImGui::TextDisabled("hh:mm:ss or seconds");
+            ImGui::AlignTextToFramePadding();
+            hint("hh:mm:ss or seconds");
         }
+        if (sizeLimitEnabled_ && durationLimitEnabled_) { hint("The first limit reached determines the cut."); }
 
-        ImGui::Spacing();
-        const char* modes[] = {"Stream copy (bit-identical)", "Keyframe-aligned copy (default)",
-                               "Smart cut (re-encode near the cuts)", "Full re-encode"};
-        ImGui::TextUnformatted("How to cut");
+        const char* modes[] = {"Stream copy", "Keyframe-aligned copy", "Smart Cut", "Full re-encode"};
+        ImGui::TextUnformatted("Cut method");
         helpMarker(HelpContent::find(HelpTopicId::PreservationModes), [this](HelpTopicId id) { controller_->showHelp(id); });
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::Combo("##mode", &preservationIndex_, modes, 4)) {
-            applySettingsToController();
-        }
-        ImGui::TextWrapped("%s", preservationModeGuarantee(constraint.preservation));
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##mode", &preservationIndex_, modes, IM_ARRAYSIZE(modes))) { applySettingsToController(); }
+        const char* descriptions[] = {
+            "Copy compressed packets without re-encoding.",
+            "Keep original quality. Cuts can move to earlier keyframes.",
+            "Re-encode around cuts to reach more precise times.",
+            "Re-encode the entire file. Quality and processing time can change."
+        };
+        hint(technical_ ? preservationModeGuarantee(constraint.preservation) : descriptions[preservationIndex_]);
 
-        if (motion_.checkbox("Limit the number of parts", &maxPartsEnabled_)) {
-            applySettingsToController();
-        }
-        if (maxPartsEnabled_) {
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::InputInt("##maxparts", &maxParts_, 1, 10)) {
-                maxParts_ = std::max(1, maxParts_);
-                applySettingsToController();
-            }
-            ImGui::TextDisabled("A plan that needs more parts is refused, never run with more.");
-        }
-
-        ImGui::SeparatorText("Output");
-        ImGui::TextUnformatted("File name pattern");
-        helpMarker(HelpContent::find(HelpTopicId::OutputNaming), [this](HelpTopicId id) { controller_->showHelp(id); });
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputText("##pattern", namingBuffer_, sizeof(namingBuffer_))) {
-            applySettingsToController();
-        }
-        ImGui::TextUnformatted("Destination folder");
-        ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
-        ImGui::InputText("##outdir", outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_),
-                         ImGuiInputTextFlags_ReadOnly);
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", outputDirectoryBuffer_); }
+        section("Destination");
+        ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - gap);
+        ImGui::InputText("##outdir", outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), ImGuiInputTextFlags_ReadOnly);
+        tooltip(outputDirectoryBuffer_);
         ImGui::SameLine();
-        if (motion_.button("...##outdir", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
+        const ImVec2 folderButton(ImGui::GetFrameHeight(), ImGui::GetFrameHeight());
+        if (iconButton(motion_, "##select-folder", nullptr, Symbol::Folder, folderButton, false, "Choose output folder")) {
             const std::string folder = chooseFolderDialog(L"Output folder for the parts", nativeWindow());
             if (!folder.empty()) {
                 std::snprintf(outputDirectoryBuffer_, sizeof(outputDirectoryBuffer_), "%s", folder.c_str());
                 controller_->setOutputDirectory(folder);
             }
         }
-        ImGui::SeparatorText("Verification");
-        ImGui::TextWrapped("Size, duration, streams and the first keyframe are checked before each part is published.");
-        if (motion_.checkbox("Full decode check (slower)", &verifyDecode_)) {
-            applySettingsToController();
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Advanced settings")) {
+            ImGui::TextUnformatted("File name pattern");
+            helpMarker(HelpContent::find(HelpTopicId::OutputNaming), [this](HelpTopicId id) { controller_->showHelp(id); });
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputText("##pattern", namingBuffer_, sizeof(namingBuffer_))) { applySettingsToController(); }
+            if (motion_.checkbox("Limit number of parts", &maxPartsEnabled_)) { applySettingsToController(); }
+            if (maxPartsEnabled_) {
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::InputInt("##maxparts", &maxParts_, 1, 10)) {
+                    maxParts_ = std::max(1, maxParts_);
+                    applySettingsToController();
+                }
+                hint("A plan that needs more parts will stop before writing.");
+            }
+            if (motion_.checkbox("Full decode check", &verifyDecode_)) { applySettingsToController(); }
+            hint("Adds a slower playback check to the standard size, duration, stream and keyframe checks.");
+        } else if (verifyDecode_ || maxPartsEnabled_) {
+            if (maxPartsEnabled_) { ImGui::TextDisabled("Up to %d parts", maxParts_); }
+            if (verifyDecode_) { ImGui::TextDisabled("Full decode check enabled"); }
         }
 
         // The constraint report is the engine's verdict, shown as is.
         const ConstraintReport report = controller_->validate();
-        if (controller_->selected() && !report.valid) {
+        if (controller_->probedSource() && !report.valid) {
             for (const ConstraintIssue& issue : report.issues) {
                 if (issue.severity == ConstraintIssue::Severity::Error) {
                     ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Bad));
@@ -1372,67 +1435,87 @@ private:
     }
 
     void drawRunPanel() {
-        ImGui::SeparatorText("Split");
+        const auto* file = controller_->selected();
+        if (!file) { return; }
         const bool running = controller_->jobRunning();
-        if (!controller_->selected()) { return; }
-        const float buttonWidth = std::max(80.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
-
+        const auto& state = controller_->snapshot();
+        const bool stopping = controller_->cancelling();
+        const float font = ImGui::GetFontSize();
+        const float width = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        const ImVec2 button{width, font * 2.22f};
+        heading(file->displayName.c_str());
+        tooltip(file->path);
+        if (file->probed && !file->summary.empty()) {
+            hint(file->summary == "no video stream" ? "Audio only" : file->summary.c_str());
+        }
+        ImGui::Spacing();
         if (controller_->preparing()) {
-            const auto& state = controller_->snapshot();
-            ImGui::TextWrapped("%s", state.statusHeadline.c_str());
-            motion_.busy("Checking media");
-            if (motion_.button("Cancel", ImVec2(buttonWidth, 0))) { controller_->requestCancel(); }
+            motion_.busy(stopping ? "Cancelling" : state.statusHeadline.c_str());
+            ImGui::BeginDisabled(stopping);
+            if (motion_.button("Cancel", button)) { controller_->requestCancel(); }
+            ImGui::EndDisabled();
             return;
         }
         if (!running) {
-            ImGui::BeginDisabled(!controller_->validate().valid);
-            if (motion_.button("Preview plan", ImVec2(buttonWidth, 0))) {
-                controller_->previewPlanAsync(controller_->outputDirectory());
-            }
+            const bool valid = canRun(true);
+            const bool stale = controller_->previewIsStale();
+            const bool previewFirst = !controller_->preview() || stale;
+            ImGui::BeginDisabled(!valid);
+            const bool preview = previewFirst ? primaryButton(motion_, "Preview plan", button, appearance_.strong)
+                                              : motion_.button("Preview plan", button);
+            tooltip("Inspect times and estimated sizes without writing files.   Ctrl+Enter");
             ImGui::SameLine();
-            if (motion_.button("Start split", ImVec2(buttonWidth, 0))) {
-                controller_->start(controller_->outputDirectory());
-            }
+            const bool start = previewFirst ? motion_.button("Start split", button)
+                                            : primaryButton(motion_, "Start split", button, appearance_.strong);
+            tooltip("Write and verify parts using the current settings.   F5");
             ImGui::EndDisabled();
-            const auto& state = controller_->snapshot();
+            if (preview || start) { runAction(preview); return; }
             if (state.phase == SessionPhase::Failed || state.canceled) {
+                ImGui::PushStyleColor(ImGuiCol_Text, toneColor(state.tone));
                 ImGui::TextWrapped("%s", state.statusDetail.c_str());
+                ImGui::PopStyleColor();
+            } else if (!controller_->preview() && state.parts.empty()) {
+                ImGui::Spacing();
+                section("Before you split");
+                if (!valid) {
+                    hint(file->probed ? "Check the limits and file name settings." : "Read the selected file first.");
+                } else {
+                    ImGui::TextWrapped("%s", UiModel::constraintHeadline(controller_->constraint()).c_str());
+                    hint("Preview the cuts or start immediately. Each part is checked before it appears in the destination folder.");
+                }
             }
             return;
         }
-        {
-            if (motion_.button("Cancel", ImVec2(buttonWidth, 0.0f))) {
-                controller_->requestCancel();
-            }
-            ImGui::SameLine();
-            if (controller_->snapshot().phase == SessionPhase::Paused) {
-                if (motion_.button("Resume", ImVec2(buttonWidth, 0.0f))) {
-                    controller_->requestResume();
-                }
-            } else if (motion_.button("Pause after this part", ImVec2(buttonWidth, 0.0f))) {
-                controller_->requestPause();
-            }
-        }
 
-        const ProgressView progress = controller_->progressView();
-        const float fraction = static_cast<float>(progress.fraction);
-        const std::string count = std::to_string(progress.partsDone) + " / " + std::to_string(progress.partsTotal);
-        ImGui::ProgressBar(motion_.progress(fraction), ImVec2(-1.0f, 0.0f), count.c_str());
-        ImGui::TextWrapped("%s", progress.describe().c_str());
-        const SessionSnapshot& snapshot = controller_->snapshot();
-        if (!snapshot.stage.empty() && running) {
-            ImGui::TextDisabled("%s", snapshot.stage.c_str());
+        ImGui::BeginDisabled(stopping);
+        if (motion_.button(stopping ? "Cancelling..." : "Cancel", button)) { controller_->requestCancel(); }
+        ImGui::SameLine();
+        if (state.phase == SessionPhase::Paused || state.phase == SessionPhase::Pausing) {
+            if (motion_.button(state.phase == SessionPhase::Paused ? "Resume" : "Undo pause", button)) {
+                controller_->requestResume();
+            }
+        } else if (motion_.button("Pause", button)) { controller_->requestPause(); }
+        tooltip("Pause after the current part finishes.");
+        ImGui::EndDisabled();
+
+        const auto progress = controller_->progressView();
+        if (progress.partsTotal > 0) {
+            ImGui::ProgressBar(motion_.progress(static_cast<float>(progress.fraction)), {-1, font * 0.55f}, "");
+            ImGui::TextWrapped("%s", progress.describe().c_str());
+        } else {
+            motion_.busy(stopping ? "Cancelling" : "Preparing split");
         }
+        if (!state.stage.empty()) { hint(state.stage.c_str()); }
     }
 
     // Keep column widths and scroll positions stable as rows enter the viewport.
     template <typename Rows, typename Render>
     static void drawPartTable(const char* id, const Rows& rows, std::initializer_list<std::pair<const char*, float>> columns,
-                              Render render) {
+                              Render render, int focus = -1) {
         const float rowHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().CellPadding.y;
         const float height = (std::min<std::size_t>(rows.size(), 10) + 1) * rowHeight +
                              ImGui::GetStyle().ScrollbarSize + 4;
-        constexpr auto flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+        constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
                                ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
         if (!ImGui::BeginTable(id, static_cast<int>(columns.size()), flags, ImVec2(0, height))) { return; }
         ImGui::TableSetupScrollFreeze(1, 1);
@@ -1442,20 +1525,94 @@ private:
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(rows.size()));
+        if (focus >= 0 && static_cast<std::size_t>(focus) < rows.size()) { clipper.IncludeItemByIndex(focus); }
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                 ImGui::TableNextRow();
+                if (focus == i) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(Appearance::rgb(0x354660)));
+                }
                 render(rows[static_cast<std::size_t>(i)]);
+                if (focus == i) { ImGui::SetScrollHereY(0.5f); }
             }
         }
         ImGui::EndTable();
     }
 
+    // Actual boundary times determine the widths, including nonzero origins.
+    // Coalesce dense plans rather than submitting a widget for every part.
+    int drawTimeline(const SplitPlan& plan) {
+        if (plan.segments.empty() || !UiModel::timelinePart(plan, 0)) { return -1; }
+        const float font = ImGui::GetFontSize();
+        const auto p = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        if (width < font) { return -1; }
+        const float height = font * 1.85f;
+        const auto& parts = plan.segments;
+        const double first = parts.front().startSeconds.toDouble();
+        const double span = parts.back().endSeconds.toDouble() - first;
+        const auto edge = [&](Rational time) {
+            return p.x + std::round(width * std::clamp((time.toDouble() - first) / span, 0.0, 1.0));
+        };
+        const bool activated = ImGui::InvisibleButton("##timeline", {width, height}, ImGuiButtonFlags_EnableNav);
+        const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+        if (hovered) {
+            timelineIndex_ = UiModel::timelinePart(plan, (ImGui::GetIO().MousePos.x - p.x) / width).value_or(0);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        timelineIndex_ = std::min(timelineIndex_, parts.size() - 1);
+        if (focused) {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && timelineIndex_ > 0) { --timelineIndex_; }
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) && timelineIndex_ + 1 < parts.size()) { ++timelineIndex_; }
+        }
+        const bool inspect = hovered || focused;
+        const auto& part = parts[timelineIndex_];
+        auto* draw = ImGui::GetWindowDrawList();
+        const auto block = [&](float x1, float x2, int color) {
+            draw->AddRectFilled({x1, p.y}, {std::max(x1 + 1, x2), p.y + height},
+                                ImGui::GetColorU32(Appearance::rgb(color)), std::min(font * 0.26f, (x2 - x1) * 0.3f));
+        };
+        if (parts.size() > std::min(512.f, width / 3)) {
+            block(p.x, p.x + width, 0x354966);
+            if (inspect) { block(edge(part.startSeconds), edge(part.endSeconds), 0x719EF1); }
+        } else {
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                const auto& segment = parts[i];
+                const float a = edge(segment.startSeconds);
+                const float b = edge(segment.endSeconds) - (i + 1 == parts.size() ? 0 : 2);
+                if (b <= a) { continue; }
+                const bool highlight = inspect && timelineIndex_ == i;
+                block(a, b, highlight ? 0x4B6FAF : i % 2 ? 0x293E5E : 0x374E70);
+                if (b - a >= 2.8f * font) {
+                    const auto number = std::to_string(segment.index);
+                    draw->AddText({(a + b - ImGui::CalcTextSize(number.c_str()).x) * 0.5f, p.y + (height - font) * 0.5f},
+                                  ImGui::GetColorU32(ImGuiCol_Text), number.c_str());
+                }
+            }
+        }
+        if (inspect) {
+            const auto info = UiModel::partLine(part);
+            ImGui::BeginTooltip();
+            ImGui::Text("Part %d    %s", info.index, info.method.c_str());
+            ImGui::TextUnformatted(info.range.c_str());
+            ImGui::TextUnformatted(info.size.c_str());
+            ImGui::TextDisabled("Select to show in the table");
+            ImGui::EndTooltip();
+        }
+        return activated ? static_cast<int>(timelineIndex_) : -1;
+    }
+
     void drawPlanPanel() {
-        ImGui::SeparatorText("Plan");
+        section("Cut preview");
         const auto& plan = controller_->preview();
         const auto& state = controller_->snapshot();
         ImGui::TextWrapped("%s", state.planSummary.c_str());
+        if (!controller_->previewIsStale() && plan->planned) {
+            timelineFocus_ = drawTimeline(*plan);
+        } else {
+            timelineFocus_ = -1;
+        }
         if (controller_->previewIsStale()) {
             ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
             ImGui::TextWrapped("The split settings changed. Preview again to see the updated plan.");
@@ -1499,12 +1656,12 @@ private:
                 ImGui::TextUnformatted(line.cut.c_str());
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.boundary.c_str()); }
-        });
-        ImGui::TextWrapped("Actual sizes are checked after each part is written.");
+        }, timelineFocus_);
+        hint("Estimates can change. MonoSect checks each written file against your limits.");
     }
 
     void drawResultsPanel() {
-        ImGui::SeparatorText("Results");
+        section("Results");
         if (!controller_) {
             return;
         }
@@ -1526,10 +1683,10 @@ private:
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%d", part.index);
             ImGui::TableSetColumnIndex(1);
-            if (part.verified) {
+            if (part.verified && part.committed) {
                 ImGui::TextColored(toneColor(StatusTone::Good), "verified");
             } else if (part.wrote) {
-                ImGui::TextColored(toneColor(StatusTone::Bad), "not verified");
+                ImGui::TextColored(toneColor(StatusTone::Bad), "%s", part.committed ? "unverified" : "not saved");
             } else {
                 ImGui::TextDisabled("planned");
             }
@@ -2402,15 +2559,14 @@ private:
         positionDialog(610, 530);
         if (ImGui::Begin("About and updates##about", &showAbout_, dialogFlags)) {
             ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(aboutFade_, ImGui::IsWindowAppearing()));
-            ImGui::Text("MonoSect %s", version_.c_str());
-            ImGui::TextWrapped("Split by file size or duration, or join compatible media. Files stay on this computer.");
-            ImGui::Separator();
+            heading(("MonoSect " + version_).c_str());
+            hint("Split files by size or duration and join compatible clips. Media stays on this computer.");
 #ifdef MONOSECT_VELOPACK
             if (updates_) {
                 const auto& state = updateState_;
                 const bool ready = state.phase == updates::UpdatePhase::Ready;
                 const bool unavailable = state.phase == updates::UpdatePhase::Unavailable;
-                ImGui::SeparatorText("Updates");
+                section("Updates");
                 ImGui::TextWrapped("%s", state.message.c_str());
                 if (state.phase == updates::UpdatePhase::Downloading && state.progress >= 0) {
                     ImGui::ProgressBar(state.progress / 100.0f, ImVec2(-1, 0));
@@ -2425,10 +2581,15 @@ private:
                 if (ready) {
                     const bool busy = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
                     ImGui::BeginDisabled(busy);
-                    if (motion_.button("Close and install")) { glfwSetWindowShouldClose(window_, GLFW_TRUE); }
+                    if (primaryButton(motion_, "Close and install", {}, appearance_.strong)) {
+                        updateBlocked_ = !updates_->reserveForExit();
+                        if (!updateBlocked_) { glfwSetWindowShouldClose(window_, GLFW_TRUE); }
+                    }
                     ImGui::EndDisabled();
-                    if (busy) { ImGui::TextWrapped("Finish your current task before closing to update."); }
+                    if (busy) { hint("Finish your current task before closing to update."); }
+                    else if (updateBlocked_) { hint("Close other MonoSect windows and try again. Check that this folder is writable."); }
                 } else {
+                    updateBlocked_ = false;
                     ImGui::BeginDisabled(state.busy);
                     if (motion_.button("Check for updates")) { updates_->check(); }
                     ImGui::EndDisabled();
@@ -2445,7 +2606,7 @@ private:
 #else
             ImGui::TextWrapped("Portable edition. Download a new ZIP from GitHub to update, or use Setup for automatic updates.");
 #endif
-            ImGui::Separator();
+            section("Media tools");
             // Copied under the lock: these are written by the bootstrap thread and by
             // the manual locate handler, and an About panel is exactly the place a user
             // opens while the download is still running.
@@ -2493,11 +2654,15 @@ private:
 #ifdef MONOSECT_VELOPACK
     std::unique_ptr<updates::UpdateSession> updates_;
     updates::UpdateSnapshot updateState_;
+    bool updateBlocked_ = false;
 #endif
     Interaction motion_;
     Transition modeSlide_;
     Transition intro_;
     int homeFrame_ = -1;
+    int queueFocus_ = 0;
+    std::size_t timelineIndex_ = 0;
+    int timelineFocus_ = -1;
     bool popupWasOpen_ = false;
     Panel sourcePanel_, runPanel_, mergePanel_, planPanel_, resultsPanel_;
     Panel technicalPanel_, historyPanel_, resourcesPanel_, logPanel_;
