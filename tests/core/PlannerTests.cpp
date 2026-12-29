@@ -5,6 +5,8 @@
 #include "core/SplitPlanner.hpp"
 #include "core/SizeModel.hpp"
 
+#include <limits>
+
 using namespace monosect::core;
 using namespace monosect::test;
 
@@ -167,6 +169,55 @@ MONOSECT_TEST(a_long_split_builds_the_ordered_boundary_grid_once_per_planning_pa
     CHECK(replanned.value().segments.back().endsAtSourceEnd);
 }
 
+MONOSECT_TEST(reordered_equal_timestamps_have_the_same_cuts_as_one_packet_per_position) {
+    const auto source = makeSyntheticSource(250, 50, 25, 0, 44100, false);
+    const auto& video = *source.index.track(0);
+    StreamPacketTrack reordered(0, video.timebase());
+    // Split each packet's bytes across two equal PTS values in reverse order.
+    // Even a duplicated keyframe must count as a single possible cut.
+    for (auto it = video.packets().rbegin(); it != video.packets().rend(); ++it) {
+        auto packet = *it;
+        packet.sizeBytes /= 2;
+        reordered.add(packet);
+        packet.sizeBytes = it->sizeBytes - packet.sizeBytes;
+        reordered.add(packet);
+    }
+    PacketRecord preroll;
+    preroll.streamIndex = 0;
+    preroll.presentationSeconds = Rational{-1, 25};
+    preroll.flags = static_cast<std::uint8_t>(PacketFlag::Discard);
+    reordered.add(preroll);
+    PacketRecord untimed;
+    untimed.streamIndex = 0;
+    untimed.presentationSeconds = Rational{0, 0};
+    reordered.add(untimed);
+    PacketIndex index;
+    index.addTrack(std::move(reordered));
+    index.finalize();
+
+    for (const auto mode : {PreservationMode::KeyframeAligned, PreservationMode::SmartCut,
+                            PreservationMode::FullReEncode}) {
+        UserConstraint constraint;
+        constraint.preservation = mode;
+        constraint.duration = DurationLimit{Rational{3}};
+        constraint.size = SizeLimit{.maxBytes = 150'000, .minBytes = std::nullopt};
+        const auto expected = planFor(source, constraint);
+        SplitPlanner planner(source.model, index, constraint, {}, expected.sizeModel);
+        const auto result = planner.plan("out");
+        CHECK(expected.planned && result && result.value().planned);
+        CHECK_EQ(expected.partCount(), result.value().partCount());
+        CHECK_EQ((mode == PreservationMode::KeyframeAligned ? Rational{2} : Rational{1, 25}),
+                 planner.stats().gridStep);
+        for (std::size_t i = 0; i < expected.partCount() && i < result.value().partCount(); ++i) {
+            const auto& part = result.value().segments[i];
+            CHECK_EQ(expected.segments[i].startSeconds, part.startSeconds);
+            CHECK_EQ(expected.segments[i].endSeconds, part.endSeconds);
+            CHECK_EQ(expected.segments[i].predictedPayloadBytes, part.predictedPayloadBytes);
+            CHECK_EQ(expected.segments[i].startBoundary.requestedSeconds, part.startBoundary.requestedSeconds);
+        }
+    }
+}
+
 MONOSECT_TEST(an_impossible_part_count_is_refused_with_a_reason) {
     const SyntheticSource source = makeSyntheticSource();
     UserConstraint constraint;
@@ -215,6 +266,20 @@ MONOSECT_TEST(the_size_model_learns_from_a_measurement) {
     CHECK(model.calibrated());
     CHECK(model.predictFileBytes(100'000) >= 140'000);
     CHECK(model.maxPayloadForLimit(150'000) <= 150'000);
+}
+
+MONOSECT_TEST(payload_budget_is_maximal_even_at_the_largest_byte_limit) {
+    SizeModel model;
+    model.seedFromSource("mp4", 1'000'000, 950'000);
+    constexpr ByteCount largest = std::numeric_limits<ByteCount>::max();
+    for (const auto limit : {ByteCount{150'000}, 7 * kTiB, largest - 1, largest}) {
+        const auto budget = model.maxPayloadForLimit(limit);
+        CHECK(budget > 0 && budget < limit);
+        CHECK(model.overheadAllowance(budget) <= limit - budget);
+        if (budget < limit) {
+            CHECK(model.overheadAllowance(budget + 1) > limit - (budget + 1));
+        }
+    }
 }
 
 MONOSECT_TEST(replanning_starts_at_the_actual_completed_boundary) {

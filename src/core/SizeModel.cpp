@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <numeric>
 
 namespace monosect::core {
 namespace {
@@ -126,8 +127,10 @@ ByteCount SizeModel::maxPayloadForLimit(ByteCount limitBytes) const {
     ByteCount low = 0;
     ByteCount high = limitBytes;
     while (low < high) {
-        const ByteCount middle = low + (high - low + 1) / 2;
-        if (predictFileBytes(middle) <= limitBytes) {
+        // Round up without adding one to INT64_MAX. Test the remaining
+        // allowance directly: a saturating sum could hide an over-limit part.
+        const ByteCount middle = std::midpoint(high, low);
+        if (overheadAllowance(middle) <= limitBytes - middle) {
             low = middle;
         } else {
             high = middle - 1;

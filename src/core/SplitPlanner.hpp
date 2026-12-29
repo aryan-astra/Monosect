@@ -26,9 +26,7 @@
 #include "core/SizeModel.hpp"
 #include "core/SplitPlan.hpp"
 
-#include <optional>
 #include <string>
-#include <vector>
 
 namespace monosect::core {
 
@@ -84,7 +82,8 @@ private:
     [[nodiscard]] Rational sourceEnd() const;
     [[nodiscard]] Rational gridTimebase() const;
     [[nodiscard]] const StreamPacketTrack* boundaryTrack() const;
-    [[nodiscard]] std::vector<Rational> candidateBoundaries() const;
+    struct CandidateGrid;
+    [[nodiscard]] CandidateGrid candidateBoundaries(const Rational& end) const;
     [[nodiscard]] bool boundaryIsKeyframe(const Rational& time) const;
     [[nodiscard]] Rational nextKeyframeAtOrAfter(const Rational& time) const;
     [[nodiscard]] Rational keyframeAtOrBefore(const Rational& time) const;
@@ -106,7 +105,7 @@ private:
 
     /// Largest end position that satisfies every hard limit, or a failed choice.
     [[nodiscard]] Choice chooseEnd(const Rational& start, const Rational& hardEnd,
-                                   bool allowExactTime, const std::vector<Rational>& candidates) const;
+                                   bool allowExactTime, const CandidateGrid& candidates) const;
 
     [[nodiscard]] SegmentPlan makeSegment(const SplitPlan& plan, const Rational& start, const Rational& end,
                                           int index, int total, const BoundaryPlan& boundary) const;
@@ -124,6 +123,7 @@ private:
     NamingPolicy naming_;
     SizeModel sizeModel_;
     PlannerSettings settings_;
+    ByteCount payloadBudget_;
     mutable PlannerStats stats_;
 };
 

@@ -3,10 +3,10 @@
 #include "core/ProbeParsing.hpp"
 
 #include <filesystem>
-
-#include <algorithm>
-#include <cstdio>
 #include <limits>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace monosect::core {
 namespace {
@@ -21,7 +21,12 @@ std::string secondsText(const Rational& seconds) {
 // reuse an earlier decision if it still describes this part's actual start.
 BoundaryPlan initialBoundary(const SplitPlan* reference, int index, const Rational& start) {
     if (reference != nullptr) {
-        const auto* prior = reference->segment(index);
+        // Normal plans are consecutive and one-based. Retain the lookup
+        // fallback for a reference that stores only some of the parts.
+        const auto position = static_cast<std::size_t>(index) - 1;
+        const auto* prior = position < reference->segments.size() && reference->segments[position].index == index
+                                ? &reference->segments[position]
+                                : reference->segment(index);
         if (prior && prior->startSeconds == start && prior->startBoundary.actualSeconds == start &&
             prior->startBoundary.requested == (index != 1)) {
             return prior->startBoundary;
@@ -45,7 +50,9 @@ BoundaryPlan initialBoundary(const SplitPlan* reference, int index, const Ration
 SplitPlanner::SplitPlanner(const MediaModel& model, const PacketIndex& index, const UserConstraint& constraint,
                            const NamingPolicy& naming, SizeModel sizeModel, PlannerSettings settings)
     : model_(model), index_(index), constraint_(constraint), naming_(naming), sizeModel_(std::move(sizeModel)),
-      settings_(settings) {
+      settings_(settings),
+      payloadBudget_(constraint_.hasSizeLimit() ? sizeModel_.maxPayloadForLimit(constraint_.size->maxBytes)
+                                                : kUnlimited) {
     const StreamPacketTrack* track = boundaryTrack();
     if (track == nullptr) {
         stats_.gridDescription = "no stream carries usable timestamps";
@@ -106,68 +113,65 @@ Rational SplitPlanner::frameDuration() const {
     return Rational{1, 25};
 }
 
-std::vector<Rational> SplitPlanner::candidateBoundaries() const {
+// The packet index already orders timed packets and keyframes by presentation
+// time. Equal timestamps have the same byte cost, and upperBound skips the
+// whole equal range, so neither sorting nor copying a unique grid is needed.
+struct SplitPlanner::CandidateGrid {
+    const StreamPacketTrack* track = nullptr;
+    bool keyframesOnly = false;
+    std::size_t packetCount = 0;
+    Rational sourceEnd;
+    bool appendEnd = false;
+
+    [[nodiscard]] std::size_t size() const { return packetCount + (appendEnd ? 1u : 0u); }
+
+    [[nodiscard]] const Rational& operator[](std::size_t rank) const {
+        if (rank == packetCount) {
+            return sourceEnd;
+        }
+        return (keyframesOnly ? track->keyframe(rank) : track->timedPacket(rank)).presentationSeconds;
+    }
+
+    [[nodiscard]] std::size_t upperBound(const Rational& time, int& evaluations) const {
+        std::size_t low = 0;
+        std::size_t high = size();
+        while (low < high) {
+            const std::size_t middle = low + (high - low) / 2;
+            ++evaluations;
+            if ((*this)[middle] <= time) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+};
+
+SplitPlanner::CandidateGrid SplitPlanner::candidateBoundaries(const Rational& end) const {
     ++stats_.candidateGridBuilds;
-    std::vector<Rational> candidates;
     const StreamPacketTrack* track = boundaryTrack();
     if (track == nullptr) {
-        return candidates;
+        return {};
     }
     const bool copyStyle = constraint_.preservation == PreservationMode::StreamCopy ||
                            constraint_.preservation == PreservationMode::KeyframeAligned;
-    const bool videoTrack =
-        model_.videoStream() != nullptr && track->streamIndex() == model_.videoStream()->index;
+    const auto* video = model_.videoStream();
+    const bool keyframesOnly = copyStyle && video != nullptr && track->streamIndex() == video->index;
+    const auto count = keyframesOnly ? track->keyframeCount() : track->timedPacketCount();
+    CandidateGrid grid{track, keyframesOnly, count, end, false};
+    // A final part needs no following packet or keyframe.
+    grid.appendEnd = count == 0 || grid[count - 1] < end;
 
-    if (copyStyle && videoTrack) {
-        candidates = track->keyframeTimes();
-    } else if (copyStyle) {
-        // Audio-only or no video: every packet is independently decodable enough
-        // to start a part there.  The plan records this in its notes.
-        candidates.reserve(track->size());
-        for (const auto& packet : track->packets()) {
-            if (packet.presentationSeconds.isValid() && packet.presentationSeconds.denominator != 0) {
-                candidates.push_back(packet.presentationSeconds);
-            }
-        }
-    } else {
-        // Smart cut / re-encode: frame-accurate boundaries are possible, so every
-        // video frame is a candidate.
-        candidates.reserve(track->size());
-        for (const auto& packet : track->packets()) {
-            if (packet.presentationSeconds.isValid() && packet.presentationSeconds.denominator != 0) {
-                candidates.push_back(packet.presentationSeconds);
-            }
-        }
+    const auto distinct = keyframesOnly ? track->distinctKeyframeTimeCount()
+                                        : track->distinctPresentationTimeCount();
+    const auto positions = distinct + (grid.appendEnd ? 1u : 0u);
+    if (positions > 1) {
+        const auto span = subtractRational(grid[grid.size() - 1], grid[0]).value_or(Rational{0});
+        stats_.gridStep = divideRational(span, Rational{static_cast<std::int64_t>(positions - 1)})
+                              .value_or(Rational{0});
     }
-
-    // The binary search below (and every other consumer of the grid) needs the
-    // candidates in ascending order.  Packets arrive in decode order, and with
-    // B-frames their presentation timestamps are not monotonic, so sorting is not
-    // optional; duplicates are removed because two packets cannot share a
-    // boundary.
-    std::sort(candidates.begin(), candidates.end(),
-              [](const Rational& a, const Rational& b) { return compareRational(a, b) < 0; });
-    candidates.erase(std::unique(candidates.begin(), candidates.end(),
-                                 [](const Rational& a, const Rational& b) {
-                                     return compareRational(a, b) == 0;
-                                 }),
-                     candidates.end());
-
-    // The end of the source is always a valid end position: the last part simply
-    // runs to the end of the file, so it needs no boundary inside the file.
-    const Rational end = sourceEnd();
-    if (candidates.empty() || compareRational(candidates.back(), end) < 0) {
-        candidates.push_back(end);
-    }
-
-    if (!candidates.empty()) {
-        stats_.gridStep = subtractRational(candidates.back(), candidates.front()).value_or(Rational{0, 1});
-        if (stats_.gridStep.isPositive() && candidates.size() > 1) {
-            stats_.gridStep = divideRational(stats_.gridStep, Rational{static_cast<std::int64_t>(candidates.size() - 1), 1})
-                                  .value_or(Rational{0, 1});
-        }
-    }
-    return candidates;
+    return grid;
 }
 
 bool SplitPlanner::boundaryIsKeyframe(const Rational& time) const {
@@ -219,10 +223,7 @@ ByteCount SplitPlanner::predictedFileBytes(ByteCount payload) const {
 }
 
 ByteCount SplitPlanner::payloadBudget() const {
-    if (!constraint_.hasSizeLimit()) {
-        return kUnlimited;
-    }
-    return sizeModel_.maxPayloadForLimit(constraint_.size->maxBytes);
+    return payloadBudget_;
 }
 
 Rational SplitPlanner::durationLimitFor(const Rational& /*start*/) const {
@@ -249,13 +250,12 @@ Rational SplitPlanner::durationLimitFor(const Rational& /*start*/) const {
 }
 
 SplitPlanner::Choice SplitPlanner::chooseEnd(const Rational& start, const Rational& hardEnd,
-                                             bool allowExactTime, const std::vector<Rational>& candidates) const {
+                                             bool allowExactTime, const CandidateGrid& candidates) const {
     Choice choice;
-    if (candidates.empty()) {
+    if (candidates.size() == 0) {
         return choice;
     }
 
-    const ByteCount budget = payloadBudget();
     const Rational durationLimit = durationLimitFor(start);
     const bool hasDurationLimit = durationLimit.isPositive();
 
@@ -263,36 +263,29 @@ SplitPlanner::Choice SplitPlanner::chooseEnd(const Rational& start, const Ration
     Rational requested = hardEnd;
     BoundaryReason requestedReason = BoundaryReason::RemainingSource;
 
-    // 1. Byte budget: binary search for the last candidate inside the budget.
-    //    payloadInRange is monotone in the end position, so the search is valid.
-    std::size_t low = 0;
-    std::size_t high = candidates.size();
-    std::size_t best = 0;
-    bool haveBest = false;
-    while (low < high) {
-        const std::size_t middle = low + (high - low) / 2;
-        ++stats_.candidateEvaluations;
-        const Rational candidate = candidates[middle];
-        if (compareRational(candidate, start) <= 0) {
-            low = middle + 1;
-            continue;
-        }
-        if (constraint_.hasSizeLimit() && payloadInRange(start, candidate) > budget) {
-            high = middle;
-        } else {
-            best = middle;
-            haveBest = true;
-            low = middle + 1;
+    // 1. Find the first over-budget candidate. Without a byte limit all
+    // candidates fit, so duration-only plans can go straight to the clamp.
+    std::size_t firstOver = candidates.size();
+    if (constraint_.hasSizeLimit()) {
+        std::size_t low = 0;
+        while (low < firstOver) {
+            const std::size_t middle = low + (firstOver - low) / 2;
+            ++stats_.candidateEvaluations;
+            const Rational& candidate = candidates[middle];
+            if (candidate > start && payloadInRange(start, candidate) > payloadBudget_) {
+                firstOver = middle;
+            } else {
+                low = middle + 1;
+            }
         }
     }
-    if (!haveBest) {
+    if (firstOver == 0 || candidates[firstOver - 1] <= start) {
         return choice;  // even the first candidate after the start is too large
     }
 
-    Rational chosen = candidates[best];
-    if (constraint_.hasSizeLimit() && best + 1 < candidates.size() &&
-        payloadInRange(start, candidates[best + 1]) > budget) {
-        requested = candidates[best + 1];
+    Rational chosen = candidates[firstOver - 1];
+    if (firstOver < candidates.size()) {
+        requested = candidates[firstOver];
         requestedReason = BoundaryReason::SizeLimit;
     }
 
@@ -317,11 +310,11 @@ SplitPlanner::Choice SplitPlanner::chooseEnd(const Rational& start, const Ration
                 allowed = chosen;
             } else {
                 // Copy mode: snap back to the last boundary at or before the limit.
-                const auto after = std::upper_bound(candidates.begin(), candidates.end(), allowed);
-                if (after == candidates.begin() || *(after - 1) <= start) {
+                const auto after = candidates.upperBound(allowed, stats_.candidateEvaluations);
+                if (after == 0 || candidates[after - 1] <= start) {
                     return choice;
                 }
-                chosen = *(after - 1);
+                chosen = candidates[after - 1];
             }
             if (compareRational(allowed, requested) < 0 || requestedReason == BoundaryReason::RemainingSource) {
                 requested = allowed;
@@ -572,8 +565,8 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
 
     // Every part in this planning pass uses the same ordered packet grid.
     // Keep it local so a later replan never sees stale timestamps.
-    const auto candidates = candidateBoundaries();
-    if (candidates.empty()) {
+    const auto candidates = candidateBoundaries(end);
+    if (candidates.size() == 0) {
         plan.failureExplanation =
             "No usable packet timestamps were found in this file, so MonoSect cannot place a boundary. "
             "The file may be damaged, or it may be a format ffprobe cannot index.";
@@ -594,17 +587,19 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
         Choice choice = chooseEnd(start, end, allowExactTime, candidates);
         if (!choice.found) {
             // Explain precisely why no boundary works from here.
-            const auto nextBoundary = std::upper_bound(candidates.begin(), candidates.end(), start);
+            const auto next = candidates.upperBound(start, stats_.candidateEvaluations);
+            const auto nextBytes = next < candidates.size() && constraint_.hasSizeLimit()
+                                       ? predictedFileBytes(payloadInRange(start, candidates[next]))
+                                       : 0;
             std::string explanation;
-            if (nextBoundary == candidates.end()) {
+            if (next == candidates.size()) {
                 explanation = "no boundary exists after " + secondsText(start) +
                               " in the packet index, so there is nothing left to write.";
-            } else if (constraint_.hasSizeLimit() &&
-                       predictedFileBytes(payloadInRange(start, *nextBoundary)) > constraint_.size->maxBytes) {
+            } else if (constraint_.hasSizeLimit() && nextBytes > constraint_.size->maxBytes) {
                 explanation = "the smallest part this source can produce from " + secondsText(start) + " is " +
-                              formatDuration(subtractRational(*nextBoundary, start).value_or(Rational{0, 1})) +
-                              " long and ends at " + secondsText(*nextBoundary) + ". Its estimated size is " +
-                              formatBytesShort(predictedFileBytes(payloadInRange(start, *nextBoundary))) +
+                              formatDuration(subtractRational(candidates[next], start).value_or(Rational{0, 1})) +
+                              " long and ends at " + secondsText(candidates[next]) + ". Its estimated size is " +
+                              formatBytesShort(nextBytes) +
                               ", already more than the limit of " + formatBytesShort(constraint_.size->maxBytes) +
                               ". The estimate is derived from the source's own container overhead and would be "
                               "replaced by a measured value after the first written part, but no part can be "
@@ -756,12 +751,16 @@ Result<SplitPlan> SplitPlanner::plan(const std::string& outputDirectory) {
     Rational start{0, 1};
     bool foundStart = false;
     for (const auto& track : index_.tracks()) {
-        for (const auto& packet : track.packets()) {
-            if (!packet.isDiscard() && packet.presentationSeconds.isValid() &&
-                (!foundStart || compareRational(packet.presentationSeconds, start) < 0)) {
+        for (std::size_t rank = 0; rank < track.timedPacketCount(); ++rank) {
+            const auto& packet = track.timedPacket(rank);
+            if (packet.isDiscard()) {
+                continue;
+            }
+            if (!foundStart || packet.presentationSeconds < start) {
                 start = packet.presentationSeconds;
                 foundStart = true;
             }
+            break;
         }
     }
     if (!model_.durationResolved.known() && !constraint_.hasDurationLimit()) {
@@ -809,7 +808,7 @@ Result<SegmentPlan> SplitPlanner::planOnePart(const SplitPlan& reference, Ration
     }
     const bool allowExactTime = constraint_.preservation == PreservationMode::SmartCut ||
                                 constraint_.preservation == PreservationMode::FullReEncode;
-    Choice choice = chooseEnd(startSeconds, end, allowExactTime, candidateBoundaries());
+    Choice choice = chooseEnd(startSeconds, end, allowExactTime, candidateBoundaries(end));
     if (!choice.found) {
         return Error{ErrorCode::ConstraintUnsatisfiable,
                      "No boundary after this position satisfies the hard limits.",
