@@ -565,11 +565,15 @@ Result<JobRunner::RenderResult> JobRunner::renderSmartCut(const SplitPlan& plan,
     }
     for (const int index : segment.copiedStreamIndexes) {
         headRender.copiedStreams.push_back(index);
+        if (const auto* stream = source_.container.stream(index); stream && stream->kind == StreamKind::Audio) {
+            headRender.discardAudioPreroll = true;
+        }
     }
 
     ProcessSpec headSpec;
     headSpec.program = ffmpegPath_;
     headSpec.arguments = renderSegmentArgs(headRender);
+    headSpec.lowPriority = request.lowPriority;
     ProcessCallbacks callbacks;
     callbacks.shouldCancel = events.shouldCancel;
     callbacks.onStderrLine = [&events](const std::string& line) {
@@ -592,14 +596,21 @@ Result<JobRunner::RenderResult> JobRunner::renderSmartCut(const SplitPlan& plan,
     bodyRender.output = bodyPath.string();
     bodyRender.start = seekTime(head.endSeconds);
     bodyRender.end = seekTime(segment.endSeconds);
+    // The head's re-encoded streams resume as copies at the keyframe. The
+    // concat demuxer needs the same streams in the same order on both sides.
+    // renderSegmentArgs sorts the selected source indexes for both passes.
     bodyRender.copiedStreams = segment.copiedStreamIndexes;
+    bodyRender.copiedStreams.insert(bodyRender.copiedStreams.end(), segment.reencodedStreamIndexes.begin(),
+                                    segment.reencodedStreamIndexes.end());
     bodyRender.containerFormat = containerNameForExtension(plan.outputExtension);
     bodyRender.threads = request.ffmpegThreads;
     bodyRender.lowPriority = request.lowPriority;
+    bodyRender.discardAudioPreroll = headRender.discardAudioPreroll;
 
     ProcessSpec bodySpec;
     bodySpec.program = ffmpegPath_;
     bodySpec.arguments = renderSegmentArgs(bodyRender);
+    bodySpec.lowPriority = request.lowPriority;
     const ProcessResult bodyResult = runner_.run(bodySpec, callbacks);
     if (bodyResult.canceled) {
         return Error{ErrorCode::ProcessCanceled, "Writing this part was cancelled.",
@@ -619,6 +630,7 @@ Result<JobRunner::RenderResult> JobRunner::renderSmartCut(const SplitPlan& plan,
     concatSpec.workingDirectory = listPath.parent_path().string();
     concatSpec.arguments = concatArgs(listPath.filename().string(), temporaryPath.string(),
                                       containerNameForExtension(plan.outputExtension));
+    concatSpec.lowPriority = request.lowPriority;
     const ProcessResult concatResult = runner_.run(concatSpec, callbacks);
     std::error_code error;
     std::filesystem::remove(headPath, error);

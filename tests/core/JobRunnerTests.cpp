@@ -18,27 +18,33 @@ std::string option(const Arguments& args, const std::string& name) {
     return found != args.end() && found + 1 != args.end() ? *(found + 1) : "";
 }
 
-// Two one-second audio packets. Only the process boundary is simulated.
-class AudioSplit final : public IProcessRunner {
+// Two one-second audio packets, optionally with an attachment or video.
+// Only the process boundary is simulated.
+enum class Source { Audio, WithAttachment, WithVideo };
+
+class SplitProcesses final : public IProcessRunner {
 public:
     const std::filesystem::path directory = std::filesystem::temp_directory_path() / makeJobId();
     JobRequest request;
     std::vector<Arguments> writes;
     bool overLimit = false;
-    const bool attachment;
+    bool prioritiesMatch = true;
+    const Source media;
 
-    explicit AudioSplit(bool withAttachment = false) : attachment(withAttachment) {
+    explicit SplitProcesses(Source type = Source::Audio) : media(type) {
         if (!std::filesystem::create_directory(directory)) {
             throw std::runtime_error("Could not create a private split test folder");
         }
-        request.sourcePath = (directory / (attachment ? "source.mkv" : "source.m4a")).string();
+        const auto file = media == Source::WithVideo ? "source.mp4" :
+                          media == Source::WithAttachment ? "source.mkv" : "source.m4a";
+        request.sourcePath = (directory / file).string();
         std::ofstream(request.sourcePath, std::ios::binary) << "ab";
         request.outputDirectory = directory.string();
         request.recordHistory = false;
         request.constraint.duration = DurationLimit{Rational{1, 1}};
     }
 
-    ~AudioSplit() override {
+    ~SplitProcesses() override {
         std::error_code error;
         std::filesystem::remove_all(directory, error);
     }
@@ -50,6 +56,7 @@ public:
         const auto& args = spec.arguments;
         if (spec.program == "ffmpeg") {
             writes.push_back(args);
+            prioritiesMatch = prioritiesMatch && spec.lowPriority == request.lowPriority;
             std::ofstream(args.back(), std::ios::binary).put('a');
             return result;
         }
@@ -59,14 +66,24 @@ public:
             if (source) {
                 result.stdoutText += R"(,{"stream_index":0,"pts":48000,"duration":48000,"size":1})";
             }
+            if (media == Source::WithVideo) {
+                result.stdoutText += R"(,{"stream_index":1,"pts":0,"duration":1,"size":1,"flags":"K__"},
+                                         {"stream_index":1,"pts":1,"duration":1,"size":1})";
+                if (source) {
+                    result.stdoutText += R"(,{"stream_index":1,"pts":2,"duration":1,"size":1},
+                                             {"stream_index":1,"pts":3,"duration":1,"size":1,"flags":"K__"})";
+                }
+            }
             result.stdoutText += "]}";
         } else {
-            const std::string format = attachment ? "matroska" : "mov,mp4,m4a,3gp,3g2,mj2";
+            const std::string format = media == Source::WithAttachment ? "matroska" : "mov,mp4,m4a,3gp,3g2,mj2";
             result.stdoutText = R"({"format":{"format_name":")" + format + R"(","duration":")" +
                                 (source || overLimit ? "2" : "1") + R"("},"streams":[
                 {"index":0,"codec_type":"audio","codec_name":"aac","time_base":"1/48000"})";
-            if (attachment) {
+            if (media == Source::WithAttachment) {
                 result.stdoutText += R"(,{"index":1,"codec_type":"attachment","codec_name":"ttf"})";
+            } else if (media == Source::WithVideo) {
+                result.stdoutText += R"(,{"index":1,"codec_type":"video","codec_name":"h264","time_base":"1/2"})";
             }
             result.stdoutText += "]}";
         }
@@ -78,7 +95,7 @@ public:
 } // namespace
 
 MONOSECT_TEST(single_stream_copy_trims_directly_into_each_verified_m4a_part) {
-    AudioSplit runner;
+    SplitProcesses runner;
     FFprobeService probe(runner, "ffprobe");
     JobRunner split(probe, runner, "ffmpeg");
     const auto result = split.run(runner.request, {});
@@ -100,7 +117,7 @@ MONOSECT_TEST(single_stream_copy_trims_directly_into_each_verified_m4a_part) {
 }
 
 MONOSECT_TEST(direct_copy_still_discards_a_part_over_the_duration_limit) {
-    AudioSplit runner;
+    SplitProcesses runner;
     runner.overLimit = true;
     FFprobeService probe(runner, "ffprobe");
     JobRunner split(probe, runner, "ffmpeg");
@@ -115,7 +132,7 @@ MONOSECT_TEST(direct_copy_still_discards_a_part_over_the_duration_limit) {
 }
 
 MONOSECT_TEST(a_single_timed_stream_with_an_attachment_still_needs_the_mux) {
-    AudioSplit runner(true);
+    SplitProcesses runner(Source::WithAttachment);
     FFprobeService probe(runner, "ffprobe");
     JobRunner split(probe, runner, "ffmpeg");
     const auto result = split.run(runner.request, {});
@@ -127,4 +144,39 @@ MONOSECT_TEST(a_single_timed_stream_with_an_attachment_still_needs_the_mux) {
         CHECK(std::find(mux.begin(), mux.end(), "1:1") != mux.end());
         CHECK(mux.back().ends_with(".mkv.partial"));
     }
+}
+
+MONOSECT_TEST(smart_cut_resumes_the_video_after_the_head_and_honors_process_priority) {
+    // The second part starts at 1 s between keyframes. Encode the first
+    // half-second of video and copy it from the next keyframe at 1.5 s.
+    SplitProcesses runner(Source::WithVideo);
+    runner.request.constraint.preservation = PreservationMode::SmartCut;
+    runner.request.plannerSettings.subtractFrameDurationFromDurationLimit = false;
+    runner.request.lowPriority = true;
+    FFprobeService probe(runner, "ffprobe");
+    JobRunner split(probe, runner, "ffmpeg");
+    const auto result = split.run(runner.request, {});
+    CHECK(result && result.value().succeeded);
+    CHECK(result && result.value().parts.size() == 2 && result.value().parts.back().method == SegmentMethod::SmartCut);
+    CHECK(runner.prioritiesMatch);
+    CHECK_EQ(6u, runner.writes.size());
+    if (runner.writes.size() != 6) { return; }
+
+    const auto& head = runner.writes[3];
+    const auto& body = runner.writes[4];
+    const auto& concat = runner.writes[5];
+    const Arguments maps{"-map", "0:0", "-map", "0:1"};
+    for (const auto* args : {&head, &body}) {
+        CHECK(std::search(args->begin(), args->end(), maps.begin(), maps.end()) != args->end());
+        CHECK_EQ(2, std::count(args->begin(), args->end(), "-map"));
+        CHECK_EQ("0", option(*args, "-copypriorss:a"));
+        CHECK_EQ(1, std::count(args->begin(), args->end(), "-ss"));
+    }
+    CHECK_EQ("1", option(head, "-ss"));
+    CHECK_EQ("libx264", option(head, "-c:1"));
+    CHECK_EQ("1.500000", option(body, "-ss"));
+    CHECK_EQ("copy", option(body, "-c"));
+    CHECK(option(body, "-c:1").empty());
+    CHECK_EQ("concat", option(concat, "-f"));
+    CHECK_EQ("0", option(concat, "-map"));
 }

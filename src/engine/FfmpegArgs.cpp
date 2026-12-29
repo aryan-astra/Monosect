@@ -159,6 +159,14 @@ std::vector<std::string> renderSegmentArgs(const SegmentRenderRequest& request) 
     arguments.push_back("-t");
     arguments.push_back(formatSecondsForFfmpeg(duration));
 
+    if (request.discardAudioPreroll) {
+        // Input-side seeking can read from an earlier keyframe. Drop that
+        // pre-roll only on audio. An output-side -ss 0 would also discard
+        // video keyframes whose decode timestamps precede their presentation.
+        arguments.push_back("-copypriorss:a");
+        arguments.push_back("0");
+    }
+
     // Stream selection: exactly the streams the plan names, independently of the
     // order FFmpeg would choose for -map 0.
     std::vector<int> mappedStreams = request.copiedStreams;
@@ -287,6 +295,10 @@ std::vector<std::string> concatArgs(const std::string& listPath, const std::stri
     arguments.push_back("0");
     arguments.push_back("-i");
     arguments.push_back(listPath);
+    // Both smart-cut pieces already carry the selected tracks. Automatic
+    // selection here would drop alternate audio and subtitle streams.
+    arguments.push_back("-map");
+    arguments.push_back("0");
     arguments.push_back("-c");
     arguments.push_back("copy");
     arguments.push_back("-map_metadata");

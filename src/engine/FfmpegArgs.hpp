@@ -95,6 +95,8 @@ struct SegmentRenderRequest {
     std::vector<StreamTrim> trims;
     /// True when the start position is known to be a keyframe (copy mode).
     bool startIsKeyframe = true;
+    /// Smart-cut pieces must omit copied audio preceding the requested start.
+    bool discardAudioPreroll = false;
 };
 
 [[nodiscard]] std::vector<std::string> renderSegmentArgs(const SegmentRenderRequest& request);
