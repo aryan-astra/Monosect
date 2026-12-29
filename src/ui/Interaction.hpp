@@ -20,6 +20,12 @@ public:
 
     bool moving() const { return moving_; }
 
+    float move(Transition& transition, float to, double seconds) {
+        transition.move(to, now_, enabled_ ? seconds : 0);
+        moving_ |= transition.active(now_);
+        return transition.value(now_);
+    }
+
     bool button(const char* label, ImVec2 size = {}) {
         return control(label, ImGuiCol_Button, ImGuiCol_ButtonHovered, [&] { return ImGui::Button(label, size); });
     }

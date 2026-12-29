@@ -7,9 +7,11 @@
 #include "engine/FFmpegBootstrap.hpp"
 #include "engine/ProcessRunners.hpp"
 #include "engine/WatchFolder.hpp"
+#include "ui/Appearance.hpp"
 #include "ui/Branding.hpp"
 #include "ui/Interaction.hpp"
 #include "ui/UiController.hpp"
+#include "ui/Workspace.hpp"
 #ifdef MONOSECT_VELOPACK
 #include "updates/UpdateSession.hpp"
 #endif
@@ -78,55 +80,6 @@ ImVec4 toneColor(StatusTone tone) {
         case StatusTone::Neutral: break;
     }
     return ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
-}
-
-void applyTheme() {
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 3.0f;
-    style.TabRounding = 4.0f;
-    style.ScrollbarRounding = 6.0f;
-    style.PopupRounding = 4.0f;
-    style.ChildRounding = 4.0f;
-    style.WindowPadding = ImVec2(12.0f, 12.0f);
-    style.FramePadding = ImVec2(8.0f, 5.0f);
-    style.ItemSpacing = ImVec2(8.0f, 6.0f);
-    style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
-    style.ScrollbarSize = 14.0f;
-    style.GrabMinSize = 12.0f;
-    style.WindowBorderSize = 1.0f;
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.90f, 1.0f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.50f, 0.50f, 1.0f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.10f, 0.10f, 0.10f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.09f, 0.09f, 0.09f, 0.96f);
-    c[ImGuiCol_Border] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.15f, 0.15f, 0.15f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.20f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.25f, 0.25f, 0.25f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.07f, 0.07f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.13f, 0.13f, 0.13f, 1.0f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.07f, 0.07f, 0.07f, 1.0f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.07f, 0.07f, 0.6f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.26f, 0.26f, 0.26f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.34f, 0.34f, 0.34f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.30f, 0.30f, 1.0f, 1.0f);
-    c[ImGuiCol_Separator] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_Tab] = ImVec4(0.14f, 0.14f, 0.14f, 1.0f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.30f, 0.30f, 0.30f, 0.80f);
-    c[ImGuiCol_PlotLines] = ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
-    c[ImGuiCol_PlotHistogram] = ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
-    c[ImGuiCol_TableHeaderBg] = ImVec4(0.13f, 0.13f, 0.13f, 1.0f);
-    c[ImGuiCol_TableBorderStrong] = ImVec4(0.24f, 0.24f, 0.24f, 1.0f);
-    c[ImGuiCol_TableBorderLight] = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
 }
 
 void helpMarker(const HelpTopic* topic, const std::function<void(HelpTopicId)>& open) {
@@ -372,6 +325,24 @@ public:
         return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled;
     }
 
+    void updateAppearance() {
+        float xscale = 1, yscale = 1;
+        glfwGetWindowContentScale(window_, &xscale, &yscale);
+        xscale = std::clamp(xscale, 1.0f, 4.0f);
+        if (std::abs(xscale - appearance_.scale) < 0.01f) { return; }
+        glfwSetWindowSizeLimits(window_, std::max(460, static_cast<int>(350 * xscale)),
+                                 std::max(400, static_cast<int>(310 * xscale)), GLFW_DONT_CARE, GLFW_DONT_CARE);
+        const float ratio = xscale / std::max(1.0f, appearance_.scale);
+        leftWidth_ *= ratio;
+        rightWidth_ *= ratio;
+        wchar_t windows[32768];
+        const auto n = GetWindowsDirectoryW(windows, 32768);
+        const auto fonts = n && n < 32768 ? std::filesystem::path(windows) / "Fonts" : std::filesystem::path{};
+        if (imguiReady_) { ImGui_ImplOpenGL3_DestroyFontsTexture(); }
+        appearance_.reset(xscale, fonts);
+        if (imguiReady_) { ImGui_ImplOpenGL3_CreateFontsTexture(); }
+    }
+
     bool initialize(LaunchMode mode) {
         const bool smokeTest = mode != LaunchMode::Interactive;
         // Before glfwInit: DPI awareness is set once per process and must be in place
@@ -405,7 +376,6 @@ public:
         if (window_ == nullptr) {
             return false;
         }
-        glfwSetWindowSizeLimits(window_, 460, 400, GLFW_DONT_CARE, GLFW_DONT_CARE);
         glfwMakeContextCurrent(window_);
         glfwSwapInterval(1);
 
@@ -414,34 +384,7 @@ public:
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr; // Do not litter the launch folder with imgui.ini.
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        applyTheme();
-        float xscale = 1.0f;
-        float yscale = 1.0f;
-        glfwGetWindowContentScale(window_, &xscale, &yscale);
-        // Keep the atlas small, with Greek and Cyrillic coverage for filenames.
-        static ImWchar glyphRanges[] = {
-            0x0020, 0x00FF,   // Basic Latin + Latin-1 Supplement
-            0x0100, 0x017F,   // Latin Extended-A
-            0x0370, 0x04FF,   // Greek and Cyrillic
-            0x2010, 0x2027,   // dashes and quotes used in filenames
-            0,
-        };
-        // Taken from the Windows directory rather than written as a literal absolute
-        // path: "C:\Windows\Fonts" is not the font directory on every installation,
-        // and on a relocated Windows the literal would silently fall through to the
-        // default font.
-        std::wstring windowsDir(32768, L'\0');
-        const DWORD windowsLength = GetWindowsDirectoryW(windowsDir.data(),
-                                                        static_cast<DWORD>(windowsDir.size()));
-        std::filesystem::path fontPath = L"segoeui.ttf";
-        if (windowsLength > 0 && windowsLength < windowsDir.size()) {
-            fontPath = std::filesystem::path(std::wstring(windowsDir.data(), windowsLength)) / L"Fonts" /
-                       L"segoeui.ttf";
-        }
-        if (io.Fonts->AddFontFromFileTTF(fontPath.string().c_str(), std::round(16.0f * xscale), nullptr,
-                                        glyphRanges) == nullptr) {
-            io.Fonts->AddFontDefault();
-        }
+        updateAppearance();
         ImGui_ImplGlfw_InitForOpenGL(window_, true);
         ImGui_ImplOpenGL3_Init("#version 330");
         imguiReady_ = true;
@@ -542,6 +485,7 @@ public:
                 nextPreferenceCheck = lastFrame + 2.0;
             }
             motion_.begin(lastFrame, animate && glfwGetWindowAttrib(window_, GLFW_FOCUSED));
+            updateAppearance();
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
@@ -564,6 +508,7 @@ public:
             drawStatusBar();
             drawHelpWindow();
             drawAboutWindow();
+            popupWasOpen_ = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
 
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -737,38 +682,120 @@ private:
                                      nativeWindow()));
     }
 
-    void handleShortcuts() {
-        ImGuiIO& io = ImGui::GetIO();
-        if (io.WantTextInput) {
-            return;
+    bool idle() const {
+        return controller_ && !controller_->jobRunning() && !controller_->mergeRunning();
+    }
+
+    bool canRun(bool preview) const {
+        if (!idle()) { return false; }
+        if (controller_->mergeVisible()) {
+            const auto& merge = controller_->merge();
+            return merge.inputs.size() >= 2 && mergeOutputBuffer_[0] && mergeNameBuffer_[0] &&
+                   (preview || merge.planned);
         }
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
-            chooseFiles();
-        }
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Enter)) {
-            if (controller_->mergeVisible()) {
-                controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_);
-            } else {
-                controller_->previewPlanAsync(controller_->outputDirectory());
-            }
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_F5)) {
-            if (controller_->mergeVisible()) { controller_->startMerge(); }
+        return controller_->selected() && controller_->validate().valid;
+    }
+
+    void runAction(bool preview) {
+        if (!canRun(preview)) { return; }
+        if (controller_->mergeVisible()) {
+            if (preview) { controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_); }
+            else { controller_->startMerge(); }
+        } else {
+            if (preview) { controller_->previewPlanAsync(controller_->outputDirectory()); }
             else { controller_->start(controller_->outputDirectory()); }
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    }
+
+    void handleShortcuts() {
+        if (ImGui::GetIO().WantTextInput || popupWasOpen_ ||
+            ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) { return; }
+        const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        if (showAbout_ || controller_->helpVisible()) {
+            if (escape) {
+                if (showAbout_) { showAbout_ = false; }
+                else { controller_->closeHelp(); }
+            }
+            return;
+        }
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) { chooseFiles(); }
+        else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Enter)) { runAction(true); }
+        else if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) { runAction(false); }
+        else if (escape && !controller_->cancelling()) {
             controller_->requestCancel();
             controller_->requestMergeCancel();
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_F1)) {
+        } else if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) {
             controller_->showHelp(HelpTopicId::FirstRun);
         }
     }
 
-    // ---- chrome ---------------------------------------------------------------------
+    float headerHeight() const {
+        return std::round(appearance_.scale * (ImGui::GetMainViewport()->Size.y / appearance_.scale < 610 ? 60 : 76));
+    }
+
+    void enterMerge() {
+        controller_->showMerge();
+        if (!mergeOutputBuffer_[0]) {
+            std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s", controller_->outputDirectory().c_str());
+            controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
+        }
+    }
 
     void drawMenuBar() {
-        if (ImGui::BeginMainMenuBar()) {
+        const auto* view = ImGui::GetMainViewport();
+        const float s = appearance_.scale;
+        const float height = headerHeight();
+        const float width = view->WorkSize.x;
+        const float gutter = width < 560 * s ? 12 * s : 22 * s;
+        const bool compact = width < 650 * s;
+        const bool small = width < 422 * s;
+        ImGui::SetNextWindowPos(view->WorkPos);
+        ImGui::SetNextWindowSize({width, height});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::Begin("##topbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        ImGui::PopStyleVar(3);
+        const auto p = ImGui::GetWindowPos();
+        auto* draw = ImGui::GetWindowDrawList();
+        const float mid = p.y + height * 0.5f;
+        if (!small) {
+            drawSymbol(Symbol::Mark, {p.x + gutter + 12 * s, mid}, 24 * s, ImGui::GetColorU32(ImGuiCol_Text));
+            if (!compact) {
+                ImGui::PushFont(appearance_.heading);
+                draw->AddText({p.x + gutter + 36 * s, mid - ImGui::GetFontSize() * 0.5f - s},
+                              ImGui::GetColorU32(ImGuiCol_Text), "MonoSect");
+                ImGui::PopFont();
+            }
+        }
+
+        const float square = 36 * s;
+        const float tech = compact ? square : 114 * s;
+        const float menuX = p.x + width - gutter - square;
+        const float techX = menuX - 8 * s - tech;
+        if (controller_) {
+            ImGui::PushFont(appearance_.strong);
+            const float h = std::min(height - 16 * s, 46 * s);
+            const float center = small ? (p.x + gutter + techX - 6 * s) * 0.5f : p.x + width * 0.5f;
+            const float w = std::min(238 * s, std::max(117 * s, 2 * (techX - center - 9 * s)));
+            ImGui::SetCursorScreenPos({center - w * 0.5f, mid - h * 0.5f});
+            ImGui::BeginDisabled(!idle());
+            const bool mode = modeSwitch(motion_, modeSlide_, controller_->mergeVisible(), w, h);
+            if (mode != controller_->mergeVisible()) {
+                if (mode) { enterMerge(); }
+                else { controller_->hideMerge(); }
+            }
+            ImGui::EndDisabled();
+            ImGui::PopFont();
+            ImGui::SetCursorScreenPos({techX, mid - square * 0.5f});
+            if (iconButton(motion_, "##technical", compact ? nullptr : "Technical", Symbol::Sliders,
+                           {tech, square}, technical_, "Technical details and log")) { technical_ = !technical_; }
+        }
+        ImGui::SetCursorScreenPos({menuX, mid - square * 0.5f});
+        if (iconButton(motion_, "##menu", nullptr, Symbol::Menu, {square, square}, false,
+                       "File, job, view and help")) { ImGui::OpenPopup("##commands"); }
+        if (ImGui::BeginPopup("##commands")) {
             if (ImGui::BeginMenu("File")) {
                 const bool idle = controller_ && !controller_->jobRunning() && !controller_->mergeRunning();
                 if (ImGui::MenuItem("Add files...", "Ctrl+O", false, idle)) {
@@ -791,25 +818,23 @@ private:
             }
             if (ImGui::BeginMenu("Job")) {
                 const bool running = controller_ && controller_->jobRunning();
-                const bool pausable = running && !controller_->preparing();
+                const bool pausable = running && !controller_->preparing() && !controller_->cancelling();
+                const auto phase = running ? controller_->snapshot().phase : SessionPhase::Empty;
+                const bool resume = phase == SessionPhase::Paused || phase == SessionPhase::Pausing;
                 const bool canSplit = controller_ && controller_->selected() && !running && !controller_->mergeRunning() && !controller_->mergeVisible();
                 if (ImGui::MenuItem("Read the selected source", nullptr, false, canSplit)) {
                     controller_->probeSelectedAsync();
                 }
-                if (ImGui::MenuItem("Preview plan", "Ctrl+Enter", false, canSplit)) {
-                    controller_->previewPlanAsync(controller_->outputDirectory());
-                }
-                if (ImGui::MenuItem("Start", "F5", false, canSplit)) {
-                    controller_->start(controller_->outputDirectory());
-                }
+                if (ImGui::MenuItem("Preview plan", "Ctrl+Enter", false, canRun(true))) { runAction(true); }
+                if (ImGui::MenuItem("Start", "F5", false, canRun(false))) { runAction(false); }
                 ImGui::Separator();
-                if (ImGui::MenuItem("Pause at the next part boundary", nullptr, false, pausable && controller_->snapshot().phase != SessionPhase::Paused)) {
+                if (ImGui::MenuItem("Pause after this part", nullptr, false, pausable && !resume)) {
                     controller_->requestPause();
                 }
-                if (ImGui::MenuItem("Resume", nullptr, false, pausable && controller_->snapshot().phase == SessionPhase::Paused)) {
+                if (ImGui::MenuItem("Resume", nullptr, false, pausable && resume)) {
                     controller_->requestResume();
                 }
-                if (ImGui::MenuItem("Cancel", "Esc", false, running || (controller_ && controller_->mergeRunning()))) {
+                if (ImGui::MenuItem("Cancel", "Esc", false, controller_ && !idle() && !controller_->cancelling())) {
                     controller_->requestCancel();
                     controller_->requestMergeCancel();
                 }
@@ -832,17 +857,14 @@ private:
                         controller_->showHelp(HelpTopicId::SizeLimit);
                     }
                 }
-                ImGui::Separator();
-                ImGui::MenuItem("About MonoSect", nullptr, &showAbout_);
+
                 ImGui::EndMenu();
             }
-            if (controller_) {
-                const float width = ImGui::CalcTextSize("Technical").x + ImGui::GetFrameHeight() + 32;
-                ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - width));
-                motion_.checkbox("Technical", &technical_);
-            }
-            ImGui::EndMainMenuBar();
+            ImGui::Separator();
+            ImGui::MenuItem("About and updates", nullptr, &showAbout_);
+            ImGui::EndPopup();
         }
+        ImGui::End();
     }
 
     bool loadLogo() {
@@ -870,9 +892,11 @@ private:
         ImGui::Spacing();
     }
 
+    float splitterWidth() const { return 14 * appearance_.scale; }
+
     void dragColumnSplitter(const char* id, float& width, float direction) {
         ImGui::SameLine(0.0f, 0.0f);
-        ImGui::InvisibleButton(id, ImVec2(kSplitterWidth, ImGui::GetContentRegionAvail().y));
+        ImGui::InvisibleButton(id, ImVec2(splitterWidth(), ImGui::GetContentRegionAvail().y));
         const bool active = ImGui::IsItemActive();
         const bool highlighted = active || ImGui::IsItemHovered();
         if (highlighted) { ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); }
@@ -880,8 +904,10 @@ private:
         const ImVec2 a = ImGui::GetItemRectMin();
         const ImVec2 b = ImGui::GetItemRectMax();
         const float x = (a.x + b.x) * 0.5f;
-        ImGui::GetWindowDrawList()->AddLine({x, a.y}, {x, b.y},
-            motion_.splitter(active, highlighted));
+        const float y = (a.y + b.y) * 0.5f;
+        const float r = std::min((b.y - a.y) * 0.35f, 18 * appearance_.scale);
+        ImGui::GetWindowDrawList()->AddLine({x, y - r}, {x, y + r},
+            motion_.splitter(active, highlighted), 3 * appearance_.scale);
         ImGui::SameLine(0.0f, 0.0f);
     }
 
@@ -905,11 +931,16 @@ private:
     void drawDockspace() {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         const float statusBarHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().WindowPadding.y;
-        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x, viewport->WorkPos.y));
-        ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, viewport->WorkSize.y - statusBarHeight));
+        const float header = headerHeight();
+        ImGui::SetNextWindowPos({viewport->WorkPos.x, viewport->WorkPos.y + header});
+        ImGui::SetNextWindowSize({viewport->WorkSize.x, std::max(1.f, viewport->WorkSize.y - header - statusBarHeight)});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18 * appearance_.scale, 1));
         ImGui::Begin("##workspace", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        ImGui::PopStyleVar(3);
 
         if (!controller_) {
             drawLogo();
@@ -920,8 +951,13 @@ private:
 
         const bool merging = controller_->mergeVisible();
         if (!merging && !controller_->jobRunning()) { drainWatchedFiles(); }
-        const bool home = !merging && !controller_->selected() && !controller_->jobRunning();
+        const bool home = merging ? controller_->merge().inputs.empty() && !controller_->mergeRunning()
+                                  : !controller_->selected() && !controller_->jobRunning();
         const float total = ImGui::GetContentRegionAvail().x;
+        const float kSplitterWidth = splitterWidth();
+        const float kMinLeftWidth = 346 * appearance_.scale;
+        const float kMinMiddleWidth = 367 * appearance_.scale;
+        const float kMinRightWidth = 316 * appearance_.scale;
         const float minLeft = merging || home ? 0.0f : kMinLeftWidth + kSplitterWidth;
         const bool sidebar = (technical_ || showResources_ || showHistory_) &&
                              total >= minLeft + kMinMiddleWidth + kMinRightWidth + kSplitterWidth;
@@ -948,11 +984,13 @@ private:
             rightWidth_ = std::clamp(rightWidth_, kMinRightWidth, remaining - kMinMiddleWidth - kSplitterWidth);
             remaining -= rightWidth_ + kSplitterWidth;
         }
-        if (!stacked) { ImGui::BeginChild("##task", ImVec2(remaining, 0), ImGuiChildFlags_Border); }
-        if (merging) {
+        if (!stacked) {
+            ImGui::BeginChild(home ? "##home" : "##task", {remaining, 0}, ImGuiChildFlags_Borders);
+        }
+        if (home) {
+            drawHome(merging);
+        } else if (merging) {
             reveal(mergePanel_, [this] { drawMergePanel(); });
-        } else if (home) {
-            drawHome();
         } else {
             reveal(runPanel_, [this] { drawRunPanel(); });
             if (controller_->preview() && controller_->snapshot().parts.empty()) {
@@ -981,8 +1019,11 @@ private:
         const float height = font + 2 * ImGui::GetStyle().WindowPadding.y;
         ImGui::SetNextWindowPos({viewport->WorkPos.x, viewport->WorkPos.y + viewport->WorkSize.y - height});
         ImGui::SetNextWindowSize({viewport->WorkSize.x, height});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
         ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                           ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        ImGui::PopStyleVar(2);
         const bool wide = ImGui::GetContentRegionAvail().x > font * 35;
         std::string action = wide ? "MonoSect " + version_ : "v" + version_;
         StatusTone accent = StatusTone::Neutral;
@@ -1273,43 +1314,66 @@ private:
         ImGui::EndDisabled();
     }
 
-    void drawMergeButton(ImVec2 size = {}) {
-        if (motion_.button("Merge files", size)) {
-            controller_->showMerge();
-            if (mergeOutputBuffer_[0] == '\0') {
-                std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s",
-                              controller_->outputDirectory().c_str());
-                controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
-            }
+    void drawHome(bool merging) {
+        const auto room = ImGui::GetContentRegionAvail();
+        const float s = appearance_.scale;
+        const float x = ImGui::GetCursorPosX() + room.x * 0.5f;
+        const float y = ImGui::GetCursorPosY();
+        const int frame = ImGui::GetFrameCount();
+        if (homeFrame_ != frame - 1) { intro_.reset(0); }
+        homeFrame_ = frame;
+        const float reveal = motion_.move(intro_, 1, 0.355);
+        const auto waveWidth = std::max(1.f, std::min(740 * s, room.x * 0.86f));
+        const bool compact = room.y < 380 * s;
+        const bool tiny = room.x < 345 * s || room.y < 200 * s;
+        const float waveHeight = tiny ? 0.f : std::min(waveWidth * 0.23f, room.y * 0.245f);
+        const auto title = compact || tiny ? appearance_.heading : appearance_.title;
+        const auto textHeight = ImGui::GetFontSize();
+        const float gap = (compact ? 12 : 25) * s;
+        const float buttonHeight = (compact ? 40 : 48) * s;
+        const float content = waveHeight + (waveHeight > 0 ? gap : 0) + title->FontSize +
+                              2 * textHeight + gap + buttonHeight + 24 * s;
+        float line = y + std::max(0.f, (room.y - content) * 0.46f);
+        const auto start = ImGui::GetCursorScreenPos();
+        if (waveHeight > 0) {
+            drawWaveform({start.x + room.x * 0.5f, start.y + line - y + waveHeight * 0.5f + (1 - reveal) * 8 * s},
+                         waveWidth, waveHeight, modeSlide_.value(glfwGetTime()), reveal);
+            line += waveHeight + gap;
         }
-    }
-
-    void drawHome() {
-        const ImVec2 room = ImGui::GetContentRegionAvail();
-        const float font = ImGui::GetFontSize();
-        const float width = std::min(room.x, font * 24.0f);
-        const float x = ImGui::GetCursorPosX() + (room.x - width) * 0.5f;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (room.y - font * 21.0f) * 0.42f));
-        drawLogo();
-        ImGui::SetCursorPosX(x);
-        const ImVec2 size(width, font * 2.7f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.34f, 0.59f, 1.0f));
-        const bool open = motion_.button("Choose a file to split", size);
-        ImGui::PopStyleColor();
-        if (open) { chooseFiles(); }
-        ImGui::SetCursorPosX(x);
-        drawMergeButton(size);
-        const char* hint = "Drop a file to split it or press Ctrl+O";
-        ImGui::SetCursorPosX(x + std::max(0.0f, (width - ImGui::CalcTextSize(hint).x) * 0.5f));
-        ImGui::TextDisabled("%s", hint);
+        const auto centered = [&](const char* label, ImFont* font, bool muted) {
+            ImGui::PushFont(font);
+            const auto w = ImGui::CalcTextSize(label).x;
+            ImGui::SetCursorPos({std::max(start.x - ImGui::GetWindowPos().x, x - w * 0.5f), line});
+            if (muted) { ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); }
+            ImGui::TextWrapped("%s", label);
+            if (muted) { ImGui::PopStyleColor(); }
+            ImGui::PopFont();
+            line += ImGui::GetItemRectSize().y;
+        };
+        centered(merging ? "Merge files" : "Split a file", title, false);
+        line += 8 * s;
+        if (tiny) {
+            centered(merging ? "Join compatible clips." : "Cut by size or time.", appearance_.body, true);
+        } else {
+            centered(merging ? "Join compatible clips in the order you choose."
+                             : "Divide video or audio by file size or duration.", appearance_.body, true);
+        }
+        line += gap;
+        const float w = std::min(room.x, 204 * s);
+        ImGui::SetCursorPos({x - w * 0.5f, line});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11 * s);
+        if (primaryButton(motion_, merging ? "Choose files" : "Choose file", {w, buttonHeight}, appearance_.strong)) {
+            chooseFiles();
+        }
+        ImGui::PopStyleVar();
+        line += buttonHeight + 13 * s;
+        centered(tiny ? "Ctrl + O" : merging ? "Or drop files here   ·   Ctrl + O" : "Or drop a file here   ·   Ctrl + O",
+                 appearance_.body, true);
     }
 
     void drawRunPanel() {
         ImGui::SeparatorText("Split");
         const bool running = controller_->jobRunning();
-        ImGui::BeginDisabled(running);
-        drawMergeButton();
-        ImGui::EndDisabled();
         if (!controller_->selected()) { return; }
         const float buttonWidth = std::max(80.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
@@ -1653,15 +1717,6 @@ private:
         ImGui::BeginDisabled(busy);
 
         ImGui::SeparatorText("Merge");
-        if (motion_.button("Back to splitting")) {
-            controller_->hideMerge();
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::BeginTooltip();
-            ImGui::TextUnformatted("Switches back to the split panel. Nothing is lost.");
-            ImGui::EndTooltip();
-        }
-
         ImGui::TextWrapped("Drop files here or choose Add files. Files join in the order shown.");
 
         // Apply a single edit after drawing so row indexes stay valid.
@@ -2253,51 +2308,68 @@ private:
         ImGui::EndChild();
     }
 
+    void positionDialog(float width, float height) const {
+        const auto* view = ImGui::GetMainViewport();
+        const float margin = 12 * appearance_.scale;
+        const ImVec2 limit{std::max(1.f, view->WorkSize.x - 2 * margin), std::max(1.f, view->WorkSize.y - 2 * margin)};
+        ImGui::SetNextWindowPos(view->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize({std::min(width * appearance_.scale, limit.x),
+                                  std::min(height * appearance_.scale, limit.y)});
+    }
+
+    static constexpr ImGuiWindowFlags dialogFlags =
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
+
     void drawHelpWindow() {
         if (!controller_ || !controller_->helpVisible()) {
             return;
         }
-        ImGui::SetNextWindowSize(ImVec2(860.0f, 620.0f), ImGuiCond_FirstUseEver);
+        positionDialog(890, 650);
         bool open = true;
-        if (ImGui::Begin("Help##helpwindow", &open)) {
+        if (ImGui::Begin("Help##helpwindow", &open, dialogFlags)) {
             ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(helpFade_, ImGui::IsWindowAppearing()));
-            ImGui::SetNextItemWidth(320.0f);
-            if (ImGui::InputTextWithHint("##helpsearch", "search the help", helpQueryBuffer_,
-                                         sizeof(helpQueryBuffer_))) {
+            const float font = ImGui::GetFontSize();
+            const bool compact = ImGui::GetContentRegionAvail().x < font * 36;
+            if (controller_->helpQuery().empty()) { helpQueryBuffer_[0] = '\0'; }
+            ImGui::SetNextItemWidth(-font * 5.2f);
+            if (ImGui::InputTextWithHint("##helpsearch", "Search help", helpQueryBuffer_, sizeof(helpQueryBuffer_))) {
                 controller_->setHelpQuery(helpQueryBuffer_);
             }
+            const auto& results = controller_->helpResults();
             ImGui::SameLine();
-            ImGui::TextDisabled("%zu topic(s)", controller_->helpResults().empty()
-                                                    ? HelpContent::topics().size()
-                                                    : controller_->helpResults().size());
-            ImGui::Separator();
-            ImGui::BeginChild("##topics", ImVec2(260.0f, 0.0f), ImGuiChildFlags_Border);
-            // Copied, not referenced.  helpResults() hands back a reference into the
-            // controller, and showHelp() - called from inside this very loop - clears
-            // that vector.  The stored end iterator then pointed into a vector that had
-            // just been emptied, and the user-visible consequence was that clicking a
-            // search result wiped the result list while the search box still showed the
-            // query: a list that disappeared because it had been used.
-            const std::vector<const HelpTopic*> results =
-                helpQueryBuffer_[0] == '\0' ? allTopics() : controller_->helpResults();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%zu %s", results.size(), results.size() == 1 ? "topic" : "topics");
+            if (results.empty()) {
+                ImGui::Spacing();
+                ImGui::TextWrapped("No matching topics. Try a shorter search or clear the search box.");
+                if (motion_.button("Show all topics")) { controller_->setHelpQuery({}); }
+                ImGui::PopStyleVar();
+                ImGui::End();
+                return;
+            }
+            const auto listHeight = compact ? std::min(6 * font, ImGui::GetContentRegionAvail().y * 0.34f) : 0.f;
+            ImGui::BeginChild("##topics", {compact ? 0.f : 15 * font, listHeight}, ImGuiChildFlags_Borders);
             for (const HelpTopic* topic : results) {
                 if (topic == nullptr) {
                     continue;
                 }
                 const bool selected = controller_->helpTopic() == topic;
                 if (ImGui::Selectable(topic->title.c_str(), selected)) {
-                    controller_->showHelp(topic->id);
+                    controller_->selectHelpTopic(topic->id);
                 }
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                     ImGui::SetTooltip("%s", topic->oneLine.c_str());
                 }
             }
             ImGui::EndChild();
-            ImGui::SameLine();
-            ImGui::BeginChild("##topicbody", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Border);
+            if (!compact) { ImGui::SameLine(); }
+            ImGui::BeginChild("##topicbody", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
             const HelpTopic* topic = controller_->helpTopic();
             if (topic != nullptr) {
-                ImGui::TextColored(toneColor(StatusTone::Working), "%s", topic->title.c_str());
+                if (lastTopic_ != topic) { ImGui::SetScrollY(0); lastTopic_ = topic; }
+                ImGui::PushFont(appearance_.heading);
+                ImGui::TextWrapped("%s", topic->title.c_str());
+                ImGui::PopFont();
                 ImGui::TextWrapped("%s", topic->oneLine.c_str());
                 ImGui::Separator();
                 ImGui::TextWrapped("%s", topic->body.c_str());
@@ -2311,10 +2383,7 @@ private:
                         if (other == nullptr) {
                             continue;
                         }
-                        if (motion_.button(other->title.c_str())) {
-                            controller_->showHelp(other->id);
-                        }
-                        ImGui::SameLine();
+                        if (motion_.button(other->title.c_str())) { controller_->showHelp(other->id); }
                     }
                     ImGui::NewLine();
                 }
@@ -2328,26 +2397,10 @@ private:
         }
     }
 
-    static const std::vector<const HelpTopic*>& allTopics() {
-        static std::vector<const HelpTopic*> topics = [] {
-            std::vector<const HelpTopic*> pointers;
-            for (const HelpTopic& topic : HelpContent::topics()) {
-                pointers.push_back(&topic);
-            }
-            return pointers;
-        }();
-        return topics;
-    }
-
     void drawAboutWindow() {
-        if (!showAbout_) {
-            return;
-        }
-        const auto* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(std::min(580.0f, viewport->WorkSize.x - 24.0f),
-                                        std::min(390.0f, viewport->WorkSize.y - 24.0f)), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("About MonoSect", &showAbout_)) {
+        if (!showAbout_) { return; }
+        positionDialog(610, 530);
+        if (ImGui::Begin("About and updates##about", &showAbout_, dialogFlags)) {
             ImGui::PushStyleVar(ImGuiStyleVar_Alpha, motion_.reveal(aboutFade_, ImGui::IsWindowAppearing()));
             ImGui::Text("MonoSect %s", version_.c_str());
             ImGui::TextWrapped("Split by file size or duration, or join compatible media. Files stay on this computer.");
@@ -2442,18 +2495,19 @@ private:
     updates::UpdateSnapshot updateState_;
 #endif
     Interaction motion_;
+    Transition modeSlide_;
+    Transition intro_;
+    int homeFrame_ = -1;
+    bool popupWasOpen_ = false;
     Panel sourcePanel_, runPanel_, mergePanel_, planPanel_, resultsPanel_;
     Panel technicalPanel_, historyPanel_, resourcesPanel_, logPanel_;
     Transition aboutFade_, helpFade_;
     GLFWwindow* window_ = nullptr;
     bool comInitialized_ = false;
 
-    static constexpr float kSplitterWidth = 7.0f;
-    static constexpr float kMinLeftWidth = 320.0f;
-    static constexpr float kMinRightWidth = 320.0f;
-    static constexpr float kMinMiddleWidth = 360.0f;
-    float leftWidth_ = 420.0f;
-    float rightWidth_ = 380.0f;
+    float leftWidth_ = 398.0f;
+    float rightWidth_ = 352.0f;
+    Appearance appearance_;
     bool imguiReady_ = false;
     std::string version_;
     std::filesystem::path executableDirectory_;
@@ -2507,6 +2561,7 @@ private:
     char mergeOutputBuffer_[kPathBufferSize] = {};
     char mergeNameBuffer_[256] = {};
     char historyFilter_[64] = {};
+    const HelpTopic* lastTopic_ = nullptr;
     char helpQueryBuffer_[128] = {};
     int sizeUnitIndex_ = 1;
     bool sizeLimitEnabled_ = true;
