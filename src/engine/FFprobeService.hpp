@@ -31,11 +31,18 @@ public:
     /// every written part.
     [[nodiscard]] Result<MediaModel> probe(const std::filesystem::path& path,
                                            const CancelCheck& shouldCancel = {});
+    /// Request codec configuration hashes when checking merge compatibility.
+    [[nodiscard]] Result<MediaModel> probe(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                           bool hashExtradata);
 
     /// Packet index for a file.  Requires timestamps, so it is only run on files
     /// the container probe already accepted.
     [[nodiscard]] Result<PacketIndex> packetIndex(const std::filesystem::path& path,
                                                   const CancelCheck& shouldCancel = {});
+    /// A callback requests a fresh scan. Hashes are delivered on the stdout
+    /// reader thread and are not cached. Discard them if the scan fails.
+    [[nodiscard]] Result<PacketIndex> packetIndex(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                                  const PacketHashCallback& onHash);
 
     /// Convenience: probe + index in one call.
     [[nodiscard]] Result<ProbeSnapshot> probeAll(const std::filesystem::path& path,
@@ -69,9 +76,12 @@ private:
     struct CacheEntry {
         MediaModel model;
         std::optional<PacketIndex> index;
+        bool hashedExtradata = false;
     };
 
     [[nodiscard]] Result<CacheKey> keyFor(const std::filesystem::path& path) const;
+    [[nodiscard]] Result<CacheEntry*> readContainer(const std::filesystem::path& path, const CacheKey& key,
+                                                    const CancelCheck& shouldCancel, bool hashExtradata);
 
     IProcessRunner& runner_;
     std::string ffprobePath_;

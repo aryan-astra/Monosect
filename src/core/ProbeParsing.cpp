@@ -1,8 +1,8 @@
 #include "core/ProbeParsing.hpp"
 
-#include <cctype>
-
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <limits>
 
@@ -10,6 +10,86 @@ namespace monosect::core {
 namespace {
 
 constexpr std::int64_t kTicksPerSecondFallback = 1000;
+constexpr std::string_view kSha256Prefix = "SHA256:";
+
+bool validSha256(std::string_view hash) {
+    if (!hash.starts_with(kSha256Prefix) || hash.size() != kSha256Prefix.size() + 64) {
+        return false;
+    }
+    hash.remove_prefix(kSha256Prefix.size());
+    return std::all_of(hash.begin(), hash.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+}
+
+// Recognize only a complete row from ffprobe's json=compact=1 writer. The
+// common case needs no packet buffer or JSON tree. A split row, side data,
+// alternate field order or any other mismatch goes to the regular JSON reader
+// with the original bytes intact. Both paths use the same checked index builder.
+std::size_t readCompactPacket(std::string_view row, PacketRecord& record, std::string_view* hash) {
+    const std::size_t initialSize = row.size();
+    const auto consume = [&](std::string_view literal) {
+        if (!row.starts_with(literal)) {
+            return false;
+        }
+        row.remove_prefix(literal.size());
+        return true;
+    };
+    const auto integer = [&](auto& value) {
+        const auto result = std::from_chars(row.data(), row.data() + row.size(), value);
+        if (result.ec != std::errc{}) {
+            return false;
+        }
+        const auto digits = row.data() + (row.front() == '-');
+        if (*digits == '0' && result.ptr != digits + 1) {
+            return false;
+        }
+        row.remove_prefix(static_cast<std::size_t>(result.ptr - row.data()));
+        return true;
+    };
+
+    if (!consume(R"({ "stream_index": )") || !integer(record.streamIndex)) {
+        return 0;
+    }
+    record.hasPts = consume(R"(, "pts": )");
+    if (record.hasPts && !integer(record.ptsTicks)) {
+        return 0;
+    }
+    record.hasDts = consume(R"(, "dts": )");
+    if (record.hasDts && !integer(record.dtsTicks)) {
+        return 0;
+    }
+    record.hasDuration = consume(R"(, "duration": )");
+    if (record.hasDuration && !integer(record.durationTicks)) {
+        return 0;
+    }
+    if (!consume(R"(, "size": ")") || !integer(record.sizeBytes) || !consume("\"")) {
+        return 0;
+    }
+    if (consume(R"(, "pos": ")") && (!integer(record.filePosition) || !consume("\""))) {
+        return 0;
+    }
+    if (!consume(R"(, "flags": ")")) {
+        return 0;
+    }
+    const auto flags = row.substr(0, row.find('"'));
+    if (!std::all_of(flags.begin(), flags.end(), [](char c) { return c == '_' || (c >= 'A' && c <= 'Z'); })) {
+        return 0;
+    }
+    row.remove_prefix(flags.size());
+    if (hash && consume(R"(", "data_hash": ")")) {
+        *hash = row.substr(0, row.find('"'));
+        if (hash->find('\\') != std::string_view::npos) {
+            return 0; // JSON escapes need the full reader.
+        }
+        row.remove_prefix(hash->size());
+    }
+    if (!consume("\" }")) {
+        return 0;
+    }
+    record.flags = PacketRecord::parseFlags(flags);
+    return initialSize - row.size();
+}
 
 std::int64_t parseRationalTicks(const std::string& text, const Rational& timebase, bool* ok) {
     *ok = false;
@@ -104,6 +184,10 @@ std::string parseFfprobeText(const JsonValue& parent, const char* key) {
 }
 
 std::vector<std::string> probeArguments(const std::string& path, bool wantChapters) {
+    return probeArguments(path, wantChapters, false);
+}
+
+std::vector<std::string> probeArguments(const std::string& path, bool wantChapters, bool hashExtradata) {
     // `-show_streams -show_format` returns the complete documented field set; the
     // parser reads it by name.  `-v error` keeps stderr free for real problems,
     // `-of json` is the documented stable machine format.
@@ -114,18 +198,29 @@ std::vector<std::string> probeArguments(const std::string& path, bool wantChapte
     if (wantChapters) {
         arguments.push_back("-show_chapters");
     }
+    if (hashExtradata) {
+        arguments.insert(arguments.end(), {"-show_data_hash", "sha256"});
+    }
     arguments.push_back("-i");
     arguments.push_back(path);
     return arguments;
 }
 
 std::vector<std::string> packetIndexArguments(const std::string& path, int streamIndex) {
+    return packetIndexArguments(path, streamIndex, false);
+}
+
+std::vector<std::string> packetIndexArguments(const std::string& path, int streamIndex, bool hashPayloads) {
     // A later -show_packets would re-enable every field, including decimal
     // timestamps we never read. Keep the exact integer ticks and flags only.
     std::vector<std::string> arguments{
         "-hide_banner", "-v", "error", "-print_format", "json=compact=1",
         "-show_packets", "-show_entries", "packet=stream_index,pts,dts,duration,size,pos,flags",
     };
+    if (hashPayloads) {
+        arguments.back() += ",data_hash";
+        arguments.insert(arguments.end(), {"-show_data_hash", "sha256"});
+    }
     if (streamIndex >= 0) {
         arguments.push_back("-select_streams");
         arguments.push_back(std::to_string(streamIndex));
@@ -135,11 +230,21 @@ std::vector<std::string> packetIndexArguments(const std::string& path, int strea
     return arguments;
 }
 
+void PacketStreamParser::emitHash(int streamIndex, std::string_view hash) {
+    if (!validSha256(hash)) {
+        error_ = Error{ErrorCode::VerificationFailed, "ffprobe did not return a complete SHA-256 packet hash.",
+                       "stream " + std::to_string(streamIndex), "The file was not published."};
+        return;
+    }
+    if (auto status = onHash_(streamIndex, hash.substr(kSha256Prefix.size())); !status.ok()) {
+        error_ = std::move(status.error);
+    }
+}
+
 void PacketStreamParser::feed(std::string_view bytes) {
-    // Only frame complete objects here. The strict JSON parser still validates
-    // each object, nested side data and the surrounding document.
     constexpr std::size_t maxObjectBytes = 1024 * 1024;
-    for (const char c : bytes) {
+    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+        const char c = bytes[offset];
         if (!error_.empty()) {
             return;
         }
@@ -164,6 +269,21 @@ void PacketStreamParser::feed(std::string_view bytes) {
             } else if (c == ',' && state_ == State::Separator) {
                 state_ = State::NextPacket;
             } else if (c == '{' && state_ != State::Separator) {
+                // Bound speculative reads even for malformed numbers and flags.
+                PacketRecord record;
+                std::string_view hash;
+                if (const auto length = readCompactPacket(bytes.substr(offset, 320), record, onHash_ ? &hash : nullptr)) {
+                    if (auto status = builder_.append(record); !status.ok()) {
+                        error_ = std::move(status.error);
+                        return;
+                    }
+                    if (onHash_) {
+                        emitHash(record.streamIndex, hash);
+                    }
+                    offset += length - 1;
+                    state_ = State::Separator;
+                    continue;
+                }
                 packet_.push_back(c);
                 depth_ = 1;
                 state_ = State::Object;
@@ -195,6 +315,11 @@ void PacketStreamParser::feed(std::string_view bytes) {
             if (auto status = builder_.append(parsed.value()); !status.ok()) {
                 error_ = std::move(status.error);
                 return;
+            }
+            if (onHash_) {
+                // The builder has already validated this stream index.
+                const auto index = parseFfprobeInteger(parsed.value(), "stream_index").value();
+                emitHash(static_cast<int>(index), parsed.value().stringOr("data_hash"));
             }
             packet_.clear();
             state_ = State::Separator;
@@ -269,6 +394,9 @@ Result<MediaModel> parseContainerModel(const JsonValue& root, const std::string&
         }
         stream.kind = streamKindFromFfprobe(parseFfprobeText(element, "codec_type"));
         stream.codecName = parseFfprobeText(element, "codec_name");
+        if (auto hash = element.stringOr("extradata_hash"); validSha256(hash)) {
+            stream.extradataHash = std::move(hash);
+        }
         stream.codecLongName = parseFfprobeText(element, "codec_long_name");
         stream.profile = parseFfprobeText(element, "profile");
         stream.codecTag = parseFfprobeText(element, "codec_tag_string");

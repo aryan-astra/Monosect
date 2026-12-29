@@ -96,6 +96,11 @@ Result<std::string> FFprobeService::version() {
 }
 
 Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path, const CancelCheck& shouldCancel) {
+    return probe(path, shouldCancel, false);
+}
+
+Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                        bool hashExtradata) {
     if (shouldCancel && shouldCancel()) {
         return Error{ErrorCode::ProcessCanceled, "The container probe was cancelled."};
     }
@@ -103,14 +108,25 @@ Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path, cons
     if (!key.has_value()) {
         return failure<MediaModel>(key.error());
     }
-    if (const auto found = cache_.find(key.value()); found != cache_.end()) {
+    if (const auto found = cache_.find(key.value());
+        found != cache_.end() && (!hashExtradata || found->second.hashedExtradata)) {
         ++stats_.cacheHits;
         return found->second.model;
     }
+    auto entry = readContainer(path, key.value(), shouldCancel, hashExtradata);
+    if (!entry) {
+        return entry.error();
+    }
+    return entry.value()->model;
+}
 
+Result<FFprobeService::CacheEntry*> FFprobeService::readContainer(const std::filesystem::path& path,
+                                                                  const CacheKey& key,
+                                                                  const CancelCheck& shouldCancel,
+                                                                  bool hashExtradata) {
     ProcessSpec spec;
     spec.program = ffprobePath_;
-    spec.arguments = probeArguments(path.string(), /*wantChapters=*/true);
+    spec.arguments = probeArguments(key.path, /*wantChapters=*/true, hashExtradata);
     spec.captureStdout = true;
     ProcessCallbacks callbacks;
     callbacks.shouldCancel = shouldCancel;
@@ -122,25 +138,30 @@ Result<MediaModel> FFprobeService::probe(const std::filesystem::path& path, cons
         return Error{ErrorCode::ProcessCanceled, "The container probe was cancelled."};
     }
     if (!result.launched || result.exitCode != 0) {
-        return failure<MediaModel>(interpretProbeFailure(result, path));
+        return interpretProbeFailure(result, path);
     }
 
     auto document = parseJson(result.stdoutText);
     if (!document.has_value()) {
-        return failure<MediaModel>(document.error());
+        return document.error();
     }
 
-    std::error_code error;
-    const ByteCount size = static_cast<ByteCount>(std::filesystem::file_size(path, error));
-    auto model = parseContainerModel(document.value(), path.string(), error ? 0 : size);
+    auto model = parseContainerModel(document.value(), key.path, static_cast<ByteCount>(key.size));
     if (!model.has_value()) {
-        return model;
+        return model.error();
     }
-    cache_[key.value()] = CacheEntry{model.value(), std::nullopt};
-    return model;
+    // Replaced files must not retain their old, potentially large packet tables.
+    forget(path);
+    auto entry = cache_.emplace(key, CacheEntry{std::move(model.value()), std::nullopt, hashExtradata});
+    return &entry.first->second;
 }
 
 Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& path, const CancelCheck& shouldCancel) {
+    return packetIndex(path, shouldCancel, {});
+}
+
+Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                               const PacketHashCallback& onHash) {
     if (shouldCancel && shouldCancel()) {
         return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
     }
@@ -148,29 +169,28 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     if (!key.has_value()) {
         return failure<PacketIndex>(key.error());
     }
-    if (const auto found = cache_.find(key.value());
-        found != cache_.end() && found->second.index.has_value()) {
-        ++stats_.cacheHits;
-        return *found->second.index;
-    }
-
-    MediaModel model;
+    CacheEntry* entry;
     if (const auto found = cache_.find(key.value()); found != cache_.end()) {
-        model = found->second.model;
+        entry = &found->second;
+        if (!onHash && entry->index) {
+            ++stats_.cacheHits;
+            return *entry->index;
+        }
     } else {
-        auto probed = probe(path, shouldCancel);
+        auto probed = readContainer(path, key.value(), shouldCancel, false);
         if (!probed.has_value()) {
             return failure<PacketIndex>(probed.error());
         }
-        model = probed.value();
+        entry = probed.value();
     }
 
-    PacketStreamParser parser(model);
+    auto& model = entry->model;
+    PacketStreamParser parser(model, onHash);
     bool streamed = false;
     bool parseFailed = false;
     ProcessSpec spec;
     spec.program = ffprobePath_;
-    spec.arguments = packetIndexArguments(path.string());
+    spec.arguments = packetIndexArguments(key.value().path, -1, static_cast<bool>(onHash));
     // The stdout reader runs on its own thread. Drain it even on failure and
     // inspect the parser only after run() has joined that thread.
     spec.onStdoutBytes = [&](const char* data, std::size_t count) {
@@ -196,11 +216,11 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
         return failure<PacketIndex>(interpretProbeFailure(result, path));
     }
 
+    if (!streamed) {
+        spec.onStdoutBytes(result.stdoutText.data(), result.stdoutText.size());
+    }
     if (parseFailed) {
         return Error{ErrorCode::ProbeFailed, "The packet index could not be built in memory."};
-    }
-    if (!streamed) {
-        parser.feed(result.stdoutText);
     }
     auto index = parser.finish();
     if (shouldCancel && shouldCancel()) {
@@ -217,7 +237,7 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
                      "MP4 first."};
     }
     const std::size_t untimed = index.value().untimedPacketCount();
-    if (untimed > 0) {
+    if (untimed > 0 && !entry->index) {
         // Recorded in the model's warnings so the plan can say it.
         model.warnings.push_back(std::to_string(untimed) +
                                  " packet(s) carry no usable timestamp; they are counted in the file size but not "
@@ -239,9 +259,7 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
         model.isStillImage = true;
     }
 
-    auto& entry = cache_[key.value()];
-    entry.model = model;
-    entry.index = index.value();
+    entry->index = index.value();
     return index;
 }
 

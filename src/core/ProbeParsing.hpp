@@ -18,7 +18,10 @@
 #include "core/PacketIndex.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace monosect::core {
@@ -37,8 +40,11 @@ struct ProbeSnapshot {
 /// Builds the argument list for the container probe.  No shell is involved: the
 /// list is passed to CreateProcessW/execv as it is.
 [[nodiscard]] std::vector<std::string> probeArguments(const std::string& path, bool wantChapters);
+[[nodiscard]] std::vector<std::string> probeArguments(const std::string& path, bool wantChapters, bool hashExtradata);
 /// Builds the argument list for the packet index run.
 [[nodiscard]] std::vector<std::string> packetIndexArguments(const std::string& path, int streamIndex = -1);
+[[nodiscard]] std::vector<std::string> packetIndexArguments(const std::string& path, int streamIndex,
+                                                          bool hashPayloads);
 
 /// Parses `{ "streams": [...], "format": {...}, "chapters": [...] }`.
 [[nodiscard]] Result<MediaModel> parseContainerModel(const JsonValue& root, const std::string& path,
@@ -48,17 +54,24 @@ struct ProbeSnapshot {
 [[nodiscard]] Result<PacketIndex> parsePacketSection(const JsonValue& root, const MediaModel& model,
                                                      std::size_t* packetsWithoutTimestamp = nullptr);
 
+/// Receives the stream index and 64 hexadecimal SHA-256 digits in demux order.
+/// The view is valid only for the duration of the call.
+using PacketHashCallback = std::function<Status(int, std::string_view)>;
+
 /// Reads the packet-only ffprobe JSON document in arbitrary byte chunks. Only
 /// one object and the outer document (minus packet rows) are buffered.
 class PacketStreamParser {
 public:
-    explicit PacketStreamParser(const ContainerModel& model) : builder_(model) {}
+    explicit PacketStreamParser(const ContainerModel& model, PacketHashCallback onHash = {})
+        : builder_(model), onHash_(std::move(onHash)) {}
     void feed(std::string_view bytes);
     [[nodiscard]] Result<PacketIndex> finish();
 
 private:
     enum class State { Header, FirstPacket, NextPacket, Object, Separator, Footer };
+    void emitHash(int streamIndex, std::string_view hash);
     PacketIndexBuilder builder_;
+    PacketHashCallback onHash_;
     State state_ = State::Header;
     std::string envelope_;
     std::string packet_;

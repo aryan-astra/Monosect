@@ -3,8 +3,10 @@
 #include "Fixtures.hpp"
 
 #include "core/ProbeParsing.hpp"
+#include "engine/VerificationEngine.hpp"
 
 #include <algorithm>
+#include <tuple>
 
 using namespace monosect::core;
 using namespace monosect::test;
@@ -126,4 +128,196 @@ MONOSECT_TEST(streamed_packet_json_rejects_missing_truncated_and_malformed_recor
         reader.feed(text);
         CHECK(!reader.finish().has_value());
     }
+}
+
+namespace {
+
+// Compare the compact writer shortcut with the general reader. One-byte feeds
+// always exercise the latter, including when an object spans multiple chunks.
+bool samePacketResults(const MediaModel& model, std::string_view document) {
+    PacketStreamParser whole(model);
+    whole.feed(document);
+    PacketStreamParser split(model);
+    for (const char& c : document) {
+        split.feed(std::string_view(&c, 1));
+    }
+    const auto direct = whole.finish();
+    const auto reference = split.finish();
+    if (!direct || !reference) {
+        return !direct && !reference && direct.error().code == reference.error().code &&
+               direct.error().message == reference.error().message;
+    }
+    const auto fields = [](const PacketRecord& p) {
+        return std::tie(p.streamIndex, p.ptsTicks, p.dtsTicks, p.durationTicks, p.sizeBytes, p.filePosition,
+                        p.flags, p.hasPts, p.hasDts, p.hasDuration,
+                        p.presentationSeconds.numerator, p.presentationSeconds.denominator,
+                        p.endSeconds.numerator, p.endSeconds.denominator);
+    };
+    for (const auto& track : reference.value().tracks()) {
+        const auto* actual = direct.value().track(track.streamIndex());
+        if (!actual || actual->size() != track.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < track.size(); ++i) {
+            if (fields(track.packets()[i]) != fields(actual->packets()[i])) {
+                return false;
+            }
+        }
+    }
+    return direct.value().firstVideoPacketIsKeyframe() == reference.value().firstVideoPacketIsKeyframe() &&
+           direct.value().untimedPacketCount() == reference.value().untimedPacketCount();
+}
+
+} // namespace
+
+MONOSECT_TEST(compact_packet_rows_match_general_json_for_optional_fields_and_mutations) {
+    auto source = makeSyntheticSource(3, 1, 25, 2);
+    source.model.streams[0].index = 7;
+    CHECK(samePacketResults(source.model, R"({"packets":[
+        { "stream_index": 7, "pts": 9007199254740993, "dts": -512, "duration": 512, "size": "71", "pos": "9223372036854775807", "flags": "KCD" },
+        { "stream_index": 1, "dts": -1024, "size": "5", "flags": "__D" },
+        { "stream_index": 7, "pts": 0, "size": "4", "flags": "___" },
+        { "stream_index": 1, "size": "0", "flags": "K__" },
+        { "stream_index": 7, "pts": "N/A", "size": "8", "flags": "\u004b__" }
+    ]})"));
+    std::string row = R"({"packets":[{ "stream_index": 7, "pts": 10, "dts": -12, "duration": 2, "size": "37", "pos": "42", "flags": "K__" }]})";
+    for (std::size_t i = row.find('[') + 1; i < row.size() - 2; ++i) {
+        const char original = row[i];
+        for (const char c : std::string_view(R"("0-}{,\Kx)")) {
+            row[i] = c;
+            CHECK(samePacketResults(source.model, row));
+        }
+        row[i] = original;
+    }
+}
+
+MONOSECT_TEST(compact_packet_rows_preserve_index_and_object_limits) {
+    const auto source = makeSyntheticSource(3, 1, 25, 2);
+    for (const std::string_view text : {
+             R"({"packets":[{ "stream_index": 3, "size": "0", "flags": "K__" }]})",
+             R"({"packets":[{ "stream_index": 2147483648, "size": "0", "flags": "K__" }]})",
+             R"({"packets":[{ "stream_index": 1, "size": "-1", "flags": "K__" }]})",
+             R"({"packets":[{ "stream_index": 0, "size": "9223372036854775808", "flags": "K__" }]})",
+             R"({"packets":[{ "stream_index": 0, "size": "9223372036854775807", "flags": "K__" },
+                            { "stream_index": 1, "size": "1", "flags": "___" }]})"}) {
+        PacketStreamParser reader(source.model);
+        reader.feed(text);
+        CHECK(!reader.finish());
+    }
+    PacketStreamParser oversized(source.model);
+    oversized.feed(R"({"packets":[{ "stream_index": 0, "size": "0", "flags": ")");
+    oversized.feed(std::string(1024 * 1024, '_'));
+    oversized.feed(R"(" }]})");
+    CHECK(!oversized.finish());
+}
+
+MONOSECT_TEST(packet_hashes_are_checked_per_stream_in_demux_order_without_buffering_the_list) {
+    const auto source = makeSyntheticSource(3, 1, 25, 2);
+    const std::string a(64, 'a'), b(64, 'b');
+    const std::string document =
+        R"({"packets":[{ "stream_index": 1, "size": "8", "flags": "K__", "data_hash": "SHA256:)" + a +
+        R"(" },{"side_data_list":[{}],"data_hash":"SHA256:)" + b + R"(","stream_index":0,"size":7}]})";
+    for (const std::size_t step : {1u, 13u, 8192u}) {
+        std::vector<std::pair<int, std::string>> hashes;
+        PacketStreamParser reader(source.model, [&](int stream, std::string_view hash) {
+            hashes.emplace_back(stream, hash);
+            return Status::success();
+        });
+        for (std::size_t i = 0; i < document.size(); i += step) {
+            reader.feed(std::string_view(document).substr(i, step));
+        }
+        const auto parsed = reader.finish();
+        CHECK(parsed && parsed.value().totalPayloadBytes() == 15);
+        CHECK((hashes == std::vector<std::pair<int, std::string>>{{1, a}, {0, b}}));
+    }
+
+    int calls = 0;
+    const auto reject = [&](int, std::string_view) {
+        ++calls;
+        return makeError(ErrorCode::VerificationFailed, "packet mismatch");
+    };
+    for (const auto& hash : {std::string(), "SHA256:" + a.substr(1), "SHA256:" + a.substr(1) + "z", "SHA512:" + a}) {
+        PacketStreamParser reader(source.model, reject);
+        reader.feed(R"({"packets":[{ "stream_index": 0, "size": "8", "flags": "___", "data_hash": ")" + hash + R"(" }]})");
+        CHECK(!reader.finish());
+    }
+    CHECK_EQ(0, calls);
+    PacketStreamParser reader(source.model, reject);
+    reader.feed(document);
+    const auto result = reader.finish();
+    CHECK(!result && result.error().message == "packet mismatch");
+    CHECK_EQ(1, calls);
+}
+
+MONOSECT_TEST(verification_streams_hashes_only_when_requested_and_reuses_the_completed_index) {
+    struct ProbeRunner final : IProcessRunner {
+        bool cancelScan = false;
+        bool includeHash = true;
+        int hashRequests = 0;
+
+        ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks&) override {
+            ProcessResult result;
+            result.launched = true;
+            result.exitCode = 0;
+            const auto has = [&](const std::string& arg) {
+                return std::find(spec.arguments.begin(), spec.arguments.end(), arg) != spec.arguments.end();
+            };
+            const bool hash = has("-show_data_hash") && has("sha256");
+            hashRequests += hash;
+            const std::string digest = "SHA256:" + std::string(64, 'a');
+            if (has("-show_streams")) {
+                result.stdoutText = R"({"streams":[{"index":5,"codec_type":"video","time_base":"1/25")";
+                if (hash) {
+                    result.stdoutText += R"(,"extradata_hash":")" + digest + "\"";
+                }
+                result.stdoutText += "}]}";
+            } else {
+                CHECK(has("-show_packets") && spec.onStdoutBytes && !spec.captureStdout);
+                CHECK_EQ(hash, has("packet=stream_index,pts,dts,duration,size,pos,flags,data_hash"));
+                std::string text = R"({"packets":[{ "stream_index": 5, "pts": 0, "size": "8", "flags": "K__")";
+                if (hash && includeHash) {
+                    text += R"(, "data_hash": ")" + digest + "\"";
+                }
+                text += " }]}";
+                spec.onStdoutBytes(text.data(), text.size());
+                result.canceled = cancelScan;
+            }
+            return result;
+        }
+        void terminateAll() override {}
+    } runner;
+    // Only file metadata is used. All ffprobe output comes from the runner.
+    const std::filesystem::path file(__FILE__);
+    FFprobeService service(runner, "ffprobe");
+    VerificationEngine verifier(service, runner, "ffmpeg", {});
+    const auto ordinary = service.probeAll(file);
+    CHECK(ordinary && ordinary.value().container.isStillImage);
+    CHECK_EQ(0, runner.hashRequests);
+    const auto hashed = service.probe(file, {}, true);
+    CHECK(hashed && hashed.value().streams.front().extradataHash == "SHA256:" + std::string(64, 'a'));
+    CHECK(service.probe(file, {}, true));
+    CHECK_EQ(1, runner.hashRequests);
+
+    int calls = 0;
+    const auto capture = [&](int stream, std::string_view hash) {
+        CHECK_EQ(5, stream);
+        CHECK_EQ(std::string(64, 'a'), hash);
+        ++calls;
+        return Status::success();
+    };
+    runner.cancelScan = true;
+    const auto cancelled = verifier.measure(file, {}, capture);
+    CHECK(!cancelled && cancelled.error().code == ErrorCode::ProcessCanceled);
+    runner.cancelScan = false;
+    runner.includeHash = false;
+    const auto missing = verifier.measure(file, {}, capture);
+    CHECK(!missing && missing.error().code == ErrorCode::VerificationFailed);
+    runner.includeHash = true;
+    CHECK(verifier.measure(file, {}, capture));
+    CHECK(service.packetIndex(file));
+    CHECK_EQ(4, service.stats().packetProbes);
+    CHECK_EQ(2, calls);
+    CHECK(verifier.measure(file, {}, capture)); // A cached index cannot supply hashes.
+    CHECK_EQ(3, calls);
+    CHECK_EQ(5, runner.hashRequests);
 }

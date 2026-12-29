@@ -13,6 +13,12 @@ VerificationEngine::VerificationEngine(FFprobeService& prober, IProcessRunner& r
 
 Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::path& file,
                                                        const CancelCheck& shouldCancel) const {
+    return measure(file, shouldCancel, {});
+}
+
+Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::path& file,
+                                                       const CancelCheck& shouldCancel,
+                                                       const PacketHashCallback& onHash) const {
     if (shouldCancel && shouldCancel()) {
         return Error{ErrorCode::ProcessCanceled, "Verification was cancelled."};
     }
@@ -30,7 +36,7 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
                      file.string() + ": " + error.message(), "The part was not published."};
     }
 
-    auto model = prober_.probe(file, shouldCancel);
+    auto model = prober_.probe(file, shouldCancel, /*hashExtradata=*/static_cast<bool>(onHash));
     if (!model.has_value()) {
         if (model.error().code == ErrorCode::ProcessCanceled) {
             return failure<SegmentMeasurement>(model.error());
@@ -43,7 +49,7 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
         measurement.duration = *model.value().durationResolved.seconds;
         measurement.durationKnown = true;
     }
-    auto packets = prober_.packetIndex(file, shouldCancel);
+    auto packets = prober_.packetIndex(file, shouldCancel, onHash);
     if (!packets.has_value()) {
         return failure<SegmentMeasurement>(packets.error());
     }

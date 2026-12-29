@@ -23,6 +23,10 @@ public:
     /// optionally a full decode or a stream hash.
     [[nodiscard]] Result<SegmentMeasurement> measure(const std::filesystem::path& file,
                                                      const CancelCheck& shouldCancel = {}) const;
+    /// Deliver packet hashes during the same scan used to measure duration.
+    [[nodiscard]] Result<SegmentMeasurement> measure(const std::filesystem::path& file,
+                                                     const CancelCheck& shouldCancel,
+                                                     const PacketHashCallback& onHash) const;
 
     /// Full verification of one written part against its plan.
     [[nodiscard]] Result<VerificationResult> verifyPart(const SplitPlan& plan, const SegmentPlan& segment,
