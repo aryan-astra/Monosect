@@ -1,6 +1,6 @@
 # Windows release checks
 
-## 3.1.0
+## 3.1.1
 
 Read the [Windows 3.1 notes](Windows-3.1.md) for measured performance,
 known limits and the upgrade test. Setup and the portable ZIP use the same

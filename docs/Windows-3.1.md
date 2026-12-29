@@ -37,6 +37,9 @@ making an accessibility conformance claim.
   and keyframes are checked before a file is committed. An invalid duration
   cannot pass as zero. A duration difference alone does not prove duplication.
 - Merge checks compatible stream properties, timing and packet sequences.
+  For H.264 parts from the same MP4 or Matroska family, MonoSect compares
+  decoder settings before joining. When the settings match, the merge keeps
+  each packet intact, including keyframes in the middle of a part.
   Matroska uses demuxed packet hashes because a file offset can refer to a
   container block. Other paths report warnings when payload bytes cannot be
   checked. Full decode adds a slower decoded video comparison. Decoded audio
