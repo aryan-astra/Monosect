@@ -16,6 +16,7 @@
 #include "core/Rational.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -64,6 +65,21 @@ struct PacketRecord {
     [[nodiscard]] bool isDiscard() const noexcept {
         return (flags & static_cast<std::uint8_t>(PacketFlag::Discard)) != 0;
     }
+};
+
+/// A validated record in demux order. The reference is valid during the call.
+using PacketObserver = std::function<void(const PacketRecord&)>;
+
+/// The evidence needed to measure a temporary output without retaining its
+/// individual packets or building presentation-order tables.
+struct PacketSummary {
+    std::size_t packetCount = 0;
+    std::int64_t payloadBytes = 0;
+    std::optional<bool> firstVideoPacketIsKeyframe;
+    std::optional<Rational> firstPresentation;
+    std::optional<Rational> lastEnd;
+
+    void include(const PacketRecord& packet);
 };
 
 /// All packets of one stream, plus the derived tables used by the planner.
@@ -189,8 +205,13 @@ public:
     [[nodiscard]] PacketIndex finish();
 
 private:
+    friend class PacketStreamParser;
+    PacketIndexBuilder(const ContainerModel& model, PacketObserver onPacket);
     const ContainerModel& model_;
     PacketIndex index_;
+    std::optional<PacketSummary> summary_;
+    PacketObserver onPacket_;
+    std::vector<std::uint32_t> streamCounts_;
     std::int64_t totalBytes_ = 0;
 };
 

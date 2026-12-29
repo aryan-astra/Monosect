@@ -28,11 +28,13 @@ public:
                                                      const CancelCheck& shouldCancel,
                                                      const PacketHashCallback& onHash) const;
 
-    /// Full verification of one written part against its plan.
+    /// Full verification of one written part against its plan. The optional
+    /// observer runs on the stdout reader thread. Discard its evidence on error.
     [[nodiscard]] Result<VerificationResult> verifyPart(const SplitPlan& plan, const SegmentPlan& segment,
                                                         const std::filesystem::path& file,
                                                         std::vector<SegmentMeasurement>* measurements,
-                                                        const CancelCheck& shouldCancel = {}) const;
+                                                        const CancelCheck& shouldCancel = {},
+                                                        const PacketObserver& onPacket = {}) const;
 
     /// After every part: coverage and total duration.
     [[nodiscard]] Result<VerificationResult> verifySequence(
@@ -42,6 +44,10 @@ public:
     void setPolicy(VerificationPolicy policy) { policy_ = std::move(policy); }
 
 private:
+    [[nodiscard]] Result<SegmentMeasurement> measureFile(const std::filesystem::path& file,
+                                                         const CancelCheck& shouldCancel, bool keepIndex,
+                                                         const PacketHashCallback& onHash,
+                                                         const PacketObserver& onPacket) const;
     FFprobeService& prober_;
     IProcessRunner& runner_;
     std::string ffmpegPath_;

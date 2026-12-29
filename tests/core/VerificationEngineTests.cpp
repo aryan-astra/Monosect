@@ -290,6 +290,75 @@ MONOSECT_TEST(packet_duration_cannot_be_hidden_by_shorter_container_metadata) {
     CHECK_EQ((Rational{2, 1}), measured.value().duration);
 }
 
+MONOSECT_TEST(split_measurement_matches_the_full_index_and_observes_packets_in_demux_order) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    runner.containerJson = R"({"format":{"duration":"1"},"streams":[
+        {"index":0,"codec_type":"audio","time_base":"1/48000"},
+        {"index":1,"codec_type":"video","time_base":"1/25"},
+        {"index":7,"codec_type":"video","time_base":"1/25"}]})";
+    runner.packetJson = R"({"packets":[
+        { "stream_index": 7, "size": "2", "flags": "_D_" },
+        { "stream_index": 1, "pts": 0, "size": "3", "flags": "K__" },
+        { "stream_index": 0, "dts": -48000, "duration": 240000, "size": "5", "flags": "K__" },
+        { "stream_index": 7, "pts": 25, "dts": -1, "duration": 25, "size": "7", "flags": "K__" },
+        {"stream_index":7,"pts":0,"dts":0,"size":11,"side_data_list":[{}]},
+        {"stream_index":1,"pts":10000,"duration":3000,"flags":"_D_","size":13}]})";
+    FFprobeService probe(runner, "ffprobe");
+    VerificationPolicy policy;
+    policy.checkStreamSignatures = false;
+    VerificationEngine verifier(probe, runner, "ffmpeg", policy);
+    const auto full = verifier.measure(part.file);
+    CHECK(full && full.value().durationKnown && full.value().duration == Rational{5});
+    CHECK(full && !full.value().firstVideoPacketIsKeyframe && full.value().exactPayloadBytes == 41);
+    probe.clearCache();
+
+    SegmentPlan segment;
+    segment.method = SegmentMethod::Copy;
+    segment.endSeconds = Rational{5};
+    std::vector<SegmentMeasurement> measured;
+    std::vector<PacketRecord> observed;
+    const auto result = verifier.verifyPart({}, segment, part.file, &measured, {},
+        [&](const PacketRecord& packet) { observed.push_back(packet); });
+    CHECK(result && !result.value().passed); // The first video packet was not a keyframe.
+    CHECK_EQ(2, probe.stats().packetProbes);
+    CHECK_EQ(1u, measured.size());
+    CHECK_EQ(6u, observed.size());
+    if (full && measured.size() == 1 && observed.size() == 6) {
+        CHECK_EQ(full.value().duration, measured[0].duration);
+        CHECK_EQ(full.value().firstVideoPacketIsKeyframe, measured[0].firstVideoPacketIsKeyframe);
+        CHECK_EQ(full.value().exactPayloadBytes, measured[0].exactPayloadBytes);
+        CHECK_EQ(7, observed[0].streamIndex);
+        CHECK(observed[0].isDiscard() && !observed[0].hasPts);
+        CHECK_EQ(Rational{-1}, observed[2].presentationSeconds);
+        CHECK_EQ(-1, observed[3].dtsTicks);
+        CHECK_EQ(11, observed[4].sizeBytes);
+        CHECK(observed[5].isDiscard());
+    }
+}
+
+MONOSECT_TEST(split_measurement_rejects_cancelled_and_truncated_packet_evidence) {
+    TemporaryPart part;
+    VerificationRunner runner;
+    FFprobeService probe(runner, "ffprobe");
+    VerificationEngine verifier(probe, runner, "ffmpeg", {});
+    std::vector<SegmentMeasurement> measured;
+    bool cancel = false;
+    const auto cancelled = verifier.verifyPart({}, {}, part.file, &measured, [&] { return cancel; },
+        [&](const PacketRecord&) { cancel = true; });
+    CHECK(!cancelled && cancelled.error().code == ErrorCode::ProcessCanceled);
+    runner.packetJson = R"({"packets":[{"stream_index":0,"size":1})";
+    const auto truncated = verifier.verifyPart({}, {}, part.file, &measured);
+    CHECK(!truncated && truncated.error().code == ErrorCode::ProbeFailed);
+    CHECK(measured.empty());
+
+    CHECK(probe.probe(part.file));
+    std::filesystem::resize_file(part.file, 2);
+    const auto replaced = probe.packetSummary(part.file, {});
+    CHECK(!replaced && replaced.error().code == ErrorCode::ProbeFailed);
+    CHECK_EQ(2, probe.stats().packetProbes);
+}
+
 MONOSECT_TEST(split_verification_releases_each_attempt_and_keeps_the_source_index) {
     TemporaryPart part;
     VerificationRunner runner;

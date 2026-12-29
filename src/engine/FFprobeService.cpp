@@ -6,6 +6,17 @@
 #include <system_error>
 
 namespace monosect::core {
+namespace {
+
+Error noPacketsError(const std::string& path) {
+    return Error{ErrorCode::ProbeFailed,
+                 "ffprobe reported no packets for this file, so its exact sizes cannot be planned.",
+                 "path: " + path,
+                 "The file may use a format MonoSect cannot index packet by packet; try re-muxing it to MKV or "
+                 "MP4 first."};
+}
+
+} // namespace
 
 bool FFprobeService::CacheKey::operator<(const CacheKey& other) const {
     if (path != other.path) {
@@ -186,11 +197,72 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
 
     auto& model = entry->model;
     PacketStreamParser parser(model, onHash);
+    if (auto status = runPacketScan(key.value().path, parser, shouldCancel, static_cast<bool>(onHash)); !status.ok()) {
+        return status.error;
+    }
+    auto index = parser.finish();
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
+    if (!index.has_value()) {
+        return index;
+    }
+    if (index.value().totalPacketCount() == 0) {
+        return noPacketsError(key.value().path);
+    }
+    const std::size_t untimed = index.value().untimedPacketCount();
+    if (untimed > 0 && !entry->index) {
+        // Recorded in the model's warnings so the plan can say it.
+        model.warnings.push_back(std::to_string(untimed) +
+                                 " packet(s) carry no usable timestamp; they are counted in the file size but not "
+                                 "in any time range");
+    }
+
+    // Bare still images often have no frame count in the container metadata.
+    if (!model.isStillImage && index.value().totalPacketCount() == 1 && model.streams.size() == 1 &&
+        model.streams.front().kind == StreamKind::Video) {
+        model.isStillImage = true;
+    }
+
+    entry->index = index.value();
+    return index;
+}
+
+Result<PacketSummary> FFprobeService::packetSummary(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                                    const PacketObserver& onPacket) {
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
+    const auto key = keyFor(path);
+    if (!key) {
+        return key.error();
+    }
+    const auto entry = cache_.find(key.value());
+    if (entry == cache_.end()) {
+        return Error{ErrorCode::ProbeFailed, "The written part changed before its packets could be checked.",
+                     key.value().path, "The part was not published."};
+    }
+    auto parser = PacketStreamParser::forMeasurement(entry->second.model, onPacket);
+    if (auto status = runPacketScan(key.value().path, parser, shouldCancel, false); !status.ok()) {
+        return status.error;
+    }
+    auto summary = parser.finishSummary();
+    if (shouldCancel && shouldCancel()) {
+        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+    }
+    if (summary && summary.value().packetCount == 0) {
+        return noPacketsError(key.value().path);
+    }
+    return summary;
+}
+
+Status FFprobeService::runPacketScan(const std::string& path, PacketStreamParser& parser,
+                                    const CancelCheck& shouldCancel, bool hashPayloads) {
     bool streamed = false;
     bool parseFailed = false;
     ProcessSpec spec;
     spec.program = ffprobePath_;
-    spec.arguments = packetIndexArguments(key.value().path, -1, static_cast<bool>(onHash));
+    spec.arguments = packetIndexArguments(path, -1, hashPayloads);
     // The stdout reader runs on its own thread. Drain it even on failure and
     // inspect the parser only after run() has joined that thread.
     spec.onStdoutBytes = [&](const char* data, std::size_t count) {
@@ -210,57 +282,19 @@ Result<PacketIndex> FFprobeService::packetIndex(const std::filesystem::path& pat
     stats_.probeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ++stats_.packetProbes;
     if (result.canceled || (shouldCancel && shouldCancel())) {
-        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
+        return makeError(ErrorCode::ProcessCanceled, "The packet scan was cancelled.");
     }
     if (!result.launched || result.exitCode != 0) {
-        return failure<PacketIndex>(interpretProbeFailure(result, path));
+        return Status::failure(interpretProbeFailure(result, path));
     }
 
     if (!streamed) {
         spec.onStdoutBytes(result.stdoutText.data(), result.stdoutText.size());
     }
     if (parseFailed) {
-        return Error{ErrorCode::ProbeFailed, "The packet index could not be built in memory."};
+        return makeError(ErrorCode::ProbeFailed, "The packet index could not be built in memory.");
     }
-    auto index = parser.finish();
-    if (shouldCancel && shouldCancel()) {
-        return Error{ErrorCode::ProcessCanceled, "The packet scan was cancelled."};
-    }
-    if (!index.has_value()) {
-        return index;
-    }
-    if (index.value().totalPacketCount() == 0) {
-        return Error{ErrorCode::ProbeFailed,
-                     "ffprobe reported no packets for this file, so its exact sizes cannot be planned.",
-                     "path: " + path.string(),
-                     "The file may use a format MonoSect cannot index packet by packet; try re-muxing it to MKV or "
-                     "MP4 first."};
-    }
-    const std::size_t untimed = index.value().untimedPacketCount();
-    if (untimed > 0 && !entry->index) {
-        // Recorded in the model's warnings so the plan can say it.
-        model.warnings.push_back(std::to_string(untimed) +
-                                 " packet(s) carry no usable timestamp; they are counted in the file size but not "
-                                 "in any time range");
-    }
-
-    // A still image is recognised twice, and the second test is the one that works
-    // in practice.  ProbeParsing sets the flag from nb_frames == 1, but the
-    // containers that actually carry single images - a bare PNG is a piped image
-    // sequence, and so reports nb_frames as N/A - do not report a frame count at
-    // all.  The packet index is always built, so it is the reliable evidence: a
-    // file with exactly one video packet and nothing else has no timeline to split
-    // along.  Verified on this machine: a 799 byte PNG reports nb_frames = N/A,
-    // one video packet, and duration N/A, and MonoSect planned it instead of
-    // refusing with "This file contains a single image and cannot be split into
-    // time ranges".
-    if (!model.isStillImage && index.value().totalPacketCount() == 1 && model.streams.size() == 1 &&
-        model.streams.front().kind == StreamKind::Video) {
-        model.isStillImage = true;
-    }
-
-    entry->index = index.value();
-    return index;
+    return Status::success();
 }
 
 Result<ProbeSnapshot> FFprobeService::probeAll(const std::filesystem::path& path, const CancelCheck& shouldCancel) {

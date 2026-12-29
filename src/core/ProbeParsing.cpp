@@ -327,19 +327,39 @@ void PacketStreamParser::feed(std::string_view bytes) {
     }
 }
 
-Result<PacketIndex> PacketStreamParser::finish() {
+Status PacketStreamParser::validateDocument() const {
     if (!error_.empty()) {
-        return error_;
+        return Status::failure(error_);
     }
     if (state_ != State::Footer) {
-        return Error{ErrorCode::ProbeFailed, "ffprobe returned an incomplete packet list."};
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned an incomplete packet list.");
     }
     const auto root = parseJson(envelope_);
     const auto* packets = root ? root.value().find("packets") : nullptr;
     if (!packets || !packets->isArray() || root.value().size() != 1) {
-        return Error{ErrorCode::ProbeFailed, "ffprobe returned an invalid packet document."};
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned an invalid packet document.");
+    }
+    return Status::success();
+}
+
+Result<PacketIndex> PacketStreamParser::finish() {
+    if (auto status = validateDocument(); !status.ok()) {
+        return status.error;
+    }
+    if (builder_.summary_) {
+        return Error{ErrorCode::InvalidState, "A measurement scan does not retain a packet index."};
     }
     return builder_.finish();
+}
+
+Result<PacketSummary> PacketStreamParser::finishSummary() const {
+    if (auto status = validateDocument(); !status.ok()) {
+        return status.error;
+    }
+    if (!builder_.summary_) {
+        return Error{ErrorCode::InvalidState, "This scan was started for a full packet index."};
+    }
+    return *builder_.summary_;
 }
 
 Result<MediaModel> parseContainerModel(const JsonValue& root, const std::string& path, ByteCount fileSize) {

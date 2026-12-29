@@ -143,9 +143,18 @@ bool samePacketResults(const MediaModel& model, std::string_view document) {
     }
     const auto direct = whole.finish();
     const auto reference = split.finish();
+    auto measuring = PacketStreamParser::forMeasurement(model);
+    measuring.feed(document);
+    const auto summary = measuring.finishSummary();
     if (!direct || !reference) {
-        return !direct && !reference && direct.error().code == reference.error().code &&
-               direct.error().message == reference.error().message;
+        return !direct && !reference && !summary && direct.error().code == reference.error().code &&
+               direct.error().message == reference.error().message && summary.error().code == reference.error().code &&
+               summary.error().message == reference.error().message;
+    }
+    if (!summary || summary.value().packetCount != reference.value().totalPacketCount() ||
+        summary.value().payloadBytes != reference.value().totalPayloadBytes() ||
+        summary.value().firstVideoPacketIsKeyframe != reference.value().firstVideoPacketIsKeyframe()) {
+        return false;
     }
     const auto fields = [](const PacketRecord& p) {
         return std::tie(p.streamIndex, p.ptsTicks, p.dtsTicks, p.durationTicks, p.sizeBytes, p.filePosition,
@@ -203,6 +212,9 @@ MONOSECT_TEST(compact_packet_rows_preserve_index_and_object_limits) {
         PacketStreamParser reader(source.model);
         reader.feed(text);
         CHECK(!reader.finish());
+        auto measuring = PacketStreamParser::forMeasurement(source.model);
+        measuring.feed(text);
+        CHECK(!measuring.finishSummary());
     }
     PacketStreamParser oversized(source.model);
     oversized.feed(R"({"packets":[{ "stream_index": 0, "size": "0", "flags": ")");

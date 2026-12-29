@@ -19,6 +19,13 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
 Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::path& file,
                                                        const CancelCheck& shouldCancel,
                                                        const PacketHashCallback& onHash) const {
+    return measureFile(file, shouldCancel, /*keepIndex=*/true, onHash, {});
+}
+
+Result<SegmentMeasurement> VerificationEngine::measureFile(const std::filesystem::path& file,
+                                                           const CancelCheck& shouldCancel, bool keepIndex,
+                                                           const PacketHashCallback& onHash,
+                                                           const PacketObserver& onPacket) const {
     if (shouldCancel && shouldCancel()) {
         return Error{ErrorCode::ProcessCanceled, "Verification was cancelled."};
     }
@@ -49,27 +56,29 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
         measurement.duration = *model.value().durationResolved.seconds;
         measurement.durationKnown = true;
     }
-    auto packets = prober_.packetIndex(file, shouldCancel, onHash);
-    if (!packets.has_value()) {
-        return failure<SegmentMeasurement>(packets.error());
-    }
-    std::optional<Rational> first;
-    std::optional<Rational> last;
-    for (const auto& track : packets.value().tracks()) {
-        for (const auto& packet : track.packets()) {
-            if (packet.isDiscard() || !packet.presentationSeconds.isValid()) {
-                continue;
-            }
-            if (!first || compareRational(packet.presentationSeconds, *first) < 0) {
-                first = packet.presentationSeconds;
-            }
-            if (packet.endSeconds.isValid() && (!last || compareRational(packet.endSeconds, *last) > 0)) {
-                last = packet.endSeconds;
+    PacketSummary summary;
+    if (keepIndex) {
+        // The merge runner reuses this index for its packet-by-packet checks.
+        auto packets = prober_.packetIndex(file, shouldCancel, onHash);
+        if (!packets) {
+            return packets.error();
+        }
+        summary.firstVideoPacketIsKeyframe = packets.value().firstVideoPacketIsKeyframe();
+        for (const auto& track : packets.value().tracks()) {
+            for (const auto& packet : track.packets()) {
+                summary.include(packet);
             }
         }
+    } else {
+        auto scanned = prober_.packetSummary(file, shouldCancel, onPacket);
+        if (!scanned) {
+            return scanned.error();
+        }
+        summary = scanned.value();
     }
-    if (first && last) {
-        const auto span = subtractRational(*last, *first);
+    measurement.exactPayloadBytes = summary.payloadBytes;
+    if (summary.firstPresentation && summary.lastEnd) {
+        const auto span = subtractRational(*summary.lastEnd, *summary.firstPresentation);
         if (span.has_value() && (!measurement.durationKnown || compareRational(span.value(), measurement.duration) > 0)) {
             measurement.duration = span.value();
             measurement.durationKnown = true;
@@ -83,7 +92,7 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
         // The scan captured the first video packet across streams in decode
         // order, including untimed and discard packets. Audio-only parts pass.
         measurement.firstVideoPacketChecked = true;
-        measurement.firstVideoPacketIsKeyframe = packets.value().firstVideoPacketIsKeyframe().value_or(true);
+        measurement.firstVideoPacketIsKeyframe = summary.firstVideoPacketIsKeyframe.value_or(true);
     }
 
     if (policy_.decodeCheck) {
@@ -134,8 +143,9 @@ Result<SegmentMeasurement> VerificationEngine::measure(const std::filesystem::pa
 Result<VerificationResult> VerificationEngine::verifyPart(const SplitPlan& plan, const SegmentPlan& segment,
                                                           const std::filesystem::path& file,
                                                           std::vector<SegmentMeasurement>* measurements,
-                                                          const CancelCheck& shouldCancel) const {
-    auto measurement = measure(file, shouldCancel);
+                                                          const CancelCheck& shouldCancel,
+                                                          const PacketObserver& onPacket) const {
+    auto measurement = measureFile(file, shouldCancel, /*keepIndex=*/false, {}, onPacket);
     // A split attempt is published, discarded or rewritten after this check.
     // Only the source index is reused for later parts and hash comparisons.
     prober_.forget(file);
@@ -210,7 +220,7 @@ Result<VerificationResult> VerificationEngine::verifyPart(const SplitPlan& plan,
 
     VerificationResult result = evaluateSegment(plan, segment, measurement.value(), policy_);
     if (measurements != nullptr) {
-        measurements->push_back(measurement.value());
+        measurements->push_back(std::move(measurement.value()));
     }
     return result;
 }

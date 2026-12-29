@@ -64,10 +64,17 @@ class PacketStreamParser {
 public:
     explicit PacketStreamParser(const ContainerModel& model, PacketHashCallback onHash = {})
         : builder_(model), onHash_(std::move(onHash)) {}
+    /// A one-pass scan without packet tables. Complete with finishSummary().
+    [[nodiscard]] static PacketStreamParser forMeasurement(const ContainerModel& model, PacketObserver onPacket = {}) {
+        return PacketStreamParser(PacketIndexBuilder(model, std::move(onPacket)));
+    }
     void feed(std::string_view bytes);
     [[nodiscard]] Result<PacketIndex> finish();
+    [[nodiscard]] Result<PacketSummary> finishSummary() const;
 
 private:
+    explicit PacketStreamParser(PacketIndexBuilder builder) : builder_(std::move(builder)) {}
+    [[nodiscard]] Status validateDocument() const;
     enum class State { Header, FirstPacket, NextPacket, Object, Separator, Footer };
     void emitHash(int streamIndex, std::string_view hash);
     PacketIndexBuilder builder_;

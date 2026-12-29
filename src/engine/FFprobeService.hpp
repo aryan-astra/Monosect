@@ -43,6 +43,9 @@ public:
     /// reader thread and are not cached. Discard them if the scan fails.
     [[nodiscard]] Result<PacketIndex> packetIndex(const std::filesystem::path& path, const CancelCheck& shouldCancel,
                                                   const PacketHashCallback& onHash);
+    /// Scan the just-probed temporary output once, without caching packet rows.
+    [[nodiscard]] Result<PacketSummary> packetSummary(const std::filesystem::path& path, const CancelCheck& shouldCancel,
+                                                      const PacketObserver& onPacket = {});
 
     /// Convenience: probe + index in one call.
     [[nodiscard]] Result<ProbeSnapshot> probeAll(const std::filesystem::path& path,
@@ -82,6 +85,8 @@ private:
     [[nodiscard]] Result<CacheKey> keyFor(const std::filesystem::path& path) const;
     [[nodiscard]] Result<CacheEntry*> readContainer(const std::filesystem::path& path, const CacheKey& key,
                                                     const CancelCheck& shouldCancel, bool hashExtradata);
+    [[nodiscard]] Status runPacketScan(const std::string& path, PacketStreamParser& parser,
+                                       const CancelCheck& shouldCancel, bool hashPayloads);
 
     IProcessRunner& runner_;
     std::string ffprobePath_;

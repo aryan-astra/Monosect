@@ -350,6 +350,23 @@ std::int64_t PacketIndex::lowestFilePosition() const {
     return lowest;
 }
 
+void PacketSummary::include(const PacketRecord& packet) {
+    ++packetCount;
+    payloadBytes += packet.sizeBytes;
+    if (packet.isDiscard() || !packet.presentationSeconds.isValid()) {
+        return;
+    }
+    if (!firstPresentation || packet.presentationSeconds < *firstPresentation) {
+        firstPresentation = packet.presentationSeconds;
+    }
+    if (packet.endSeconds.isValid() && (!lastEnd || packet.endSeconds > *lastEnd)) {
+        lastEnd = packet.endSeconds;
+    }
+}
+
+PacketIndexBuilder::PacketIndexBuilder(const ContainerModel& model, PacketObserver onPacket)
+    : model_(model), summary_(std::in_place), onPacket_(std::move(onPacket)), streamCounts_(model.streams.size()) {}
+
 PacketIndexBuilder::PacketIndexBuilder(const ContainerModel& model) : model_(model) {
     // Keep an empty track for every stream, even if it never has a packet.
     auto& tracks = index_.writableTracks();
@@ -418,15 +435,17 @@ Status PacketIndexBuilder::append(PacketRecord record) {
         }
     }
     const StreamModel& stream = model_.streams[position];
-    auto& track = index_.writableTracks()[position];
+    auto* track = summary_ ? nullptr : &index_.writableTracks()[position];
+    const auto streamCount = track ? track->size() : streamCounts_[position];
     if (record.sizeBytes < 0 || record.sizeBytes > std::numeric_limits<std::int64_t>::max() - totalBytes_ ||
-        track.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        streamCount >= std::numeric_limits<std::uint32_t>::max()) {
         return makeError(ErrorCode::ProbeFailed, "ffprobe returned an invalid packet size or too many packets.");
     }
     totalBytes_ += record.sizeBytes;
 
-    if (stream.isVideo() && !index_.firstVideoPacketIsKeyframe_.has_value()) {
-        index_.firstVideoPacketIsKeyframe_ = record.isKeyframe();
+    auto& firstVideo = summary_ ? summary_->firstVideoPacketIsKeyframe : index_.firstVideoPacketIsKeyframe_;
+    if (stream.isVideo() && !firstVideo.has_value()) {
+        firstVideo = record.isKeyframe();
     }
 
     const bool haveTimestamp = record.hasPts || record.hasDts;
@@ -435,18 +454,10 @@ Status PacketIndexBuilder::append(PacketRecord record) {
     if (haveTimestamp && stream.timebaseKnown) {
         seconds = ticksToSeconds(referenceTicks, stream.timebase);
     }
-    if (!seconds.has_value()) {
-        // The packet keeps its byte count but is marked as unplaceable so no
-        // time range ever counts it.  The caller reports the number.
-        record.presentationSeconds = Rational{0, 0};
-        record.endSeconds = Rational{0, 0};
-        track.add(std::move(record));
-        return Status::success();
-    }
-
-    record.presentationSeconds = *seconds;
-    record.endSeconds = *seconds;
-    if (record.hasDuration && record.durationTicks > 0) {
+    // Untimed packets keep their byte count but never contribute to a range.
+    record.presentationSeconds = seconds.value_or(Rational{0, 0});
+    record.endSeconds = record.presentationSeconds;
+    if (seconds && record.hasDuration && record.durationTicks > 0) {
         if (auto durationSeconds = ticksToSeconds(record.durationTicks, stream.timebase);
             durationSeconds.has_value()) {
             if (auto end = addRational(*seconds, *durationSeconds); end.has_value()) {
@@ -455,9 +466,17 @@ Status PacketIndexBuilder::append(PacketRecord record) {
         }
     }
     if (!record.endSeconds.isValid() || record.endSeconds.denominator == 0) {
-        record.endSeconds = *seconds;
+        record.endSeconds = record.presentationSeconds;
     }
-    track.add(std::move(record));
+    if (track) {
+        track->add(std::move(record));
+    } else {
+        ++streamCounts_[position];
+        summary_->include(record);
+        if (onPacket_) {
+            onPacket_(record);
+        }
+    }
     return Status::success();
 }
 
