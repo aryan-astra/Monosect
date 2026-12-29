@@ -475,12 +475,7 @@ public:
             }
             CoTaskMemFree(videos);
 #ifdef MONOSECT_VELOPACK
-            const auto root = executableDirectory_.parent_path();
-            std::error_code error;
-            if (!smokeTest && executableDirectory_.filename() == "current" &&
-                std::filesystem::is_regular_file(executableDirectory_ / "sq.version", error) &&
-                std::filesystem::is_regular_file(root / "Update.exe", error) &&
-                !std::filesystem::exists(root / ".portable", error) && !error) {
+            if (!smokeTest && updates::UpdateSession::managed(executableDirectory_)) {
                 updates_ = std::make_unique<updates::UpdateSession>(executableDirectory_, version_, data);
                 if (updates_->applyingElsewhere()) {
                     // Another copy has already handed off to Update.exe.
@@ -561,6 +556,9 @@ public:
                 if (!smokeTest) { handleShortcuts(); }
             }
             if (!controller_ || !controller_->jobRunning() || controller_->preparing()) { motion_.resetProgress(); }
+#ifdef MONOSECT_VELOPACK
+            if (updates_) { updateState_ = updates_->snapshot(); }
+#endif
             drawMenuBar();
             drawDockspace();
             drawStatusBar();
@@ -978,42 +976,98 @@ private:
     }
 
     void drawStatusBar() {
-        const ImGuiViewport* viewport = ImGui::GetMainViewport();
-        const float height = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().WindowPadding.y;
-        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x, viewport->WorkPos.y + viewport->WorkSize.y - height));
-        ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, height));
-        ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
-        if (controller_ && controller_->mergeVisible()) {
-            const auto& merge = controller_->merge();
-            ImGui::Text("Merge   |   %zu files", merge.inputs.size());
-        } else if (controller_ && !controller_->selected() && !controller_->jobRunning()) {
-            ImGui::TextUnformatted("Ready   |   Files are processed on this computer");
-        } else if (controller_) {
-            drawStatusLine();
-        } else if (!bootstrapError_.empty()) {
-            ImGui::TextUnformatted("FFmpeg setup failed.");
-        } else {
-            ImGui::TextUnformatted(bootstrapRunning_ ? "Preparing the FFmpeg toolchain..." : "MonoSect is starting.");
-        }
-        ImGui::End();
-    }
-
-    void drawStatusLine() {
-        const JobStatusLine line = controller_->statusLine();
-        ImGui::TextColored(toneColor(line.tone), "%s", line.headline.c_str());
-        if (controller_->snapshot().phase == SessionPhase::Planned) {
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Preview only. No files written.");
-        } else if (!line.detail.empty()) {
-            ImGui::SameLine();
-            if (ImGui::CalcTextSize(line.detail.c_str()).x <= ImGui::GetContentRegionAvail().x) {
-                ImGui::TextUnformatted(line.detail.c_str());
-            } else {
-                ImGui::TextDisabled("Details...");
-                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.detail.c_str()); }
+        const auto* viewport = ImGui::GetMainViewport();
+        const float font = ImGui::GetFontSize();
+        const float height = font + 2 * ImGui::GetStyle().WindowPadding.y;
+        ImGui::SetNextWindowPos({viewport->WorkPos.x, viewport->WorkPos.y + viewport->WorkSize.y - height});
+        ImGui::SetNextWindowSize({viewport->WorkSize.x, height});
+        ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        const bool wide = ImGui::GetContentRegionAvail().x > font * 35;
+        std::string action = wide ? "MonoSect " + version_ : "v" + version_;
+        StatusTone accent = StatusTone::Neutral;
+#ifdef MONOSECT_VELOPACK
+        if (updates_) {
+            using updates::UpdatePhase;
+            const auto& update = updateState_;
+            switch (update.phase) {
+                case UpdatePhase::Downloading:
+                    action = wide ? "Downloading " + update.version : "Update";
+                    if (update.progress >= 0) { action += "  " + std::to_string(update.progress) + "%"; }
+                    accent = StatusTone::Working;
+                    break;
+                case UpdatePhase::Verifying:
+                    action = wide ? "Verifying update" : "Verifying";
+                    accent = StatusTone::Working;
+                    break;
+                case UpdatePhase::Ready:
+                    action = wide ? update.version + " ready  /  Installs on exit" : "Update ready";
+                    accent = StatusTone::Good;
+                    break;
+                case UpdatePhase::Error:
+                    action = wide ? "Update failed  /  Retry" : "Update failed";
+                    accent = StatusTone::Warning;
+                    break;
+                default: break;
             }
         }
+#endif
+        JobStatusLine line;
+        if (!controller_) {
+            line.headline = bootstrapError_.empty() ? "Preparing media tools" : "Media setup failed";
+            line.tone = bootstrapError_.empty() ? StatusTone::Working : StatusTone::Bad;
+        } else if (controller_->mergeVisible()) {
+            const auto& merge = controller_->merge();
+            const auto count = merge.inputs.size();
+            line.headline = merge.running ? merge.headline : merge.succeeded ? "Merged" : "Merge";
+            line.tone = merge.running ? StatusTone::Working : merge.succeeded ? StatusTone::Good : StatusTone::Neutral;
+            line.detail = std::to_string(count) + (count == 1 ? " file" : " files");
+        } else if (!controller_->selected() && !controller_->jobRunning()) {
+            line.headline = "Ready";
+            line.tone = StatusTone::Good;
+            line.detail = "Media stays on this computer";
+        } else {
+            line = controller_->statusLine();
+            if (controller_->snapshot().phase == SessionPhase::Planned) { line.detail = "Preview only"; }
+        }
+        const auto start = ImGui::GetCursorScreenPos();
+        const float actionWidth = ImGui::CalcTextSize(action.c_str()).x + 1.35f * font;
+        const float left = std::max(1.0f, ImGui::GetContentRegionAvail().x - actionWidth - font * 0.6f);
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddCircleFilled({start.x + 0.3f * font, start.y + font * 0.52f}, font * 0.22f,
+                              ImGui::GetColorU32(toneColor(line.tone)));
+        const auto titleWidth = ImGui::CalcTextSize(line.headline.c_str()).x;
+        const float detailStart = font * 1.7f + titleWidth;
+        const bool fits = detailStart + ImGui::CalcTextSize(line.detail.c_str()).x <= left;
+        ImGui::PushClipRect(start, {start.x + left, start.y + font + 2}, true);
+        draw->AddText({start.x + font, start.y}, ImGui::GetColorU32(ImGuiCol_Text), line.headline.c_str());
+        if (fits) {
+            draw->AddText({start.x + detailStart, start.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), line.detail.c_str());
+        }
+        ImGui::PopClipRect();
+        ImGui::Dummy({left, font});
+        if (!fits && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(28 * font);
+            ImGui::TextUnformatted(line.headline.c_str());
+            ImGui::TextUnformatted(line.detail.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine(0, font * 0.6f);
+        ImGui::SetCursorScreenPos({start.x + left + font * 0.6f, start.y - font * 0.28f});
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, accent == StatusTone::Neutral
+            ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) : toneColor(accent));
+        ImGui::PushStyleColor(ImGuiCol_Button, accent == StatusTone::Neutral
+            ? ImVec4(0, 0, 0, 0) : ImVec4(0.15f, 0.17f, 0.20f, 1));
+        if (motion_.button((action + "###version").c_str(), {actionWidth, font * 1.56f})) { showAbout_ = true; }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("About MonoSect and updates");
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar();
+        ImGui::End();
     }
 
     // ---- panels ---------------------------------------------------------------------
@@ -2300,18 +2354,38 @@ private:
             ImGui::Separator();
 #ifdef MONOSECT_VELOPACK
             if (updates_) {
-                ImGui::TextWrapped("%s", updates_->status().c_str());
-                ImGui::BeginDisabled(updates_->busy() || updates_->ready());
-                const bool checkNow = motion_.button("Check for updates");
-                bool automatic = updates_->automatic();
-                if (motion_.checkbox("Automatically download stable releases on startup", &automatic)) {
+                const auto& state = updateState_;
+                const bool ready = state.phase == updates::UpdatePhase::Ready;
+                const bool unavailable = state.phase == updates::UpdatePhase::Unavailable;
+                ImGui::SeparatorText("Updates");
+                ImGui::TextWrapped("%s", state.message.c_str());
+                if (state.phase == updates::UpdatePhase::Downloading && state.progress >= 0) {
+                    ImGui::ProgressBar(state.progress / 100.0f, ImVec2(-1, 0));
+                } else if (state.busy) {
+                    motion_.busy("Working");
+                }
+                bool automatic = state.automatic;
+                ImGui::BeginDisabled(unavailable);
+                if (motion_.checkbox("Download stable releases automatically", &automatic)) {
                     updates_->setAutomatic(automatic);
                 }
+                if (ready) {
+                    const bool busy = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
+                    ImGui::BeginDisabled(busy);
+                    if (motion_.button("Close and install")) { glfwSetWindowShouldClose(window_, GLFW_TRUE); }
+                    ImGui::EndDisabled();
+                    if (busy) { ImGui::TextWrapped("Finish your current task before closing to update."); }
+                } else {
+                    ImGui::BeginDisabled(state.busy);
+                    if (motion_.button("Check for updates")) { updates_->check(); }
+                    ImGui::EndDisabled();
+                }
                 ImGui::EndDisabled();
-                if (checkNow) { updates_->check(); }
-                ImGui::TextWrapped("Updates install after you close MonoSect. Checks send the app ID, version and a random installation ID to GitHub.");
+                ImGui::TextWrapped("Checks run at launch and every six hours when enabled. "
+                                   "Manual checks also download available updates. Verified updates install on exit.");
+                ImGui::TextWrapped("GitHub receives the app ID, version and a random installation ID.");
             } else {
-                ImGui::TextWrapped("Use the Windows installer to enable automatic updates.");
+                ImGui::TextWrapped("Open MonoSect from Setup or the complete portable folder to enable updates.");
             }
 #elif defined(MONOSECT_OFFLINE)
             ImGui::TextWrapped("Offline edition. FFmpeg and FFprobe are included. Updates are manual.");
@@ -2365,6 +2439,7 @@ private:
 
 #ifdef MONOSECT_VELOPACK
     std::unique_ptr<updates::UpdateSession> updates_;
+    updates::UpdateSnapshot updateState_;
 #endif
     Interaction motion_;
     Panel sourcePanel_, runPanel_, mergePanel_, planPanel_, resultsPanel_;

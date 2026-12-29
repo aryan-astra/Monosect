@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #ifdef MONOSECT_VELOPACK
+#include "updates/UpdateSession.hpp"
 #include <Velopack.h>
 #endif
 
@@ -79,10 +80,18 @@ int main(int argc, char** argv) {
     if (arguments.size() == 2 && arguments[1] == "--smoke-test-setup") { mode = LaunchMode::FirstRunTest; }
 #ifdef MONOSECT_VELOPACK
     if (mode == LaunchMode::Interactive) {
-        // Handle setup and update callbacks before starting GLFW. Only our
-        // verified staged package may be applied, never an unchecked cache.
-        vpkc_app_set_auto_apply_on_startup(false);
-        vpkc_app_run(nullptr);
+        // Setup invokes fast hooks before the managed layout is complete.
+        // On a normal launch, validate the root before the SDK cleans its cache.
+        const auto hook = arguments.size() >= 3 &&
+            (arguments[1] == "--veloapp-install" || arguments[1] == "--veloapp-updated" ||
+             arguments[1] == "--veloapp-obsolete" || arguments[1] == "--veloapp-uninstall");
+        wchar_t executable[32768];
+        const auto length = GetModuleFileNameW(nullptr, executable, 32768);
+        if (hook || (length && length < 32768 &&
+                     monosect::updates::UpdateSession::managed(std::filesystem::path(executable).parent_path()))) {
+            vpkc_app_set_auto_apply_on_startup(false);
+            vpkc_app_run(nullptr);
+        }
     }
 #endif
     return runWithReporting(version, mode);
