@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace monosect::core {
 namespace {
@@ -222,16 +223,22 @@ JobStatusLine UiModel::jobLine(const std::string& message, bool succeeded, bool 
 ProgressView UiModel::progress(int partsDone, int partsTotal, double bytesWritten,
                                std::optional<double> remainingSeconds) {
     ProgressView view;
+    partsTotal = std::max(0, partsTotal);
+    partsDone = std::clamp(partsDone, 0, partsTotal);
     view.partsDone = partsDone;
     view.partsTotal = partsTotal;
-    view.bytesWritten = bytesWritten;
-    view.fraction = partsTotal > 0 ? std::min(1.0, static_cast<double>(partsDone) / partsTotal) : 0.0;
+    // describe() converts these display values to integer bytes and milliseconds.
+    if (bytesWritten > 0.0 && bytesWritten < static_cast<double>(std::numeric_limits<ByteCount>::max())) {
+        view.bytesWritten = bytesWritten;
+    }
+    view.fraction = partsTotal > 0 ? static_cast<double>(partsDone) / partsTotal : 0.0;
     if (partsTotal > 0 && partsDone >= partsTotal) {
         // There is no remaining work to estimate once every part is done.
-    } else if (remainingSeconds.has_value() && *remainingSeconds >= 0.0) {
-        view.secondsRemaining = remainingSeconds;
     } else if (partsTotal == 0) {
         view.etaExplanation = "The number of parts is not known yet.";
+    } else if (remainingSeconds && *remainingSeconds >= 0.0 &&
+               *remainingSeconds < static_cast<double>(std::numeric_limits<std::int64_t>::max()) / 1000.0) {
+        view.secondsRemaining = remainingSeconds;
     } else if (partsDone == 0) {
         view.etaExplanation = "No part has finished yet, so a time estimate would be a guess.";
     } else {

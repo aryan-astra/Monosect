@@ -37,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace monosect::core {
@@ -250,6 +251,9 @@ public:
     void requestCancel();
     void requestPause();
     void requestResume();
+    [[nodiscard]] bool cancelling() const noexcept {
+        return (jobRunning() || mergeRunning()) && cancelRequested_.load();
+    }
     /// Applies the events the worker pushed.  Call once per frame; it never blocks.
     void poll();
     /// Keep input locked until the UI consumes the final result.
@@ -343,6 +347,8 @@ public:
 
     // ---- help ------------------------------------------------------------------------
     void showHelp(HelpTopicId id);
+    /// Select within the current search without invalidating helpResults().
+    void selectHelpTopic(HelpTopicId id);
     void closeHelp();
     [[nodiscard]] bool helpVisible() const noexcept { return helpVisible_; }
     [[nodiscard]] const HelpTopic* helpTopic() const noexcept { return helpTopic_; }
@@ -381,20 +387,52 @@ public:
 
 private:
     enum class Operation { Idle, Probe, SplitPreview, Split, MergePreview, Merge };
+    struct PreparedPlan {
+        explicit PreparedPlan(SplitPlan plan);
+        SessionSnapshot view;
+        bool willEncode = false;
+    };
+    struct ProgressUpdate {
+        int done;
+        int total;
+        std::string stage;
+    };
+    struct SplitResult {
+        JobOutcome outcome;
+        int plannedParts;
+    };
+    // Each frame needs only the newest state, plan and progress, plus a bounded
+    // log and the single completion. The worker never modifies the displayed data.
+    struct PendingEvents {
+        std::vector<std::string> log;
+        bool logTrimmed = false;
+        std::optional<std::pair<JobState, std::string>> state;
+        std::unique_ptr<PreparedPlan> plan;
+        std::optional<ProgressUpdate> progress;
+        std::function<void()> finish;
+    };
+    struct Validation {
+        UserConstraint constraint;
+        std::string pattern;
+        int partCount;
+        ConstraintReport report;
+    };
     void finishMergePreview(Result<MergePlan> plan);
     void invalidateMergePreview();
     void clearMergeResult();
-    void finishPreview(Result<SplitPlan> planned);
+    void finishPreview(Result<PreparedPlan> planned);
+    void applyPlan(PreparedPlan&& prepared);
+    void updateProgress(int done, int total);
+    [[nodiscard]] ConstraintReport validateRequest(int partCount) const;
     void setSelection(std::size_t index);
     void resetSplit();
     void finishProbe(Result<MediaModel> result);
     template<class Work, class T>
     void launch(Operation operation, Work work, void (UiController::*finish)(Result<T>));
-    void post(std::function<void()> event);
     void applyState(JobState state, const std::string& message);
-    void finishSplit(Result<JobOutcome> result);
+    void finishSplit(Result<SplitResult> result);
     void finishMerge(Result<MergeOutcome> result);
-    void pushLog(const std::string& line);
+    void pushLog(std::string line);
     void updatePreviewStatus();
     [[nodiscard]] JobRequest makeRequest() const;
     [[nodiscard]] MergeJobRequest makeMergeRequest() const;
@@ -412,6 +450,9 @@ private:
     NamingPolicy naming_;
     VerificationPolicy verification_;
     PlannerSettings plannerSettings_;
+    PlannerSettings previewSettings_;
+    mutable std::optional<Validation> validation_;
+    bool planWillEncode_ = false;
     std::string outputDirectory_;
     int ffmpegThreads_ = 0;
     bool lowPriority_ = false;
@@ -422,7 +463,7 @@ private:
     double jobStartSeconds_ = 0.0;
 
     std::mutex eventMutex_;
-    std::vector<std::function<void()>> events_;
+    PendingEvents pending_;
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> pauseRequested_{false};
     Operation operation_ = Operation::Idle;

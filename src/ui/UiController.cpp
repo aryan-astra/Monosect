@@ -95,18 +95,41 @@ double steadyNow() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+bool sameConstraint(const UserConstraint& a, const UserConstraint& b) noexcept {
+    return a.preservation == b.preservation && a.maxParts == b.maxParts &&
+           a.size.has_value() == b.size.has_value() &&
+           (!a.size || (a.size->maxBytes == b.size->maxBytes && a.size->minBytes == b.size->minBytes)) &&
+           a.duration.has_value() == b.duration.has_value() &&
+           (!a.duration || a.duration->maxSeconds == b.duration->maxSeconds) &&
+           a.splitAtSeconds == b.splitAtSeconds && a.targetPartSeconds == b.targetPartSeconds &&
+           a.requiredStreamIndexes == b.requiredStreamIndexes;
+}
+
+std::string validationErrors(const ConstraintReport& report) {
+    std::string text;
+    for (const auto& issue : report.issues) {
+        if (issue.severity != ConstraintIssue::Severity::Error) { continue; }
+        if (!text.empty()) { text.append(" "); }
+        text.append(issue.message);
+        if (!issue.remedy.empty()) { text.append(" ").append(issue.remedy); }
+    }
+    return text.empty() ? "The request is not valid." : text;
+}
+
+// The on-screen log is bounded even if a slow frame or a modal dialog delays poll().
+bool trimLog(std::vector<std::string>& log) {
+    constexpr std::size_t kMaxLogLines = 2000;
+    if (log.size() <= kMaxLogLines) { return false; }
+    log.erase(log.begin(), log.begin() + 500);
+    return true;
+}
+
 } // namespace
 
 UiController::UiController(UiEngine& engine, HardwareCapabilitySource* hardware)
     : engine_(engine), hardware_(hardware) {}
 
-// Only the UI thread touches session state. Workers enqueue callbacks in order,
-// ending with a single completion that unlocks the engine for the next request.
-void UiController::post(std::function<void()> event) {
-    std::lock_guard lock(eventMutex_);
-    events_.push_back(std::move(event));
-}
-
+// The completion is published last and consumed after the worker's other updates.
 template<class Work, class T>
 void UiController::launch(Operation operation, Work work, void (UiController::*finish)(Result<T>)) {
     operation_ = operation;
@@ -123,11 +146,13 @@ void UiController::launch(Operation operation, Work work, void (UiController::*f
                     return Error{ErrorCode::Internal, "The media engine stopped unexpectedly."};
                 }
             };
-            post([this, finish, result = run()]() mutable {
+            auto complete = [this, finish, result = run()]() mutable {
                 if (worker_.joinable()) { worker_.join(); }
                 operation_ = Operation::Idle;
                 (this->*finish)(std::move(result));
-            });
+            };
+            std::lock_guard lock(eventMutex_);
+            pending_.finish = std::move(complete);
         });
     } catch (const std::system_error& error) {
         operation_ = Operation::Idle;
@@ -155,9 +180,9 @@ int UiController::addSource(const std::string& path, bool selectNew) {
 
 void UiController::removeSource(int id) {
     if (jobRunning() || mergeRunning()) { return; }
-    const auto found = std::find_if(queue_.begin(), queue_.end(),
-                                    [id](const QueueItem& item) { return item.id == id; });
-    if (found == queue_.end()) { return; }
+    // IDs are assigned on append. Even after removals they remain in ascending order.
+    const auto found = std::ranges::lower_bound(queue_, id, {}, &QueueItem::id);
+    if (found == queue_.end() || found->id != id) { return; }
     const auto removed = static_cast<std::size_t>(found - queue_.begin());
     queue_.erase(found);
     if (removed == selectedIndex_) { setSelection(0); }
@@ -172,14 +197,16 @@ void UiController::clearSources() {
 
 void UiController::select(int id) {
     if (jobRunning() || mergeRunning() || id == selectedId()) { return; }
-    const auto found = std::find_if(queue_.begin(), queue_.end(),
-                                    [id](const QueueItem& item) { return item.id == id; });
-    if (found != queue_.end()) { setSelection(static_cast<std::size_t>(found - queue_.begin())); }
+    const auto found = std::ranges::lower_bound(queue_, id, {}, &QueueItem::id);
+    if (found != queue_.end() && found->id == id) {
+        setSelection(static_cast<std::size_t>(found - queue_.begin()));
+    }
 }
 
 void UiController::setSelection(std::size_t index) {
     selectedIndex_ = index;
     ++logGeneration_;
+    validation_.reset();
     probed_.reset();
     snapshot_ = {};
     if (queue_.empty()) { return; }
@@ -249,6 +276,7 @@ void UiController::finishProbe(Result<MediaModel> probed) {
         return;
     }
     probed_ = std::move(probed.value());
+    validation_.reset(); // The window may have validated while the probe was in flight.
     mutableItem.probed = true;
     mutableItem.problem.clear();
     mutableItem.sizeBytes = probed_->fileSize;
@@ -272,17 +300,13 @@ bool UiController::previewIsStale() const noexcept {
     // The window reapplies every setting at once, including unchanged limits.
     // Compare with the request that produced the preview so edits can be undone.
     if (snapshot_.phase != SessionPhase::Planned || !snapshot_.plan) { return false; }
-    const auto& previous = snapshot_.plan->constraint;
     return snapshot_.plan->outputDirectory != outputDirectory_ || previewPattern_ != naming_.pattern ||
-           previous.preservation != constraint_.preservation || previous.maxParts != constraint_.maxParts ||
-           previous.size.has_value() != constraint_.size.has_value() ||
-           (previous.size && (previous.size->maxBytes != constraint_.size->maxBytes ||
-                              previous.size->minBytes != constraint_.size->minBytes)) ||
-           previous.duration.has_value() != constraint_.duration.has_value() ||
-           (previous.duration && previous.duration->maxSeconds != constraint_.duration->maxSeconds) ||
-           previous.splitAtSeconds != constraint_.splitAtSeconds ||
-           previous.targetPartSeconds != constraint_.targetPartSeconds ||
-           previous.requiredStreamIndexes != constraint_.requiredStreamIndexes;
+           previewSettings_.minimumPartDuration != plannerSettings_.minimumPartDuration ||
+           previewSettings_.minimumPartBytes != plannerSettings_.minimumPartBytes ||
+           previewSettings_.maximumParts != plannerSettings_.maximumParts ||
+           previewSettings_.subtractFrameDurationFromDurationLimit !=
+               plannerSettings_.subtractFrameDurationFromDurationLimit ||
+           !sameConstraint(snapshot_.plan->constraint, constraint_);
 }
 
 void UiController::setSizeLimitBytes(ByteCount bytes) {
@@ -314,6 +338,17 @@ void UiController::setOutputDirectory(const std::string& directory) {
 }
 
 ConstraintReport UiController::validate() const {
+    // The source is immutable between probes. Compare the actual constraints
+    // because callers may retain and edit a reference returned by constraint().
+    const int partCount = snapshot_.plan ? static_cast<int>(snapshot_.plan->segments.size()) : 1;
+    if (!validation_ || validation_->partCount != partCount || validation_->pattern != naming_.pattern ||
+        !sameConstraint(validation_->constraint, constraint_)) {
+        validation_ = Validation{constraint_, naming_.pattern, partCount, validateRequest(partCount)};
+    }
+    return validation_->report;
+}
+
+ConstraintReport UiController::validateRequest(int partCount) const {
     ConstraintReport report;
     if (probed_.has_value()) {
         report = validateConstraint(constraint_, *probed_);
@@ -333,7 +368,7 @@ ConstraintReport UiController::validate() const {
     }
     context.extension = "mkv";
     context.index = 1;
-    context.total = snapshot_.plan.has_value() ? static_cast<int>(snapshot_.plan->segments.size()) : 1;
+    context.total = partCount;
     context.startSeconds = Rational{0, 1};
     context.endSeconds = Rational{1, 1};
     context.duration = Rational{1, 1};
@@ -384,16 +419,7 @@ void UiController::previewPlanAsync(const std::string& outputDirectory) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "This request cannot be planned";
-        snapshot_.statusDetail.clear();
-        for (const ConstraintIssue& issue : report.issues) {
-            if (!snapshot_.statusDetail.empty()) {
-                snapshot_.statusDetail.append(" ");
-            }
-            snapshot_.statusDetail.append(issue.message);
-            if (!issue.remedy.empty()) {
-                snapshot_.statusDetail.append(" ").append(issue.remedy);
-            }
-        }
+        snapshot_.statusDetail = validationErrors(report);
         return;
     }
     snapshot_.phase = SessionPhase::Planning;
@@ -402,8 +428,11 @@ void UiController::previewPlanAsync(const std::string& outputDirectory) {
     snapshot_.tone = StatusTone::Working;
 
     previewPattern_ = naming_.pattern;
-    launch(Operation::SplitPreview, [this, request = makeRequest()](const JobEvents& events) {
-        return engine_.plan(request, events);
+    previewSettings_ = plannerSettings_;
+    launch(Operation::SplitPreview, [this, request = makeRequest()](const JobEvents& events) -> Result<PreparedPlan> {
+        auto result = engine_.plan(request, events);
+        if (!result) { return result.error(); }
+        return PreparedPlan(std::move(result.value()));
     }, &UiController::finishPreview);
 }
 
@@ -414,7 +443,30 @@ void SessionSnapshot::setPlan(SplitPlan value) {
     planNotes = UiModel::planCaveats(*plan);
 }
 
-void UiController::finishPreview(Result<SplitPlan> planned) {
+// Formatting boundaries and scanning a long plan belong on the worker.
+UiController::PreparedPlan::PreparedPlan(SplitPlan plan) {
+    willEncode = plan.planned && std::ranges::any_of(plan.segments, [](const SegmentPlan& segment) {
+        return !segment.reencodedStreamIndexes.empty();
+    });
+    view.setPlan(std::move(plan));
+}
+
+void UiController::applyPlan(PreparedPlan&& prepared) {
+    planWillEncode_ = prepared.willEncode;
+    snapshot_.plan = std::move(prepared.view.plan);
+    snapshot_.planSummary = std::move(prepared.view.planSummary);
+    snapshot_.planNotes = std::move(prepared.view.planNotes);
+    updateProgress(snapshot_.partsDone, prepared.view.partsTotal);
+}
+
+void UiController::updateProgress(int done, int total) {
+    snapshot_.partsTotal = std::max(0, total);
+    snapshot_.partsDone = std::clamp(done, 0, snapshot_.partsTotal);
+    snapshot_.fraction = snapshot_.partsTotal > 0
+        ? static_cast<double>(snapshot_.partsDone) / snapshot_.partsTotal : 0.0;
+}
+
+void UiController::finishPreview(Result<PreparedPlan> planned) {
     if (cancelRequested_) {
         snapshot_.phase = SessionPhase::Ready;
         snapshot_.tone = StatusTone::Warning;
@@ -426,14 +478,11 @@ void UiController::finishPreview(Result<SplitPlan> planned) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "The plan was refused";
-        snapshot_.statusDetail = planned.error().message;
-        if (!planned.error().detail.empty()) {
-            snapshot_.statusDetail.append(" ").append(planned.error().detail);
-        }
-        pushLog("planning failed: " + planned.error().toString());
+        snapshot_.statusDetail = planned.error().toString();
+        pushLog("planning failed: " + snapshot_.statusDetail);
         return;
     }
-    snapshot_.setPlan(std::move(planned.value()));
+    applyPlan(std::move(planned.value()));
     if (!snapshot_.plan->planned) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
@@ -471,7 +520,9 @@ void UiController::discardPreview() {
 JobEvents UiController::makeEvents() {
     JobEvents events;
     events.onLog = [this](const std::string& line) {
-        post([this, line] { pushLog(line); });
+        std::lock_guard lock(eventMutex_);
+        pending_.log.push_back(line);
+        if (trimLog(pending_.log)) { pending_.logTrimmed = true; }
     };
     events.shouldCancel = [this] { return cancelRequested_.load(); };
     if (operation_ != Operation::Split) { return events; }
@@ -480,25 +531,20 @@ JobEvents UiController::makeEvents() {
     events.onState = [this](JobState state, const std::string& message) {
         // The final status and verification details must appear together.
         if (state == JobState::Completed || state == JobState::Cancelled || state == JobState::Failed) { return; }
-        post([this, state, message] {
-            // An older progress event can arrive after Pause, or a repeated
-            // pause acknowledgement after Resume. Keep the latest user intent.
-            if (cancelRequested_ || pauseRequested_.load() != (state == JobState::Paused)) { return; }
-            applyState(state, message);
-        });
+        std::lock_guard lock(eventMutex_);
+        pending_.state.emplace(state, message);
+        if (pending_.progress) { pending_.progress->stage.clear(); }
     };
     events.onPlanReady = [this](const SplitPlan& plan) {
-        post([this, plan = SplitPlan(plan)]() mutable {
-            snapshot_.setPlan(std::move(plan));
-        });
+        auto prepared = std::make_unique<PreparedPlan>(plan);
+        // Copy and release superseded plans outside the lock taken by poll().
+        std::lock_guard lock(eventMutex_);
+        pending_.plan.swap(prepared);
+        if (pending_.progress) { pending_.progress->total = pending_.plan->view.partsTotal; }
     };
-    events.onProgress = [this](int index, int total, double fraction, const std::string& stage) {
-        post([this, index, total, fraction, stage] {
-            snapshot_.partsDone = index;
-            snapshot_.partsTotal = total;
-            snapshot_.fraction = fraction;
-            snapshot_.stage = stage;
-        });
+    events.onProgress = [this](int index, int total, double, const std::string& stage) {
+        std::lock_guard lock(eventMutex_);
+        pending_.progress = ProgressUpdate{index, total, stage};
     };
     return events;
 }
@@ -525,8 +571,7 @@ void UiController::start(const std::string& outputDirectory) {
         snapshot_.phase = SessionPhase::Failed;
         snapshot_.tone = StatusTone::Bad;
         snapshot_.statusHeadline = "This request cannot be started";
-        snapshot_.statusDetail = report.issues.empty() ? std::string("The request is not valid.")
-                                                       : report.issues.front().message;
+        snapshot_.statusDetail = validationErrors(report);
         return;
     }
 
@@ -536,19 +581,29 @@ void UiController::start(const std::string& outputDirectory) {
     snapshot_.statusDetail = UiModel::constraintHeadline(constraint_);
     jobStartSeconds_ = steadyNow();
 
-    launch(Operation::Split, [this, request = makeRequest()](const JobEvents& events) mutable {
+    launch(Operation::Split, [this, request = makeRequest()](const JobEvents& events) mutable -> Result<SplitResult> {
         request.ffmpegVersion = engine_.ffmpegVersion();
         request.ffprobeVersion = engine_.ffprobeVersion();
-        return engine_.run(request, events);
+        auto result = engine_.run(request, events);
+        if (!result) { return result.error(); }
+        // Retain the final count even if no progress callback ran. Release the
+        // engine's duplicate plan and log on this thread before publishing.
+        auto& outcome = result.value();
+        const int planned = static_cast<int>(outcome.plan.partCount());
+        outcome.plan = {};
+        outcome.log.clear();
+        outcome.publishedFiles.clear();
+        return SplitResult{std::move(outcome), planned};
     }, &UiController::finishSplit);
 }
 
-void UiController::finishSplit(Result<JobOutcome> result) {
+void UiController::finishSplit(Result<SplitResult> result) {
+    snapshot_.stage.clear();
     if (!result) {
         applyState(JobState::Failed, result.error().toString());
         return;
     }
-    auto& outcome = result.value();
+    auto& outcome = result.value().outcome;
     snapshot_.parts = std::move(outcome.parts);
     snapshot_.jobId = std::move(outcome.jobId);
     snapshot_.warnings = std::move(outcome.warnings);
@@ -557,19 +612,24 @@ void UiController::finishSplit(Result<JobOutcome> result) {
     // the first finding for the summary and all findings on the parts.
     VerificationResult verification;
     std::size_t verified = 0;
-    snapshot_.partsDone = 0;
+    int published = 0;
     for (const auto& part : snapshot_.parts) {
-        if (part.wrote) { ++snapshot_.partsDone; }
-        if (part.committed) { snapshot_.bytesWritten += part.fileSizeBytes; }
-        if (part.verified) { ++verified; }
+        if (part.committed) {
+            ++published;
+            snapshot_.bytesWritten += part.fileSizeBytes;
+            if (part.verified) { ++verified; }
+        }
         if (verification.findings.empty() && !part.findings.empty()) {
             verification.findings.push_back({FindingSeverity::Error, {}, part.findings.front(), {}});
         }
     }
+    const int planned = result.value().plannedParts > 0 ? result.value().plannedParts : snapshot_.partsTotal;
+    updateProgress(published, std::max(planned, static_cast<int>(snapshot_.parts.size())));
     applyState(outcome.finalState, outcome.message);
-    const auto total = snapshot_.parts.size();
-    if (total == 0) { return; }
-    snapshot_.verified = outcome.succeeded && !snapshot_.canceled && verified == total;
+    if (snapshot_.parts.empty()) { return; }
+    const auto total = static_cast<std::size_t>(snapshot_.partsTotal);
+    snapshot_.verified = outcome.finalState == JobState::Completed && outcome.succeeded &&
+                         !snapshot_.canceled && verified == total;
     verification.passed = snapshot_.verified;
     verification.summary = std::to_string(verified) + " of " + std::to_string(total) +
                            (total == 1 ? " part verified" : " parts verified");
@@ -582,6 +642,7 @@ void UiController::requestCancel() {
     }
     cancelRequested_ = true;
     pauseRequested_ = false;
+    snapshot_.stage.clear();
     snapshot_.phase = SessionPhase::Cancelling;
     snapshot_.tone = StatusTone::Warning;
     snapshot_.statusHeadline = "Cancelling";
@@ -612,7 +673,7 @@ void UiController::requestResume() {
 
 void UiController::applyState(JobState state, const std::string& message) {
     snapshot_.jobState = state;
-    if (!message.empty()) { snapshot_.statusDetail = message; }
+    snapshot_.statusDetail = message;
     switch (state) {
         case JobState::Planning:
             snapshot_.phase = SessionPhase::Planning;
@@ -666,12 +727,31 @@ void UiController::applyState(JobState state, const std::string& message) {
 }
 
 void UiController::poll() {
-    std::vector<std::function<void()>> drained;
+    PendingEvents drained;
     {
         std::lock_guard lock(eventMutex_);
-        drained.swap(events_);
+        std::swap(drained, pending_);
     }
-    for (auto& event : drained) { event(); }
+    if (drained.logTrimmed) {
+        snapshot_.log = std::move(drained.log);
+        ++logGeneration_;
+    } else {
+        for (auto& line : drained.log) { pushLog(std::move(line)); }
+    }
+    if (drained.plan) { applyPlan(std::move(*drained.plan)); }
+    if (drained.state) {
+        const auto& [state, message] = *drained.state;
+        // A late worker update must not undo a pause, resume or cancellation.
+        if (!cancelRequested_ && pauseRequested_.load() == (state == JobState::Paused)) {
+            snapshot_.stage.clear();
+            applyState(state, message);
+        }
+    }
+    if (drained.progress) {
+        updateProgress(drained.progress->done, drained.progress->total);
+        if (!cancelRequested_) { snapshot_.stage = std::move(drained.progress->stage); }
+    }
+    if (drained.finish) { drained.finish(); }
 
     if (jobStartSeconds_ > 0.0) {
         snapshot_.elapsedSeconds = steadyNow() - jobStartSeconds_;
@@ -687,14 +767,9 @@ void UiController::waitForJob() {
     poll();
 }
 
-void UiController::pushLog(const std::string& line) {
-    snapshot_.log.push_back(line);
-    // The window keeps a bounded log; the file on disk keeps everything.
-    constexpr std::size_t kMaxLogLines = 2000;
-    if (snapshot_.log.size() > kMaxLogLines) {
-        snapshot_.log.erase(snapshot_.log.begin(), snapshot_.log.begin() + 500);
-        ++logGeneration_;
-    }
+void UiController::pushLog(std::string line) {
+    snapshot_.log.push_back(std::move(line));
+    if (trimLog(snapshot_.log)) { ++logGeneration_; }
 }
 
 // -------------------------------------------------------------------------------------
@@ -709,6 +784,7 @@ const ResourceSample& UiController::sampleResources() {
 
 ResourcePolicyInput UiController::resourceInput() const {
     ResourcePolicyInput input;
+    input.jobWillEncode = jobWillEncode();
     input.topology.logicalCores = monitor_.logicalCores();
     input.topology.physicalCores = monitor_.physicalCores();
     // The GPU capability comes from the probe, not from an assumption.  The comment
@@ -718,26 +794,17 @@ ResourcePolicyInput UiController::resourceInput() const {
     // not asked yet.  toGpuCapability distinguishes those three cases itself, which
     // is exactly why it exists.
     if (hardware_ != nullptr) {
-        input.gpu = hardware_->capabilities().toGpuCapability(userEnabledGpu_, jobWillEncode());
+        input.gpu = hardware_->capabilities().toGpuCapability(userEnabledGpu_, input.jobWillEncode);
     }
     input.userEnabledGpu = userEnabledGpu_;
     input.userEnabledHardwareDecoding = userEnabledHardwareDecoding_;
-    input.jobWillEncode = jobWillEncode();
     return input;
 }
 
 bool UiController::jobWillEncode() const noexcept {
     // A stream copy needs no encoder at all, so GPU settings only come into play
     // when the plan has to re-encode a boundary.
-    if (!snapshot_.plan.has_value() || !snapshot_.plan->planned || previewIsStale()) {
-        return false;
-    }
-    for (const SegmentPlan& segment : snapshot_.plan->segments) {
-        if (!segment.reencodedStreamIndexes.empty()) {
-            return true;
-        }
-    }
-    return false;
+    return planWillEncode_ && snapshot_.plan && !previewIsStale();
 }
 
 bool UiController::hardwareProbed() const {
@@ -797,23 +864,26 @@ void UiController::refreshHistory() {
 // Help
 
 void UiController::showHelp(HelpTopicId id) {
-    helpTopic_ = HelpContent::find(id);
+    setHelpQuery({});
+    selectHelpTopic(id);
     helpVisible_ = helpTopic_ != nullptr;
-    helpQuery_.clear();
-    helpResults_.clear();
+}
+
+void UiController::selectHelpTopic(HelpTopicId id) {
+    helpTopic_ = HelpContent::find(id);
 }
 
 void UiController::closeHelp() {
     helpVisible_ = false;
     helpTopic_ = nullptr;
+    helpQuery_.clear();
+    helpResults_.clear();
 }
 
 void UiController::setHelpQuery(const std::string& query) {
     helpQuery_ = query;
     helpResults_ = HelpContent::search(query);
-    if (!helpResults_.empty()) {
-        helpTopic_ = helpResults_.front();
-    }
+    helpTopic_ = helpResults_.empty() ? nullptr : helpResults_.front();
 }
 
 // -------------------------------------------------------------------------------------

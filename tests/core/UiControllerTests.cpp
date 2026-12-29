@@ -11,9 +11,11 @@
 #include "engine/JobStore.hpp"
 #include "ui/UiController.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 
 using namespace monosect::core;
@@ -32,6 +34,7 @@ public:
     bool runVerifiesEverything = true;
     bool runSleepsUntilCanceled = false;
     bool runSleepsUntilPaused = false;
+    std::function<JobOutcome(const JobEvents&)> runScript;
     std::string runWarning;
     std::string failureMessage = "the limit cannot be met";
     SyntheticSource source;
@@ -80,6 +83,7 @@ public:
 
     Result<JobOutcome> run(const JobRequest& request, const JobEvents& events) override {
         ++runCalls;
+        if (runScript) { return runScript(events); }
         JobOutcome outcome;
         outcome.jobId = "test-job";
         if (!runWarning.empty()) { outcome.warnings.push_back(runWarning); }
@@ -280,6 +284,27 @@ MONOSECT_TEST(removing_rows_preserves_the_selected_source_or_resets_its_replacem
     CHECK(controller.selected()->summary.empty());
     controller.removeSource(second);
     CHECK(controller.selected() == nullptr);
+}
+
+MONOSECT_TEST(missing_queue_ids_cannot_select_or_delete_their_neighbours) {
+    FakeEngine engine;
+    UiController controller(engine);
+    const int first = controller.addSource("first.mkv");
+    int last = 0;
+    for (int index = 0; index < 4096; ++index) {
+        last = controller.addSource("part-" + std::to_string(index) + ".mkv", false);
+    }
+    CHECK_EQ(first, controller.selectedId());
+    controller.select(last);
+    controller.removeSource(last - 1);
+    controller.select(last - 1);
+    controller.removeSource(last - 1);
+    controller.select(0);
+    controller.removeSource(last + 1);
+    CHECK_EQ(last, controller.selectedId());
+    CHECK_EQ(4096u, controller.queue().size());
+    controller.select(first);
+    CHECK_EQ(first, controller.selectedId());
 }
 
 MONOSECT_TEST(source_reads_lock_the_selection_until_the_ui_consumes_the_result) {
@@ -534,6 +559,30 @@ MONOSECT_TEST(an_invalid_enabled_limit_cannot_be_hidden_by_another_limit) {
     CHECK(controller.validate().valid);
 }
 
+MONOSECT_TEST(validation_tracks_probe_completion_and_reports_errors_ahead_of_warnings) {
+    FakeEngine engine;
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    controller.setSizeLimitBytes(engine.source.model.fileSize + kMiB);
+    controller.probeSelectedAsync();
+    CHECK(!controller.validate().valid);
+    controller.waitForJob();
+    CHECK(controller.validate().valid);
+
+    auto& constraint = controller.constraint();
+    constraint.requiredStreamIndexes = {999};
+    CHECK(!controller.validate().valid);
+    controller.start("out");
+    CHECK_EQ(0, engine.runCalls);
+    CHECK(controller.statusLine().detail.find("No streams were selected") != std::string::npos);
+    CHECK(controller.statusLine().detail.find("Select at least one stream") != std::string::npos);
+    constraint.requiredStreamIndexes.clear();
+    CHECK(controller.validate().valid);
+    engine.probeFails = true;
+    readSource(controller);
+    CHECK(!controller.validate().valid);
+}
+
 MONOSECT_TEST(changing_a_limit_makes_the_preview_out_of_date) {
     FakeEngine engine;
     UiController controller(engine);
@@ -611,6 +660,16 @@ MONOSECT_TEST(preview_status_reflects_the_current_settings_even_after_reverting_
     controller.clearDurationLimit();
     controller.setPreservation(PreservationMode::KeyframeAligned);
     controller.setLowPriority(true);
+    CHECK(!controller.previewIsStale());
+
+    auto& settings = controller.plannerSettings();
+    const auto previous = settings;
+    settings.maximumParts = 1;
+    CHECK(controller.previewIsStale());
+    settings = previous;
+    settings.subtractFrameDurationFromDurationLimit = !previous.subtractFrameDurationFromDurationLimit;
+    CHECK(controller.previewIsStale());
+    settings = previous;
     CHECK(!controller.previewIsStale());
 
     controller.constraint().maxParts = 1;
@@ -773,6 +832,7 @@ MONOSECT_TEST(cancelling_keeps_verified_parts_and_is_described_honestly) {
 
     controller.poll();
     controller.requestCancel();
+    CHECK(controller.cancelling());
     CHECK(controller.snapshot().phase == SessionPhase::Cancelling);
     CHECK(controller.snapshot().statusDetail.find("discarding the unfinished part") != std::string::npos);
 
@@ -782,6 +842,7 @@ MONOSECT_TEST(cancelling_keeps_verified_parts_and_is_described_honestly) {
     }
     controller.waitForJob();
     CHECK(controller.snapshot().canceled);
+    CHECK(!controller.cancelling());
     CHECK_EQ(std::string("Cancelled"), controller.statusLine().headline);
     CHECK(controller.statusLine().tone == StatusTone::Warning);
 }
@@ -912,6 +973,7 @@ MONOSECT_TEST(help_opens_on_the_topic_for_the_control_that_asked) {
     CHECK(controller.helpVisible());
     CHECK(controller.helpTopic() != nullptr);
     CHECK_EQ(std::string("size-limit"), controller.helpTopic()->idText);
+    CHECK_EQ(HelpContent::topics().size(), controller.helpResults().size());
 
     controller.setHelpQuery("keyframe");
     CHECK(!controller.helpResults().empty());
@@ -924,6 +986,20 @@ MONOSECT_TEST(help_opens_on_the_topic_for_the_control_that_asked) {
     }
     CHECK(foundKeyframeTopic);
 
+    const auto matches = controller.helpResults();
+    controller.selectHelpTopic(HelpTopicId::KeyframeAligned);
+    CHECK_EQ(std::string("keyframe"), controller.helpQuery());
+    CHECK(controller.helpResults() == matches);
+    CHECK(controller.helpTopic() == HelpContent::find(HelpTopicId::KeyframeAligned));
+
+    controller.setHelpQuery("no-such-help-topic");
+    CHECK(controller.helpVisible());
+    CHECK(controller.helpResults().empty());
+    CHECK(controller.helpTopic() == nullptr);
+    controller.showHelp(HelpTopicId::FirstRun);
+    CHECK(controller.helpQuery().empty());
+    CHECK_EQ(HelpContent::topics().size(), controller.helpResults().size());
+    CHECK(controller.helpTopic() == HelpContent::find(HelpTopicId::FirstRun));
     controller.closeHelp();
     CHECK(!controller.helpVisible());
     CHECK(controller.helpTopic() == nullptr);
@@ -969,6 +1045,124 @@ MONOSECT_TEST(progress_is_reported_by_parts_and_has_no_eta_before_the_first_one)
     CHECK(after.partsTotal > 0);
     CHECK_EQ(after.partsTotal, after.partsDone);
     CHECK_NEAR(1.0, after.fraction, 1e-9);
+}
+
+MONOSECT_TEST(a_delayed_poll_keeps_recent_logs_and_progress_against_the_revised_plan) {
+    std::atomic<bool> ready{false};
+    FakeEngine engine;
+    engine.runScript = [&](const JobEvents& events) {
+        SplitPlan plan;
+        plan.planned = true;
+        plan.segments.resize(2);
+        events.onPlanReady(plan);
+        for (int index = 0; index < 6000; ++index) {
+            events.onLog("line " + std::to_string(index));
+        }
+        events.onProgress(1, 2, 0.5, "published");
+        plan.segments.resize(4);
+        plan.segments.back().reencodedStreamIndexes = {0};
+        events.onPlanReady(plan);
+        events.onState(JobState::Executing, "writing the revised second part");
+        ready = true;
+        while (!events.shouldCancel()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        JobOutcome result;
+        result.finalState = JobState::Cancelled;
+        result.canceled = true;
+        result.parts.resize(1);
+        result.parts.front().committed = true;
+        result.parts.front().verified = true;
+        result.parts.front().wrote = true;
+        result.parts.front().fileSizeBytes = 300;
+        return result;
+    };
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    const auto generation = controller.logGeneration();
+    controller.start("out");
+    for (int attempt = 0; !ready && attempt < 500; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ready.load());
+    controller.poll();
+    const auto& state = controller.snapshot();
+    CHECK(controller.logGeneration() != generation);
+    CHECK(state.log.size() <= 2000 && state.log.size() >= 1500);
+    CHECK_EQ(std::string("line 5999"), state.log.back());
+    CHECK_EQ(std::string("writing the revised second part"), state.statusDetail);
+    CHECK(state.stage.empty());
+    CHECK(controller.jobWillEncode());
+    CHECK_EQ(1, state.partsDone);
+    CHECK_EQ(4, state.partsTotal);
+    CHECK_NEAR(0.25, state.fraction, 1e-9);
+    CHECK_NEAR(state.fraction, controller.progressView().fraction, 1e-9);
+    controller.requestCancel();
+    controller.waitForJob();
+    CHECK(state.canceled);
+    CHECK(!state.verified);
+    CHECK_EQ(300, state.bytesWritten);
+    CHECK_NEAR(0.25, state.fraction, 1e-9);
+    controller.clearSources();
+    CHECK(!controller.jobWillEncode());
+}
+
+MONOSECT_TEST(an_unpublished_part_cannot_make_a_job_look_complete_or_verified) {
+    FakeEngine engine;
+    engine.runScript = [](const JobEvents& events) {
+        events.onProgress(2, 2, 1.0, "published");
+        JobOutcome result;
+        result.succeeded = true;
+        result.finalState = JobState::Completed;
+        result.parts.resize(2);
+        for (auto& part : result.parts) {
+            part.wrote = true;
+            part.verified = true;
+            part.fileSizeBytes = 100;
+        }
+        result.parts.front().committed = true;
+        return result;
+    };
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.start("out");
+    controller.waitForJob();
+    const auto& result = controller.snapshot();
+    CHECK(!result.verified);
+    CHECK(result.stage.empty());
+    CHECK_EQ(1, result.partsDone);
+    CHECK_EQ(2, result.partsTotal);
+    CHECK_EQ(100, result.bytesWritten);
+    CHECK_NEAR(0.5, result.fraction, 1e-9);
+    CHECK_EQ(std::string("1 of 2 parts verified"), controller.verificationLine().detail);
+}
+
+MONOSECT_TEST(the_final_plan_counts_missing_parts_even_without_progress_events) {
+    FakeEngine engine;
+    engine.runScript = [](const JobEvents&) {
+        JobOutcome result;
+        result.succeeded = true;
+        result.finalState = JobState::Completed;
+        result.plan.planned = true;
+        result.plan.segments.resize(3);
+        auto& part = result.parts.emplace_back();
+        part.wrote = true;
+        part.committed = true;
+        part.verified = true;
+        return result;
+    };
+    UiController controller(engine);
+    controller.addSource("movie.mkv");
+    readSource(controller);
+    controller.setSizeLimitBytes(200000);
+    controller.start("out");
+    controller.waitForJob();
+    CHECK(!controller.snapshot().verified);
+    CHECK_EQ(1, controller.progressView().partsDone);
+    CHECK_EQ(3, controller.progressView().partsTotal);
+    CHECK_EQ(std::string("1 of 3 parts verified"), controller.verificationLine().detail);
 }
 
 namespace {
@@ -1209,7 +1403,9 @@ MONOSECT_TEST(merge_previews_lock_input_order_and_publish_only_on_the_ui_thread)
 
     controller.previewMergeAsync("out", "joined.mp4");
     controller.requestMergeCancel();
+    CHECK(controller.cancelling());
     controller.waitForMerge();
+    CHECK(!controller.cancelling());
     CHECK(!controller.merge().planned);
     CHECK(!controller.merge().running);
     CHECK(controller.merge().planProblem.find("cancelled") != std::string::npos);

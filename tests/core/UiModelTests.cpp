@@ -13,6 +13,7 @@
 #include "ui/UiModel.hpp"
 
 #include <algorithm>
+#include <limits>
 
 using namespace monosect::core;
 using namespace monosect::test;
@@ -233,6 +234,22 @@ MONOSECT_TEST(an_eta_is_only_offered_when_it_can_be_computed) {
 
     const ProgressView empty = UiModel::progress(0, 0, 0.0, std::nullopt);
     CHECK_NEAR(0.0, empty.fraction, 1e-9);
+}
+
+MONOSECT_TEST(progress_keeps_invalid_counts_and_estimates_out_of_the_display) {
+    const auto unknown = UiModel::progress(-1, -5, -100.0, 4.0);
+    CHECK_EQ(0, unknown.partsDone);
+    CHECK_EQ(0, unknown.partsTotal);
+    CHECK_EQ(0.0, unknown.bytesWritten);
+    CHECK(!unknown.secondsRemaining);
+    const auto over = UiModel::progress(8, 4, 100.0, 3.0);
+    CHECK_EQ(4, over.partsDone);
+    CHECK_EQ(1.0, over.fraction);
+    CHECK(!over.secondsRemaining);
+    const auto huge = UiModel::progress(1, 2, std::numeric_limits<double>::infinity(),
+                                       std::numeric_limits<double>::max());
+    CHECK(!huge.secondsRemaining);
+    CHECK(huge.describe().find("written") == std::string::npos);
 }
 
 MONOSECT_TEST(the_resource_policy_is_described_including_its_reason) {
