@@ -49,7 +49,11 @@ function New-ReleaseStage([string]$Stage, [string]$AppDirectory, [switch]$Instal
         }
     } else {
         $firstRun = 'FFmpeg and ffprobe are downloaded from the pinned upstream build on first launch. Internet access is required.'
-        if (!$Installed) { $firstRun += ' The portable folder must be writable.' }
+        if ($Installed) {
+            $firstRun += ' For a portable copy, extract the entire MonoSect folder to a writable location. Run MonoSect.exe in that folder and keep your media outside it.'
+        } else {
+            $firstRun += ' The portable folder must be writable.'
+        }
         $firstRun | Set-Content -LiteralPath (Join-Path $Stage 'FIRST-RUN.txt') -Encoding utf8
     }
     Invoke-PackageSmokeTest -Stage $Stage -BundleMediaTools:$bundle
@@ -63,16 +67,19 @@ if ($IncludeInstaller) {
             throw "Missing $name in $installedDirectory. Build the installed target before packaging."
         }
     }
-}
-$portableStage = Join-Path $output "Monosect-$version"
-$zipName = "Monosect-$version-portable.zip"
-New-ReleaseStage -Stage $portableStage -AppDirectory $BuildDirectory
-Compress-Archive -Path (Join-Path $portableStage '*') -DestinationPath (Join-Path $output $zipName) -Force
-$assets = @($zipName)
-if ($IncludeInstaller) {
+    # Both public editions use the same update-capable payload, without bundled media tools.
     $installedStage = Join-Path $output "Monosect-$version-installed"
     New-ReleaseStage -Stage $installedStage -AppDirectory $installedDirectory -Installed
-    $assets += & "$PSScriptRoot/package-installer.ps1" -StagePath $installedStage -Destination $output -VpkArchive $VpkArchive
+    $assets = & "$PSScriptRoot/package-installer.ps1" -StagePath $installedStage -Destination $output -VpkArchive $VpkArchive
+    & "$PSScriptRoot/test-portable.ps1" -BuildDirectory $BuildDirectory -ToolsDirectory $ToolsDirectory `
+        -ReleaseDirectory $output -UseSoftwareOpenGl:$UseSoftwareOpenGl
+} else {
+    # Local builds can still ship the plain executable with optional offline tools.
+    $portableStage = Join-Path $output "Monosect-$version"
+    $zipName = "Monosect-$version-portable.zip"
+    New-ReleaseStage -Stage $portableStage -AppDirectory $BuildDirectory
+    Compress-Archive -Path (Join-Path $portableStage '*') -DestinationPath (Join-Path $output $zipName) -Force
+    $assets = @($zipName)
 }
 $checksums = foreach ($name in $assets) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $output $name) -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -57,8 +57,10 @@ jobs:
           path: e2e-work/e2e.log
           if-no-files-found: ignore
 
-      - name: Package both editions and verify a clean installation
+      - name: Package both editions and verify the extracted portable ZIP
         shell: pwsh
-        run: |
-          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
-          ./tools/test-installer.ps1 -ToolsDirectory ffmpeg -UseSoftwareOpenGl
+        run: ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
+
+      - name: Verify Setup, installed payload and offline GUI
+        shell: pwsh
+        run: ./tools/test-installer.ps1 -ToolsDirectory ffmpeg -UseSoftwareOpenGl

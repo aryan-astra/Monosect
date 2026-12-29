@@ -35,7 +35,8 @@ $channel = 'win-x64'
 $setupName = "$id-$channel-Setup.exe"
 $packageName = "$id-$version-$channel-full.nupkg"
 $feedName = "releases.$channel.json"
-$assets = @($setupName, $packageName, $feedName)
+$portableName = "Monosect-$version-portable.zip"
+$assets = @($portableName, $setupName, $packageName, $feedName)
 $output = [IO.Path]::GetFullPath($Destination, $PWD.Path)
 foreach ($name in $assets) {
     if (Test-Path -LiteralPath (Join-Path $output $name)) { throw "Release asset already exists: $name" }
@@ -60,7 +61,7 @@ try {
     & dotnet exec --roll-forward Major $cli --skip-updates --legacyConsole pack `
         --packId $id --packTitle MonoSect --packAuthors 'MonoSect contributors' --mainExe Monosect.exe `
         --packVersion $version --packDir $stage --outputDir $packages --channel $channel --runtime $channel `
-        --icon (Join-Path $repo 'resources/Monosect.ico') --skipVeloAppCheck --noPortable --delta none | Out-Host
+        --icon (Join-Path $repo 'resources/Monosect.ico') --skipVeloAppCheck --delta none | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
 
     $feed = Get-Content -LiteralPath (Join-Path $packages $feedName) -Raw | ConvertFrom-Json
@@ -81,7 +82,7 @@ try {
             $metadata.channel -cne $channel -or $metadata.rid -cne $channel -or $metadata.machineArchitecture -cne 'x64') {
             throw "Unexpected package identity, version or runtime in $packageName."
         }
-        foreach ($name in $required + @('Squirrel.exe', 'sq.version')) {
+        foreach ($name in $required + @('Squirrel.exe', 'MonoSect_ExecutionStub.exe', 'sq.version')) {
             if (!$zip.GetEntry("lib/app/$name").Length) { throw "Missing $name in $packageName." }
         }
         foreach ($name in $binaries) {
@@ -98,6 +99,13 @@ try {
     try {
         if ($pe.PEHeaders.CoffHeader.Machine.ToString() -ne 'Amd64') { throw 'Expected an x64 installer.' }
     } finally { $pe.Dispose() }
+
+    # Give the updater its own root even when users extract directly into a shared folder.
+    # ZipFile preserves Velopack's empty .portable marker and the native launcher.
+    $portable = Join-Path $work 'MonoSect'
+    [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $packages "$id-$channel-Portable.zip"), $portable)
+    [IO.Compression.ZipFile]::CreateFromDirectory($portable, (Join-Path $packages $portableName),
+        [IO.Compression.CompressionLevel]::Optimal, $true)
 
     [IO.Directory]::CreateDirectory($output) | Out-Null
     foreach ($name in $assets) {

@@ -78,20 +78,9 @@ jobs:
           path: e2e-work/e2e.log
           if-no-files-found: ignore
 
-      - name: Package and smoke-test both Windows editions
+      - name: Package both editions and verify the extracted portable ZIP
         shell: pwsh
-        run: |
-          ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
-          $version = (Get-Content version.txt -Raw).Trim()
-          $zip = [IO.Compression.ZipFile]::OpenRead("release/Monosect-$version-portable.zip")
-          try {
-            $binaries = @($zip.Entries.FullName -match '\.(dll|exe)$')
-            if ($binaries.Count -ne 1 -or $binaries[0] -ne 'Monosect.exe') {
-              throw "Unexpected portable package binaries: $binaries"
-            }
-          } finally {
-            $zip.Dispose()
-          }
+        run: ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller -UseSoftwareOpenGl
 
       - name: Verify Setup, installed payload and offline GUI
         shell: pwsh
@@ -151,11 +140,11 @@ jobs:
           body: |
             ## MonoSect ${{ github.ref_name }} for Windows x64
 
-            **Setup** installs MonoSect for your Windows account. It checks for stable releases on startup and applies verified updates when you close the app. Manage updates under Help > About MonoSect.
+            **Setup** installs MonoSect for your Windows account.
 
-            **Portable ZIP** keeps updates manual. Extract it to a writable folder and run `Monosect.exe`. If you already use a portable copy, keep your output folder when switching to Setup.
+            **Portable ZIP** runs without installation. Extract the entire `MonoSect` folder to a fresh, writable location and run `MonoSect\MonoSect.exe`. Keep media outside that folder. If your old portable copy uses manual updates, switch to this ZIP once and keep your old output folder.
 
-            Both editions download and verify FFmpeg on first use. Media processing stays on your computer.
+            Both editions check for stable releases on startup and apply verified updates when you close the app. Manage updates under **Help > About MonoSect**. They download and verify FFmpeg on first use. Media processing stays on your computer.
 
             This release improves size-limit retries, multi-track verification, merge timing, setup recovery and the accuracy of previews and results.
 
