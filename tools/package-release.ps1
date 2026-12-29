@@ -42,6 +42,10 @@ function New-ReleaseStage([string]$Stage, [string]$AppDirectory, [switch]$Instal
         Copy-Item -LiteralPath (Join-Path $repo "docs/$document") -Destination $docs.FullName
     }
     Copy-Item -LiteralPath (Join-Path $repo 'docs/audits') -Destination $docs.FullName -Recurse
+    $screenshots = New-Item -ItemType Directory -Path (Join-Path $docs.FullName 'screenshots')
+    foreach ($image in 'split.png', 'technical.png', 'results.png', 'merge.png') {
+        Copy-Item -LiteralPath (Join-Path $repo "docs/screenshots/$image") -Destination $screenshots.FullName
+    }
     $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Encoding utf8
 
     $bundle = !$Installed -and !$OmitMediaTools

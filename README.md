@@ -1,101 +1,121 @@
 <div align="center">
 
-<img src="Monosect-full-logo.png" alt="Monosect Logo" width="620" />
+<img src="Monosect-icon-square.png" alt="" width="84" />
 
 # MonoSect
 
-**Split media under a size or time limit, or join compatible files on Windows.**
+**Split video and audio by size or duration. Join compatible clips in playback order.**
 
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)
-![Language](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=c%2B%2B&logoColor=white)
-![Build](https://img.shields.io/badge/Build-CMake%20%2B%20MinGW--w64-064F8C?style=flat-square&logo=cmake&logoColor=white)
-![Media](https://img.shields.io/badge/Media-FFmpeg%20(pinned)-007808?style=flat-square&logo=ffmpeg&logoColor=white)
+[![Windows CI](https://github.com/aryan-astra/Monosect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aryan-astra/Monosect/actions/workflows/ci.yml)
+[![Version 3.1.1](https://img.shields.io/badge/Windows_x64-v3.1.1-2860AC)](https://github.com/aryan-astra/Monosect/releases/tag/v3.1.1)
+[![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-545962)](LICENSE)
+
+**[Download Setup](https://github.com/aryan-astra/Monosect/releases/download/v3.1.1/MonoSect.Desktop-win-x64-Setup.exe)** &nbsp; · &nbsp;
+**[Download portable ZIP](https://github.com/aryan-astra/Monosect/releases/download/v3.1.1/Monosect-3.1.1-portable.zip)** &nbsp; · &nbsp;
+[Checksums](https://github.com/aryan-astra/Monosect/releases/download/v3.1.1/SHA256SUMS.txt)
 
 </div>
 
----
+![MonoSect previews six eight-second cuts from a 48-second MP4, with a timeline and estimated sizes.](docs/screenshots/split.png)
 
-## MonoSect 3.1.0 for Windows x64
+## Get started on Windows
 
-When published, the Windows downloads are on the [Releases page](https://github.com/aryan-astra/Monosect/releases).
+**Setup** installs MonoSect for your Windows account. For the **portable ZIP**,
+extract the entire `MonoSect` folder to a writable location and launch
+`MonoSect\MonoSect.exe`. Keep the launcher, `current`, `Update.exe` and
+`.portable` together. Both editions support Windows 10 and 11 on x64.
 
-| Download | How to use it | Updates |
-| --- | --- | --- |
-| `MonoSect.Desktop-win-x64-Setup.exe` | Install for your Windows account | Automatic by default |
-| `Monosect-3.1.0-portable.zip` | Extract the whole folder to a writable location and run `MonoSect\MonoSect.exe` | Automatic by default |
+On first launch, MonoSect checks for FFmpeg and FFprobe. It downloads missing
+tools, verifies the archive and both executables against the pinned SHA-256
+hashes, and stores them in `%LOCALAPPDATA%\MonoSect\tools`. Once those tools
+are ready, you can work offline. Media and job history stay on your PC.
 
-If your older portable edition updates manually, switch to the new ZIP or
-Setup once. Keep any output files from your old folder. Both editions default
-to `Videos\MonoSect` and share the tools in `%LOCALAPPDATA%\MonoSect\tools`.
-Job history stays in `%LOCALAPPDATA%\MonoSect`. Keep your media outside the
-installation and extracted folders so an update can safely replace the app.
+> **If setup stalls or fails**, check the connection and select **Retry**.
+> If you already have the [pinned FFmpeg 9.0.2 build](https://github.com/aryan-astra/Monosect/blob/main/resources/ffmpeg-pin.json),
+> choose **Locate ffmpeg.exe...** and select it in a folder that also contains
+> the matching `ffprobe.exe`. MonoSect checks both files before using them.
 
-Both editions built from this revision check for the pinned FFmpeg and FFprobe
-on startup. If a tool is missing or damaged, MonoSect uses the Windows curl client
-to fetch the archive over HTTPS, with WinHTTP for systems without curl. It checks
-the archive and each replacement against the built-in SHA-256 values. If setup
-fails, use **Retry** or locate the matching pair on disk. After setup, you can
-split and merge offline. Files and job history stay on your computer.
+## Split a file
 
-## Split or merge a file
+1. Drop a file onto **Split** or press **Ctrl+O**. Choose a maximum size,
+   a maximum duration, or both. Check the destination before starting.
+2. Press **Ctrl+Enter** to preview without writing any files. Select a part
+   on the timeline to see where the cut lands. **Technical** shows the
+   stream details, cut decisions and log.
+3. Press **F5** to split. MonoSect checks each temporary part before saving
+   it. The results table shows actual sizes, durations and warnings.
 
-1. **Split** by dropping a file or pressing Ctrl+O. Set the limits and check
-   the destination. Ctrl+Enter previews the cuts. F5 starts the job.
-2. **Merge** by adding compatible files in playback order. Select a row and
-   use **Up** or **Down** to adjust it. Check the suggested name and folder,
-   choose **Check compatibility**, then **Merge files**. After a verified
-   split, **Merge these parts** fills an empty queue in the original order.
-3. **Check the results** for warnings. Audio packets can extend past a cut.
-   A duration difference alone cannot establish a gap or duplicated content.
-   Esc cancels an active task. Closing the window asks before canceling.
+The default **Keyframe-aligned copy** keeps the original quality. A cut
+can move earlier to reach a keyframe. **Smart Cut** can re-encode near a
+boundary for a closer cut. **Full re-encode** processes the entire file
+and can change its quality. A 2 GiB limit is 2,147,483,648 bytes. An
+oversized or overlong result triggers a retry or a failure.
 
-**Technical** shows stream details, cut decisions and the log. Select a
-segment in the timeline to see the requested and actual cut times. For example, a 3-second limit
-with keyframes every 2 seconds can give you a cut 1 second early. The results
-table shows measured sizes and opens the folder used for that job.
+<details>
+<summary>Inspect a cut and compare the finished parts</summary>
 
-Controls and panels use short transitions that follow the Windows animation
-setting. Progress counts update immediately. The log draws only visible
-entries, and **Copy** includes the full retained log. For long split jobs,
-the planner sorts potential cut positions once per planning pass.
+![Technical view with a timeline selection, stream information and cut details.](docs/screenshots/technical.png)
 
-## Updates
+![Verified split results with six files and the option to merge them in order.](docs/screenshots/results.png)
 
-Setup and the 3.1 portable ZIP check the [latest published stable release](https://github.com/aryan-astra/Monosect/releases/latest)
-at startup and every six hours. Velopack sends the package ID, current version
-and a random installation ID to GitHub. The footer reports download progress
-and when a verified update is ready. Click the status or open **… → About and
-updates** to check manually, opt out, or choose **Close and install**.
-A manual check also downloads a newer version. The update applies when the
-last copy closes. Start MonoSect again when you are ready.
+</details>
 
-Publish the full Windows package and `releases.win-x64.json` together in
-the stable release marked **Latest**. A draft, prerelease or push to a
-branch leaves installed clients unchanged. See [Windows release notes and
-validation](docs/Windows-3.1.md) for the update contract and test procedure.
+## Join compatible clips
 
-## Limits and verification
+Choose **Merge**, add files and use **Up** or **Down** to put them in
+playback order. After a verified split, **Merge these parts** loads the
+parts into an empty queue in order. Confirm the filename and destination,
+then choose **Check compatibility** and **Merge files**.
 
-A 2 GiB limit means exactly 2,147,483,648 bytes. Set a duration as well to
-enforce both limits. MonoSect checks each temporary file before publishing.
-If it is too large or too long, the job retries or fails.
+![Merge queue with six MP4 parts in order and a completed compatibility check.](docs/screenshots/merge.png)
 
-The default copies streams and cuts at available keyframes. Smart cut can
-re-encode around boundaries. Full re-encode processes the whole stream.
-For an additional check, enable **Full decode check** before starting a split.
-MonoSect then decodes every video and audio track. On a merge the same
-option additionally compares the decoded video frames with the inputs in order.
+MonoSect checks the streams, timing and packet sequence. **Full decode check**
+also decodes the audio and video. On a merge, it compares decoded video
+frames with the inputs in order. Audio packets can cross a cut, so a duration
+difference alone cannot tell you whether content went missing. Review any
+warnings and check playback at the joins before deleting originals.
 
-**Pause** waits for the current part. **… → View** opens history, logs, or
-resources. Watching a folder queues files for you to select and process.
+**F1** opens Help. **Esc** cancels a job and keeps completed parts.
+**Pause** takes effect after the current part. Open **… → View** to
+inspect history, logs and resource use.
+
+## Updates and storage
+
+Both downloads check the [latest stable GitHub release](https://github.com/aryan-astra/Monosect/releases/latest)
+at launch and every six hours by default. The footer shows progress and
+tells you when an update is ready. Finish your work, close the last window
+and reopen MonoSect after the update finishes.
+
+- Open **… → About and updates** to check manually, disable automatic downloads
+  or choose **Close and install**. A manual check also downloads an available
+  update. GitHub receives the app ID, version and a random installation ID.
+- Upgrading from a portable version with manual updates? Switch to Setup or
+  the new ZIP once. Keep your media outside the application folder so updates
+  can safely replace it.
+- The default output folder is `Videos\MonoSect`. History and shared tools
+  live under `%LOCALAPPDATA%\MonoSect`. The updater uses the release's
+  `.nupkg` and `releases.win-x64.json` automatically.
+
+## What's new in 3.1.1
+
+- First-run setup verifies the downloaded archive and both tools. Recovery
+  controls let you retry or select an existing pair.
+- The split timeline, ordered merge queue and technical view show cut
+  decisions, verification results and update progress without leaving the app.
+- MP4 joins preserve H.264 packets across interior keyframes when decoder
+  settings match. Packet indexing and planning use less work on large inputs.
+- The portable ZIP now uses the same in-app updater as Setup.
+
+See the [Windows 3.1 notes](docs/Windows-3.1.md) for measured performance,
+test inputs and known limits.
 
 ## Build and test
 
-Use CMake 3.24 or later, Ninja, MinGW-w64 g++ with C++23 support and a
-Windows 10 or 11 SDK. The installer build also uses the pinned Velopack
-1.2.161 native SDK. Without `-DMONOSECT_BUILD_INSTALLER=ON`, the GUI
-is a plain development build with manual updates.
-The core, CLI and unit tests also build on Linux and macOS.
+Use CMake 3.24+, Ninja, MinGW-w64 with C++23 support, the Windows SDK and
+Python 3. Put FFmpeg and FFprobe on PATH before configuring to register the
+[media tests](https://github.com/aryan-astra/Monosect/tree/main/tests/harness).
+The Windows GUI targets x86-64-v2. The core, CLI and unit tests also build
+on Linux and macOS.
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMONOSECT_STRICT_WARNINGS=ON -DMONOSECT_BUILD_INSTALLER=ON
@@ -103,18 +123,17 @@ cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 ```
 
-Use `ctest --test-dir build -N` to inspect the registered tests. Python is
-required for the harness checks. Have FFmpeg and FFprobe on PATH at configure
-time for the [real media suite](tests/harness/end_to_end.py), which
-[checks outputs independently](tests/harness/check_parts.py). The installed
-build adds offline update tests for damaged packages, version checks, changed
-files and concurrent windows.
+Use `ctest --test-dir build -N` to list configured tests. The installer option
+adds the pinned Velopack 1.2.161 SDK and updater tests. The plain development
+GUI uses manual updates. To test a real download from an empty directory, run
+`./tools/test-first-run.ps1 -BuildDirectory build -Destination build/first-run`
+with a fresh destination and an internet connection.
 
-### Local standalone EXE
+<details>
+<summary>Build a standalone EXE for offline first launch</summary>
 
-To build a single EXE that works on first launch without a connection, point
-CMake at a folder with both pinned tools. A working installation already has
-them in the folder below. Alternatively, use the output of `prepare-ffmpeg.ps1`.
+Configure with a folder containing the two pinned tools. The example uses
+the verified files from an existing installation.
 
 ```powershell
 cmake -S . -B build -G Ninja "-DMONOSECT_OFFLINE_TOOLS=$env:LOCALAPPDATA/MonoSect/tools"
@@ -122,44 +141,42 @@ cmake --build build --target MonosectOffline -j 4
 ctest --test-dir build -R monosect-offline-startup --output-on-failure
 ```
 
-Run `build\offline\Monosect.exe`. This target embeds the artwork and both
-tools. It restores missing or damaged tools in `%LOCALAPPDATA%\MonoSect\tools`
-and uses the installed edition's output location. Updates are manual. This
-local target is excluded from public release packages.
+Run `build\offline\Monosect.exe`. This local build embeds both tools and the
+artwork, repairs missing or damaged tools and uses manual updates. Public
+packages omit the media binaries.
 
-To test the plain GUI’s first launch and the real download, use
-`./tools/test-first-run.ps1 -BuildDirectory build -Destination build/first-run`
-with a new destination and an internet connection. It runs the hidden GUI
-without preloading any tools, then checks both installed files.
+</details>
 
-## Package a release
+<details>
+<summary>Package and publish Windows releases</summary>
 
-With PowerShell 7.4 or later and the .NET 8 runtime, choose an unused
-destination for the package stages. These commands match the public content.
+Use PowerShell 7.4+, the .NET 8 runtime and a fresh output directory.
 
 ```powershell
 ./tools/prepare-ffmpeg.ps1 -Destination ffmpeg
 ./tools/package-release.ps1 -BuildDirectory build -ToolsDirectory ffmpeg -Destination release -OmitMediaTools -IncludeInstaller
 ```
 
-For offline packaging, supply the verified native SDK ZIP to CMake with
-`-DMONOSECT_VELOPACK_ARCHIVE=<path>` and the matching `vpk.1.2.161.nupkg`
-to the script with `-VpkArchive <path>`. The pins in
-[ffmpeg-pin.json](resources/ffmpeg-pin.json) must match the CMake cache.
+For offline packaging, pass the verified Velopack native SDK ZIP to CMake
+with `-DMONOSECT_VELOPACK_ARCHIVE=<path>` and the matching NuGet package
+to the script with `-VpkArchive <path>`. See the
+[upgrade test](docs/Windows-3.1.md#testing-an-upgrade) and
+[release checklist](docs/PRODUCTION_READINESS.md).
 
-The script checks both GUIs with a system-only PATH and generates SHA-256
-checksums. To verify Setup, compare `(Get-FileHash .\MonoSect.Desktop-win-x64-Setup.exe).Hash`
-with its entry in `SHA256SUMS.txt`. GitHub Actions also runs a silent install
-on a disposable Windows runner. A signed version tag matching `version.txt`
-triggers the draft release. Review [release checks](docs/PRODUCTION_READINESS.md)
-before publishing. Use the [local upgrade test](docs/Windows-3.1.md#testing-an-upgrade)
-to validate the same feed and binary against an isolated 3.0.0 fixture.
+A push to `main` runs Windows CI. Push a signed tag matching `v` plus the
+version in `version.txt` to start the
+[release workflow](https://github.com/aryan-astra/Monosect/actions/workflows/release.yml).
+After the build, first-run, media, portable and installer checks pass,
+GitHub publishes the stable release as **Latest** automatically.
 
-Hardware probes report available encoders. Jobs use stream copy or software
-encoding. Some codecs and container combinations cannot be joined losslessly.
+Compare `(Get-FileHash .\MonoSect.Desktop-win-x64-Setup.exe).Hash` with
+the matching line in `SHA256SUMS.txt`. Git signatures cover source history.
+SHA-256 hashes check download integrity. Windows code signing is separate.
 
-## Licence and credits
+</details>
 
-MonoSect's own source is **GPL-3.0-only** (SPDX). See [LICENSE](LICENSE) and
-[third-party notices](THIRD_PARTY_NOTICES.md). Redistributors must review the
-Corresponding Source requirements for the bundled FFmpeg and runtime libraries.
+## License
+
+MonoSect is licensed under [GPL-3.0-only](LICENSE). See the
+[third-party notices](THIRD_PARTY_NOTICES.md) for dependencies and the
+corresponding source requirements for redistribution.
