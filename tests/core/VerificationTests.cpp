@@ -124,6 +124,16 @@ MONOSECT_TEST(the_sequence_check_reports_a_total_duration_mismatch) {
     VerificationPolicy policy;
     CHECK(evaluateSequence(plan, measurements, policy).passed);
 
+    const auto last = measurements.back().duration;
+    measurements.back().duration = addRational(last, Rational{1, 2}).value();
+    const auto extra = evaluateSequence(plan, measurements, policy);
+    CHECK(extra.passed);
+    CHECK(extra.renderFindings().find("longer than") != std::string::npos);
+    CHECK(extra.renderFindings().find("is repeated") == std::string::npos);
+    measurements.back().durationKnown = false;
+    CHECK(!evaluateSequence(plan, measurements, policy).passed);
+    measurements.back().durationKnown = true;
+
     // One part is far too short: the sum no longer matches the source, and the
     // difference is reported rather than hidden.
     measurements.back().duration = Rational{1, 10};

@@ -230,11 +230,19 @@ VerificationResult evaluateSequence(const SplitPlan& plan, const std::vector<Seg
 
     Rational total{0, 1};
     for (const auto& measurement : measurements) {
-        if (measurement.durationKnown) {
-            if (auto sum = addRational(total, measurement.duration); sum.has_value()) {
-                total = sum.value();
-            }
+        if (!measurement.durationKnown || !measurement.duration.isValid() || !measurement.duration.isPositive()) {
+            result.add(FindingSeverity::Error, "part_duration_unknown",
+                       "A part has no measurable duration. The total could not be checked.");
+            result.summary = "the sequence duration is unverified";
+            return result;
         }
+        const auto sum = addRational(total, measurement.duration);
+        if (!sum) {
+            result.add(FindingSeverity::Error, "duration_overflow", "The combined duration could not be measured safely.");
+            result.summary = "the sequence duration is unverified";
+            return result;
+        }
+        total = sum.value();
     }
     // The expectation is the span of media the plan set out to cover - the first
     // segment's start to the last segment's end - and not the container's own
@@ -261,23 +269,26 @@ VerificationResult evaluateSequence(const SplitPlan& plan, const std::vector<Seg
     }
 
     if (coverageKnown) {
-        const Rational difference = subtractRational(total, expectedCoverage).value_or(Rational{0, 1});
+        const auto delta = subtractRational(total, expectedCoverage);
+        if (!delta) {
+            result.add(FindingSeverity::Error, "duration_overflow", "The duration difference could not be measured safely.");
+            result.summary = "the sequence duration is unverified";
+            return result;
+        }
+        const auto difference = delta.value();
         const bool tooShort = compareRational(difference, Rational{-policy.coverageTolerance.numerator,
                                                                     policy.coverageTolerance.denominator}) < 0;
         const bool tooLong = compareRational(difference, policy.coverageTolerance) > 0;
         if (tooShort) {
             result.add(FindingSeverity::Error, "total_shorter_than_source",
-                       "The parts add up to " + formatDuration(total) + " but the source covers " +
-                           formatDuration(expectedCoverage) + "; about " +
-                           formatDuration(Rational{-difference.numerator, difference.denominator}) +
-                           " of the source is missing.",
-                       "the job is not reported as a success; re-run it or split the missing range again");
+                       "The parts total " + formatDuration(total) + ", shorter than the planned " +
+                           formatDuration(expectedCoverage) + ".",
+                       "Check the first and last frames before using these files.");
         } else if (tooLong) {
             result.add(FindingSeverity::Warning, "total_longer_than_source",
-                       "The parts add up to " + formatDuration(total) + " but the source covers " +
-                           formatDuration(expectedCoverage) + "; " + formatDuration(difference) +
-                           " is repeated at the boundaries.",
-                       "this comes from keyframe alignment and is reported, not hidden");
+                       "The parts total " + formatDuration(total) + ", which is " + formatDuration(difference) +
+                           " longer than the planned " + formatDuration(expectedCoverage) + ".",
+                       "Audio packets can extend past a cut. Duration alone cannot establish whether content repeats.");
         } else {
             result.add(FindingSeverity::Info, "total_matches_source",
                        "the parts add up to " + formatDuration(total) + ", which covers the source",
