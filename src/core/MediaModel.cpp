@@ -80,7 +80,7 @@ std::string StreamModel::describe() const {
         text.append(std::to_string(*sampleRate));
         text.append(" Hz, ");
         text.append(numberOrDash(channels));
-        text.append(" channel(s)");
+        text.append(channels == 1 ? " channel" : " channels");
     }
     if (!language.empty() && language != "und") {
         text.append(", language ");
@@ -226,11 +226,11 @@ std::string ContainerModel::describe() const {
     text.push_back(' ');
     text.push_back('(');
     text.append(std::to_string(streams.size()));
-    text.append(" stream(s)");
+    text.append(streams.size() == 1 ? " stream" : " streams");
     if (!chapters.empty()) {
         text.append(", ");
         text.append(std::to_string(chapters.size()));
-        text.append(" chapter(s)");
+        text.append(chapters.size() == 1 ? " chapter" : " chapters");
     }
     text.push_back(')');
     return text;

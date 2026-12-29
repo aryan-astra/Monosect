@@ -56,15 +56,14 @@ const std::vector<HelpTopic>& topicList() {
             "What is preserved",
             "Four modes, each with a different promise about the encoded media. The mode is chosen explicitly and is "
             "never changed silently.",
-            "Stream copy and keyframe-aligned copy never re-encode: every packet of the source that falls inside a "
-            "part is copied bit for bit.\n"
-            "Smart cut copies the body of each part and re-encodes only the short region at a boundary where a "
-            "keyframe is missing. The re-encoded region is reported per part, so \"what was re-encoded\" is never a "
-            "mystery.\n"
-            "Full re-encode decodes and encodes everything; it is the only mode that can guarantee a byte budget on "
-            "material whose codec does not allow small enough keyframe steps, and it says so before starting.",
-            "A 10 s H.264 file cut at 0:03 with keyframes every 2 s: keyframe-aligned mode produces a part ending at "
-            "0:02 (copied bit for bit), smart cut produces one ending at 0:03.000 with 1 s re-encoded.",
+            "Stream copy and keyframe-aligned copy keep the selected streams in their original encoding. "
+            "The container, packet headers or timestamps can change.\n"
+            "Smart cut can encode the region around a cut when a keyframe is missing. The plan lists the "
+            "method used for each part.\n"
+            "Full re-encode processes all selected audio and video. It takes longer and can change quality. "
+            "If a part cannot meet the limits, the job stops.",
+            "A clip with keyframes every 2 seconds can be split at 2 seconds under a 3-second limit. "
+            "Smart cut can place the boundary closer to the requested time.",
             {"stream-copy", "keyframe-aligned", "smart-cut", "full-reencode"},
         },
         {

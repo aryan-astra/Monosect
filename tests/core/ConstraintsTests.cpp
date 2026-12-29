@@ -60,7 +60,8 @@ MONOSECT_TEST(every_preservation_mode_states_what_it_guarantees) {
     // The words the product is allowed to use must be true for the mode: a copy
     // mode never claims to re-encode, and the mode that does re-encode says so.
     const std::string copy = preservationModeGuarantee(PreservationMode::StreamCopy);
-    CHECK(copy.find("bit for bit") != std::string::npos);
+    CHECK(copy.find("without encoding") != std::string::npos);
+    CHECK(copy.find("keyframes") != std::string::npos);
     CHECK(copy.find("re-encode") == std::string::npos);
     CHECK(std::string(preservationModeGuarantee(PreservationMode::KeyframeAligned)).find("re-encode") ==
           std::string::npos);

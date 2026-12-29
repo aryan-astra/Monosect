@@ -195,16 +195,13 @@ const char* preservationModeName(PreservationMode mode) noexcept {
 const char* preservationModeGuarantee(PreservationMode mode) noexcept {
     switch (mode) {
         case PreservationMode::StreamCopy:
-            return "Every packet is copied bit for bit; parts begin at an existing keyframe of the source.";
+            return "Copies the selected streams without encoding. Video cuts require existing keyframes.";
         case PreservationMode::KeyframeAligned:
-            return "Every packet is copied bit for bit; part boundaries are the keyframes closest to the "
-                   "requested positions.";
+            return "Copies the selected streams. Video cuts can move to an earlier keyframe to meet your limits.";
         case PreservationMode::SmartCut:
-            return "The body of each part is copied bit for bit; only the region at a boundary is re-encoded so "
-                   "the boundary can be placed exactly where you asked.";
+            return "Video near a cut can be re-encoded for finer timing. Review the plan for each part.";
         case PreservationMode::FullReEncode:
-            return "Nothing is copied; every frame is re-encoded. Use this only when the container or codec must "
-                   "change.";
+            return "The selected audio and video are re-encoded. This takes more time and can change quality.";
     }
     return "";
 }

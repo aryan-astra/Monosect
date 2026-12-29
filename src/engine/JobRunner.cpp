@@ -288,7 +288,7 @@ Result<SplitPlan> JobRunner::preparePlan(const JobRequest& request, const JobEve
         plan.value().warnings.push_back(warning);
     }
     if (planner.stats().candidateEvaluations > 0) {
-        log("planned " + std::to_string(plan.value().partCount()) + " part(s) from the packet index (" +
+        log("planned " + std::to_string(plan.value().partCount()) + (plan.value().partCount() == 1 ? " part" : " parts") + " from the packet index (" +
             std::to_string(planner.stats().candidateEvaluations) + " candidate positions evaluated)");
     }
     if (events.onPlanReady) {
@@ -1431,7 +1431,8 @@ Result<JobOutcome> JobRunner::runInternal(const JobRequest& request, const JobEv
     committer.cleanUp();
     outcome.succeeded = true;
 
-    std::string message = std::to_string(outcome.parts.size()) + " part(s) written and verified";
+    std::string message = std::to_string(outcome.parts.size()) +
+                          (outcome.parts.size() == 1 ? " part" : " parts") + " written and verified";
     if (plan.constraint.hasSizeLimit()) {
         message += ". Largest part " + formatBytesShort(outcome.largestPublishedBytes()) + " against a limit of " +
                    formatBytesShort(plan.constraint.size->maxBytes);

@@ -84,7 +84,7 @@ std::string sourceHeadline(const QueueItem& item) {
     if (item.duration.isPositive()) {
         text.append(", ").append(formatDuration(item.duration));
     }
-    text.append(", ").append(std::to_string(item.streamCount)).append(" stream(s)");
+    text.append(", ").append(std::to_string(item.streamCount)).append(item.streamCount == 1 ? " stream" : " streams");
     if (!item.summary.empty()) {
         text.append(" - ").append(item.summary);
     }
