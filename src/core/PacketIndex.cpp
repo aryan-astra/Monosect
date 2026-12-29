@@ -4,7 +4,10 @@
 #include "core/MediaModel.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
+#include <numeric>
+#include <ranges>
 
 namespace monosect::core {
 namespace {
@@ -27,6 +30,10 @@ std::optional<Rational> ticksToSeconds(std::int64_t ticks, const Rational& timeb
     if (!timebase.isValid() || timebase.numerator == 0) {
         return std::nullopt;
     }
+    if (timebase.numerator == 1) {
+        // Most streams use 1/N. The Rational constructor already reduces it.
+        return Rational{ticks, timebase.denominator};
+    }
     const std::uint64_t divisor =
         static_cast<std::uint64_t>(std::max<std::int64_t>(1, gcd64(magnitudeOf(ticks), magnitudeOf(timebase.denominator))));
     const std::int64_t reducedTicks = ticks / static_cast<std::int64_t>(divisor);
@@ -40,8 +47,10 @@ std::optional<Rational> ticksToSeconds(std::int64_t ticks, const Rational& timeb
     return Rational{numerator, reducedDenominator};
 }
 
+} // namespace
+
 /// Reads the ffprobe `flags` field ("K_", "K_D", "_D", ...).
-std::uint8_t parseFlagsText(const std::string& text) {
+std::uint8_t PacketRecord::parseFlags(std::string_view text) noexcept {
     std::uint8_t flags = 0;
     for (const char c : text) {
         switch (c) {
@@ -54,11 +63,9 @@ std::uint8_t parseFlagsText(const std::string& text) {
     return flags;
 }
 
-} // namespace
-
 void StreamPacketTrack::add(PacketRecord record) {
     finalized_ = false;
-    if (!record.presentationSeconds.isValid() || record.presentationSeconds.denominator == 0) {
+    if (!record.presentationSeconds.isValid()) {
         ++untimedPackets_;
     }
     if (record.hasPts && record.hasDts && record.ptsTicks != record.dtsTicks) {
@@ -72,33 +79,69 @@ void StreamPacketTrack::finalize() {
     if (finalized_) {
         return;
     }
+    timedPacketCount_ = packets_.size() - untimedPackets_;
+    keyframeCount_ = 0;
     order_.clear();
-    order_.reserve(packets_.size());
+    if (untimedPackets_ != 0) {
+        order_.reserve(timedPacketCount_);
+    }
     bool sorted = true;
-    for (std::uint32_t i = 0; i < packets_.size(); ++i) {
+    const Rational* previous = nullptr;
+    for (std::size_t i = 0; i < packets_.size(); ++i) {
         const PacketRecord& packet = packets_[i];
-        if (packet.presentationSeconds.isValid() && packet.presentationSeconds.denominator != 0) {
-            if (sorted && !order_.empty() && packet.presentationSeconds < packets_[order_.back()].presentationSeconds) {
-                sorted = false;
-            }
-            order_.push_back(i);
+        if (!packet.presentationSeconds.isValid()) {
+            continue;
         }
+        if (untimedPackets_ != 0) {
+            order_.push_back(static_cast<std::uint32_t>(i));
+        }
+        if (sorted && previous && packet.presentationSeconds < *previous) {
+            sorted = false;
+        }
+        previous = &packet.presentationSeconds;
+        keyframeCount_ += packet.isKeyframe();
     }
     if (!sorted) {
+        if (order_.empty()) {
+            order_.resize(timedPacketCount_);
+            std::iota(order_.begin(), order_.end(), 0u);
+        }
         std::stable_sort(order_.begin(), order_.end(), [this](std::uint32_t a, std::uint32_t b) {
             return packets_[a].presentationSeconds < packets_[b].presentationSeconds;
         });
     }
 
-    cumulativeBytes_.assign(order_.size() + 1, 0);
-    for (std::size_t i = 0; i < order_.size(); ++i) {
-        cumulativeBytes_[i + 1] = cumulativeBytes_[i] + packets_[order_[i]].sizeBytes;
-    }
-
+    cumulativeBytes_.clear();
+    cumulativeBytes_.reserve(timedPacketCount_ + 1);
+    cumulativeBytes_.push_back(0);
     keyframesSorted_.clear();
-    for (std::uint32_t index : order_) {
-        if (packets_[index].isKeyframe()) {
-            keyframesSorted_.push_back(index);
+    if (keyframeCount_ != timedPacketCount_) {
+        keyframesSorted_.reserve(keyframeCount_);
+    }
+    distinctTimes_ = 0;
+    distinctKeyframeTimes_ = 0;
+    previous = nullptr;
+    bool keyframeAtTime = false;
+    for (std::size_t rank = 0; rank < timedPacketCount_; ++rank) {
+        const auto index = order_.empty() ? static_cast<std::uint32_t>(rank) : order_[rank];
+        const auto& packet = packets_[index];
+        cumulativeBytes_.push_back(cumulativeBytes_.back() + packet.sizeBytes);
+        // Rational normalizes both fields, so identical times have identical
+        // components. Count each boundary once without dropping tied packets.
+        const auto& time = packet.presentationSeconds;
+        if (!previous || time.numerator != previous->numerator || time.denominator != previous->denominator) {
+            ++distinctTimes_;
+            keyframeAtTime = false;
+        }
+        previous = &time;
+        if (packet.isKeyframe()) {
+            if (keyframeCount_ != timedPacketCount_) {
+                keyframesSorted_.push_back(index);
+            }
+            if (!keyframeAtTime) {
+                ++distinctKeyframeTimes_;
+                keyframeAtTime = true;
+            }
         }
     }
     finalized_ = true;
@@ -106,10 +149,10 @@ void StreamPacketTrack::finalize() {
 
 std::size_t StreamPacketTrack::lowerBoundByPresentationTime(const Rational& t) const {
     std::size_t low = 0;
-    std::size_t high = order_.size();
+    std::size_t high = timedPacketCount_;
     while (low < high) {
         const std::size_t middle = low + (high - low) / 2;
-        if (compareRational(packets_[order_[middle]].presentationSeconds, t) < 0) {
+        if (timedPacket(middle).presentationSeconds < t) {
             low = middle + 1;
         } else {
             high = middle;
@@ -142,24 +185,24 @@ std::int64_t StreamPacketTrack::packetsInRange(const Rational& t0, const Rationa
 }
 
 std::optional<Rational> StreamPacketTrack::firstPresentationTime() const {
-    if (order_.empty()) {
+    if (timedPacketCount_ == 0) {
         return std::nullopt;
     }
-    return packets_[order_.front()].presentationSeconds;
+    return timedPacket(0).presentationSeconds;
 }
 
 std::optional<Rational> StreamPacketTrack::lastPresentationTime() const {
-    if (order_.empty()) {
+    if (timedPacketCount_ == 0) {
         return std::nullopt;
     }
-    return packets_[order_.back()].presentationSeconds;
+    return timedPacket(timedPacketCount_ - 1).presentationSeconds;
 }
 
 std::optional<Rational> StreamPacketTrack::lastEndTime() const {
-    if (order_.empty()) {
+    if (timedPacketCount_ == 0) {
         return std::nullopt;
     }
-    const PacketRecord& last = packets_[order_.back()];
+    const PacketRecord& last = timedPacket(timedPacketCount_ - 1);
     if (last.endSeconds.isValid() && last.endSeconds.denominator != 0 &&
         compareRational(last.endSeconds, last.presentationSeconds) >= 0) {
         return last.endSeconds;
@@ -169,38 +212,40 @@ std::optional<Rational> StreamPacketTrack::lastEndTime() const {
 
 std::vector<Rational> StreamPacketTrack::keyframeTimes() const {
     std::vector<Rational> times;
-    times.reserve(keyframesSorted_.size());
-    for (const std::uint32_t index : keyframesSorted_) {
-        times.push_back(packets_[index].presentationSeconds);
+    times.reserve(keyframeCount_);
+    for (std::size_t i = 0; i < keyframeCount_; ++i) {
+        times.push_back(keyframe(i).presentationSeconds);
     }
     return times;
 }
 
 std::vector<std::int64_t> StreamPacketTrack::keyframeTicks() const {
     std::vector<std::int64_t> ticks;
-    ticks.reserve(keyframesSorted_.size());
-    for (const std::uint32_t index : keyframesSorted_) {
-        ticks.push_back(packets_[index].ptsTicks);
+    ticks.reserve(keyframeCount_);
+    for (std::size_t i = 0; i < keyframeCount_; ++i) {
+        ticks.push_back(keyframe(i).ptsTicks);
     }
     return ticks;
 }
 
 std::optional<Rational> StreamPacketTrack::keyframeAtOrBefore(const Rational& t) const {
-    const auto after = std::upper_bound(keyframesSorted_.begin(), keyframesSorted_.end(), t,
-        [this](const Rational& time, std::uint32_t index) { return time < packets_[index].presentationSeconds; });
-    if (after == keyframesSorted_.begin()) {
+    const auto ranks = std::views::iota(std::size_t{0}, keyframeCount_);
+    const auto after = std::ranges::upper_bound(ranks, t, std::less<>{},
+        [this](std::size_t rank) { return keyframe(rank).presentationSeconds; });
+    if (after == ranks.begin()) {
         return std::nullopt;
     }
-    return packets_[*(after - 1)].presentationSeconds;
+    return keyframe(*(after - 1)).presentationSeconds;
 }
 
 std::optional<Rational> StreamPacketTrack::keyframeAtOrAfter(const Rational& t) const {
-    const auto at = std::lower_bound(keyframesSorted_.begin(), keyframesSorted_.end(), t,
-        [this](std::uint32_t index, const Rational& time) { return packets_[index].presentationSeconds < time; });
-    if (at == keyframesSorted_.end()) {
+    const auto ranks = std::views::iota(std::size_t{0}, keyframeCount_);
+    const auto at = std::ranges::lower_bound(ranks, t, std::less<>{},
+        [this](std::size_t rank) { return keyframe(rank).presentationSeconds; });
+    if (at == ranks.end()) {
         return std::nullopt;
     }
-    return packets_[*at].presentationSeconds;
+    return keyframe(*at).presentationSeconds;
 }
 
 bool StreamPacketTrack::isKeyframeAt(const Rational& t) const {
@@ -317,35 +362,12 @@ PacketIndexBuilder::PacketIndexBuilder(const ContainerModel& model) : model_(mod
 Status PacketIndexBuilder::append(const JsonValue& element) {
     const JsonValue* streamIndexValue = element.find("stream_index");
     const auto streamIndex = streamIndexValue ? streamIndexValue->asInt64() : std::nullopt;
-    if (!streamIndex || *streamIndex < 0 || *streamIndex > std::numeric_limits<int>::max()) {
-        return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet without a valid stream index.");
-    }
-
-    // ffprobe normally lists streams in index order. Retain support for sparse
-    // and reordered stream descriptions without allocating by a supplied index.
-    std::size_t position = static_cast<std::size_t>(*streamIndex);
-    if (position >= model_.streams.size() || model_.streams[position].index != *streamIndex) {
-        position = 0;
-        while (position < model_.streams.size() && model_.streams[position].index != *streamIndex) {
-            ++position;
-        }
-        if (position == model_.streams.size()) {
-            return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet for an unknown stream.",
-                             "stream " + std::to_string(*streamIndex));
-        }
-    }
-    const StreamModel& stream = model_.streams[position];
-    auto& track = index_.writableTracks()[position];
-    const JsonValue* size = element.find("size");
-    const auto bytes = size ? size->asInt64() : std::nullopt;
-    if (!bytes || *bytes < 0 || *bytes > std::numeric_limits<std::int64_t>::max() - totalBytes_ ||
-        track.size() >= std::numeric_limits<std::uint32_t>::max()) {
-        return makeError(ErrorCode::ProbeFailed, "ffprobe returned an invalid packet size or too many packets.");
-    }
-    totalBytes_ += *bytes;
     PacketRecord record;
-    record.streamIndex = stream.index;
-    record.sizeBytes = *bytes;
+    if (streamIndex && *streamIndex >= 0 && *streamIndex <= std::numeric_limits<int>::max()) {
+        record.streamIndex = static_cast<int>(*streamIndex);
+    }
+    const JsonValue* size = element.find("size");
+    record.sizeBytes = size ? size->asInt64().value_or(-1) : -1;
     if (const JsonValue* pts = element.find("pts"); pts != nullptr) {
         if (auto value = pts->asInt64(); value.has_value()) {
             record.ptsTicks = *value;
@@ -371,9 +393,37 @@ Status PacketIndexBuilder::append(const JsonValue& element) {
     }
     if (const JsonValue* flags = element.find("flags"); flags != nullptr) {
         if (auto text = flags->asString(); text.has_value()) {
-            record.flags = parseFlagsText(*text);
+            record.flags = PacketRecord::parseFlags(*text);
         }
     }
+    return append(std::move(record));
+}
+
+Status PacketIndexBuilder::append(PacketRecord record) {
+    if (record.streamIndex < 0) {
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet without a valid stream index.");
+    }
+
+    // ffprobe normally lists streams in index order. Retain support for sparse
+    // and reordered stream descriptions without allocating by a supplied index.
+    std::size_t position = static_cast<std::size_t>(record.streamIndex);
+    if (position >= model_.streams.size() || model_.streams[position].index != record.streamIndex) {
+        position = 0;
+        while (position < model_.streams.size() && model_.streams[position].index != record.streamIndex) {
+            ++position;
+        }
+        if (position == model_.streams.size()) {
+            return makeError(ErrorCode::ProbeFailed, "ffprobe returned a packet for an unknown stream.",
+                             "stream " + std::to_string(record.streamIndex));
+        }
+    }
+    const StreamModel& stream = model_.streams[position];
+    auto& track = index_.writableTracks()[position];
+    if (record.sizeBytes < 0 || record.sizeBytes > std::numeric_limits<std::int64_t>::max() - totalBytes_ ||
+        track.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        return makeError(ErrorCode::ProbeFailed, "ffprobe returned an invalid packet size or too many packets.");
+    }
+    totalBytes_ += record.sizeBytes;
 
     if (stream.isVideo() && !index_.firstVideoPacketIsKeyframe_.has_value()) {
         index_.firstVideoPacketIsKeyframe_ = record.isKeyframe();

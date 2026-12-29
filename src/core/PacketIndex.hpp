@@ -10,7 +10,7 @@
 //  * It does not assume that `pts` is always present.  Packets without a usable
 //    timestamp are kept, counted and reported, never silently dropped.
 //  * It does not assume that packets arrive in presentation order.  They arrive
-//    in decode order, so every query sorts by presentation time first.
+//    in decode order, so finalize() establishes presentation order once.
 #pragma once
 
 #include "core/Rational.hpp"
@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace monosect::core {
@@ -56,6 +57,7 @@ struct PacketRecord {
     /// no duration is known.
     Rational endSeconds;
 
+    [[nodiscard]] static std::uint8_t parseFlags(std::string_view text) noexcept;
     [[nodiscard]] bool isKeyframe() const noexcept {
         return (flags & static_cast<std::uint8_t>(PacketFlag::Keyframe)) != 0;
     }
@@ -82,6 +84,18 @@ public:
     /// called after all packets were added.
     void finalize();
 
+    /// Stable presentation order, excluding untimed packets. After finalize(),
+    /// rank must be below timedPacketCount() or keyframeCount(), respectively.
+    [[nodiscard]] std::size_t timedPacketCount() const noexcept { return timedPacketCount_; }
+    [[nodiscard]] const PacketRecord& timedPacket(std::size_t rank) const noexcept {
+        return packets_[order_.empty() ? rank : order_[rank]];
+    }
+    [[nodiscard]] const PacketRecord& keyframe(std::size_t rank) const noexcept {
+        return keyframesSorted_.empty() ? timedPacket(rank) : packets_[keyframesSorted_[rank]];
+    }
+    [[nodiscard]] std::size_t distinctPresentationTimeCount() const noexcept { return distinctTimes_; }
+    [[nodiscard]] std::size_t distinctKeyframeTimeCount() const noexcept { return distinctKeyframeTimes_; }
+
     /// Payload bytes of packets whose presentation time is strictly before `t`.
     [[nodiscard]] std::int64_t bytesBefore(const Rational& t) const;
     /// Payload bytes of packets with `t0 <= pts < t1`.
@@ -100,7 +114,7 @@ public:
     [[nodiscard]] std::optional<Rational> keyframeAtOrBefore(const Rational& t) const;
     [[nodiscard]] std::optional<Rational> keyframeAtOrAfter(const Rational& t) const;
     [[nodiscard]] bool isKeyframeAt(const Rational& t) const;
-    [[nodiscard]] std::size_t keyframeCount() const noexcept { return keyframesSorted_.size(); }
+    [[nodiscard]] std::size_t keyframeCount() const noexcept { return keyframeCount_; }
 
     /// True when the stream has packets where dts differs from pts, which means
     /// a copy that starts mid-stream must start at a keyframe to be decodable.
@@ -114,10 +128,15 @@ private:
     int streamIndex_ = -1;
     Rational timebase_{1, 1};
     std::vector<PacketRecord> packets_;
-    // Indices into packets_, ordered by presentation time, with cumulative bytes.
+    // Omit identity mappings: ordered, fully timed streams use packets_ directly,
+    // and an all-keyframe stream (usually audio) shares its presentation order.
     std::vector<std::uint32_t> order_;
     std::vector<std::int64_t> cumulativeBytes_;
     std::vector<std::uint32_t> keyframesSorted_;
+    std::size_t timedPacketCount_ = 0;
+    std::size_t keyframeCount_ = 0;
+    std::size_t distinctTimes_ = 0;
+    std::size_t distinctKeyframeTimes_ = 0;
     std::int64_t totalPayloadBytes_ = 0;
     std::size_t untimedPackets_ = 0;
     bool hasReordering_ = false;
@@ -164,6 +183,9 @@ class PacketIndexBuilder {
 public:
     explicit PacketIndexBuilder(const ContainerModel& model);
     [[nodiscard]] Status append(const JsonValue& packet);
+    /// Accept raw ffprobe fields. The caller must supply streamIndex and
+    /// sizeBytes. Both append paths derive the exact times from the tick fields.
+    [[nodiscard]] Status append(PacketRecord record);
     [[nodiscard]] PacketIndex finish();
 
 private:

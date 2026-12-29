@@ -2,6 +2,8 @@
 #include "TestSupport.hpp"
 #include "Fixtures.hpp"
 
+#include <limits>
+
 using namespace monosect::core;
 using namespace monosect::test;
 
@@ -28,6 +30,118 @@ MONOSECT_TEST(packet_indexes_share_snapshots_and_detach_before_writing) {
     CHECK(source.index.track(5) == nullptr);
     CHECK(copy.track(5) != nullptr);
     CHECK_EQ(source.index.totalPayloadBytes(), copy.totalPayloadBytes());
+}
+
+MONOSECT_TEST(ordered_keyframes_share_packet_order_and_keep_equal_times) {
+    StreamPacketTrack track(0, Rational{1, 4});
+    auto add = [&](std::int64_t tick, std::int64_t size, bool key) {
+        PacketRecord packet;
+        packet.hasPts = true;
+        packet.ptsTicks = tick;
+        packet.sizeBytes = size;
+        packet.flags = PacketRecord::parseFlags(key ? "K_" : "__");
+        packet.presentationSeconds = Rational{tick, 4};
+        packet.endSeconds = Rational{tick + 1, 4};
+        track.add(packet);
+    };
+    add(-1, 1, true);
+    add(2, 2, true);
+    add(2, 4, true);
+    add(4, 8, true);
+    track.finalize();
+    CHECK_EQ(4u, track.timedPacketCount());
+    CHECK_EQ(4u, track.keyframeCount());
+    CHECK_EQ(3u, track.distinctPresentationTimeCount());
+    CHECK_EQ(3u, track.distinctKeyframeTimeCount());
+    CHECK(&track.keyframe(2) == &track.packets()[2]);
+    CHECK_EQ((std::vector<std::int64_t>{-1, 2, 2, 4}), track.keyframeTicks());
+    CHECK_EQ((Rational{-1, 4}), track.firstPresentationTime().value());
+    CHECK_EQ((Rational{5, 4}), track.lastEndTime().value());
+    CHECK_EQ(6, track.bytesInRange(Rational{1, 2}, Rational{1, 1}));
+    CHECK_EQ((Rational{1, 2}), track.keyframeAtOrBefore(Rational{3, 4}).value());
+    CHECK_EQ((Rational{1, 2}), track.keyframeAtOrAfter(Rational{1, 2}).value());
+    CHECK(!track.keyframeAtOrBefore(Rational{-1, 1}));
+    CHECK(!track.keyframeAtOrAfter(Rational{2, 1}));
+
+    // An append after finalization can invalidate both implicit mappings.
+    add(0, 16, false);
+    add(0, 32, true);
+    add(3, 64, false);
+    track.finalize();
+    CHECK_EQ(7u, track.timedPacketCount());
+    CHECK_EQ(5u, track.distinctPresentationTimeCount());
+    CHECK_EQ(4u, track.distinctKeyframeTimeCount());
+    CHECK_EQ(16, track.timedPacket(1).sizeBytes);
+    CHECK_EQ(32, track.keyframe(1).sizeBytes);
+    CHECK_EQ(2, track.keyframe(2).sizeBytes);
+    CHECK_EQ(4, track.keyframe(3).sizeBytes);
+    CHECK_EQ(49, track.bytesBefore(Rational{1, 2}));
+    CHECK_EQ(2, track.packetsInRange(Rational{0, 1}, Rational{1, 2}));
+    CHECK(!track.isKeyframeAt(Rational{3, 4}));
+    CHECK_EQ((Rational{1, 1}), track.keyframeAtOrAfter(Rational{3, 4}).value());
+    CHECK_EQ(8, track.packets()[3].sizeBytes);
+}
+
+MONOSECT_TEST(reordered_keyframes_skip_untimed_packets_and_preserve_decode_order) {
+    auto packets = parseJson(R"([
+        {"stream_index":0, "size":8, "pts":4, "flags":"K"},
+        {"stream_index":0, "size":1, "flags":"K"},
+        {"stream_index":0, "size":2, "dts":-2, "flags":"K"},
+        {"stream_index":0, "size":4, "pts":4, "duration":2, "flags":"K"}
+    ])");
+    CHECK(packets.has_value());
+    auto source = makeSyntheticSource(1);
+    source.model.streams[0].timebase = Rational{1, 4};
+    auto index = buildPacketIndex(packets.value(), source.model);
+    CHECK(index.has_value());
+    const auto& track = *index.value().track(0);
+    CHECK_EQ(3u, track.timedPacketCount());
+    CHECK_EQ(3u, track.keyframeCount());
+    CHECK_EQ(2u, track.distinctKeyframeTimeCount());
+    CHECK_EQ(1u, track.untimedPacketCount());
+    CHECK_EQ(15, track.totalPayloadBytes());
+    CHECK_EQ(14, track.bytesBefore(Rational{2, 1}));
+    CHECK_EQ(2, track.bytesBefore(Rational{1, 1}));
+    CHECK(&track.timedPacket(0) == &track.packets()[2]);
+    CHECK(&track.keyframe(1) == &track.packets()[0]);
+    CHECK(&track.keyframe(2) == &track.packets()[3]);
+    CHECK_EQ((Rational{-1, 2}), track.firstPresentationTime().value());
+    CHECK_EQ((Rational{3, 2}), track.lastEndTime().value());
+    CHECK_EQ((Rational{1, 1}), track.keyframeAtOrAfter(Rational{0, 1}).value());
+    CHECK_EQ(0u, index.value().track(1)->timedPacketCount());
+}
+
+MONOSECT_TEST(raw_packets_use_shared_validation_and_exact_tick_conversion) {
+    auto source = makeSyntheticSource(1);
+    source.model.streams[0].index = 7;
+    source.model.streams[0].timebase = Rational{1, 48000};
+    PacketIndexBuilder builder(source.model);
+    PacketRecord packet;
+    CHECK(!builder.append(packet).ok());
+    packet.streamIndex = 0;
+    CHECK(!builder.append(packet).ok());
+    packet.streamIndex = 7;
+    packet.sizeBytes = -1;
+    CHECK(!builder.append(packet).ok());
+    packet.sizeBytes = std::numeric_limits<std::int64_t>::max();
+    packet.flags = PacketRecord::parseFlags("K_D_C");
+    packet.hasDts = true;
+    packet.dtsTicks = -1024;
+    packet.hasDuration = true;
+    packet.durationTicks = 2048;
+    CHECK(builder.append(packet).ok());
+    packet.streamIndex = 1;
+    packet.sizeBytes = 1;
+    CHECK(!builder.append(packet).ok());
+    const auto index = builder.finish();
+    CHECK_EQ(1u, index.totalPacketCount());
+    CHECK_EQ(true, index.firstVideoPacketIsKeyframe().value_or(false));
+    const auto& first = index.track(7)->timedPacket(0);
+    CHECK(first.isDiscard());
+    CHECK((first.flags & static_cast<std::uint8_t>(PacketFlag::Corrupt)) != 0);
+    CHECK_EQ((Rational{-8, 375}), first.presentationSeconds);
+    CHECK_EQ((Rational{8, 375}), first.endSeconds);
+    CHECK_EQ(std::numeric_limits<std::int64_t>::max(), index.totalPayloadBytes());
 }
 
 MONOSECT_TEST(keyframe_lookup_is_inclusive_at_or_before) {
@@ -79,6 +193,14 @@ MONOSECT_TEST(packets_without_timestamps_are_counted_not_guessed) {
     const StreamPacketTrack* track = index.value().track(0);
     CHECK(track != nullptr);
     CHECK_EQ(2u, track->untimedPacketCount());
+    CHECK_EQ(0u, track->timedPacketCount());
+    CHECK_EQ(0u, track->keyframeCount());
+    CHECK_EQ(0u, track->distinctPresentationTimeCount());
+    CHECK_EQ(0u, track->distinctKeyframeTimeCount());
+    CHECK(!track->firstPresentationTime());
+    CHECK(!track->lastEndTime());
+    CHECK(!track->keyframeAtOrAfter(Rational{0, 1}));
+    CHECK(!track->keyframeAtOrBefore(Rational{0, 1}));
     CHECK_EQ(0, track->packetsInRange((Rational{0, 1}), (Rational{1, 1})));
 }
 
