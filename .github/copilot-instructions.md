@@ -119,10 +119,10 @@ the rest.
 
 ### Other facts worth knowing
 
-- The exact-copy path runs one FFmpeg pass per stream and then muxes, because
-  `-frames` is a stop condition for the whole output and cannot limit two streams at
-  once. The exact rules `-ss`/`-t`/`-frames` do and do not obey are recorded in
-  `src/engine/FfmpegArgs.hpp` with the measurements behind them.
+- Single streams and eligible aligned H.264/AAC files can be trimmed directly.
+  Multi-stream fallback trims each stream separately before muxing because
+  `-frames` stops the complete output. Keep the packet and timing checks
+  in place when changing `src/engine/FfmpegArgs.hpp` or `JobRunner`.
 - MonoSect does not trust the FFmpeg it finds: `DependencyPin` verifies the archive
   and each executable against digests compiled in by CMake. Update `resources/ffmpeg-pin.json`, then independently verify the archive and both
   executables; CMake and both workflows read that same pin.
@@ -135,10 +135,18 @@ the rest.
 
 ### Release validation
 
-Use `tools/prepare-ffmpeg.ps1` and `tools/package-release.ps1`; do not duplicate pin
-values in workflows. Package only after unit, harness-safety and real-media checks
-pass. `Monosect.exe --smoke-test` renders the home, Technical and merge views in a hidden
-window without starting jobs or downloading tools. The release workflow creates a draft for human review.
+Run `tools/test-first-run.ps1` to verify a clean download and use
+`tools/package-release.ps1` for packaging. Keep tool pins in
+`resources/ffmpeg-pin.json`. The offline `--smoke-test` renders the GUI
+without downloading or running a job.
+
+Pushing a version tag matching `version.txt` publishes a stable GitHub
+release as **Latest** as soon as the release workflow passes the media,
+portable and installer checks. The workflow uploads all assets automatically.
+Use a branch push or a manual run on a branch to test without publishing.
+Keep the update feed and full package together. Confirm public downloads
+and the feed after publication.
+
 Do not infer GPU job acceleration from the hardware probe: jobs currently use
 software encoders. The end-to-end harness only removes directories carrying its
 ownership marker and redirects job history away from the real user profile.

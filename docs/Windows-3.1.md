@@ -122,17 +122,17 @@ Keep the launcher, updater, `.portable` file and `current` directory together.
 The local single-file build embeds the verified media tools for offline
 recovery and is updated manually.
 
-1. Build a signed source revision. Use the release workflow to prepare a
-   draft for a matching version tag. The application ID is `MonoSect.Desktop`
-   and the channel is `win-x64`.
+1. Push the signed source revision to `main` and run the checks. When ready
+   to publish, push a signed tag matching `v` plus the value of `version.txt`.
+   The application ID is `MonoSect.Desktop` and the channel is `win-x64`.
 2. Verify Setup, the portable ZIP, `releases.win-x64.json`,
    `MonoSect.Desktop-<version>-win-x64-full.nupkg` and `SHA256SUMS.txt`.
    The feed must describe the single full package by ID, stable version,
    filename, length and SHA-256. Public packages omit the media binaries.
-3. When distribution is authorized, publish all assets in the same stable
-   GitHub release and mark it **Latest**. Clients use the public
-   `releases/latest/download/` endpoint. Keep these links working through
-   GitHub redirects. A draft or regular branch push does not reach clients.
+3. After the checks pass, the tag workflow publishes all assets in a stable
+   GitHub release marked **Latest**. There is no manual publishing step.
+   Confirm the public `releases/latest/download/` links work through GitHub
+   redirects. A regular branch push cannot publish a release.
 4. On startup and every six hours, the background worker checks the feed.
    Failed automatic checks back off from 15 minutes to six hours. A new
    stable version downloads inside the app. A missing network connection

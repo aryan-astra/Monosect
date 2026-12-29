@@ -132,10 +132,11 @@ jobs:
             release/SHA256SUMS.txt*
           if-no-files-found: error
 
-      - name: Create GitHub release
+      - name: Publish the verified release as Latest
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          name: MonoSect ${{ github.ref_name }}
           files: ${{ steps.prepare_assets.outputs.files }}
           body: |
             ## MonoSect ${{ github.ref_name }} for Windows x64
@@ -153,5 +154,6 @@ jobs:
             The `.nupkg` and `releases.win-x64.json` files are for the updater. Use `SHA256SUMS.txt` to verify downloads.
           generate_release_notes: true
           fail_on_unmatched_files: true
-          draft: true
+          draft: false
           prerelease: false
+          make_latest: "true"

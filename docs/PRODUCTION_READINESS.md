@@ -7,8 +7,9 @@ known limits and the upgrade test. Setup and the portable ZIP use the same
 managed payload. The separate standalone EXE with bundled tools is local only.
 
 Both release builds use the same core and artwork. Review the CI run for the
-exact commit, then the tag build and draft assets. A successful local build
-cannot establish which files GitHub attached.
+exact commit, then the tag build and published assets. A push to a branch
+runs checks only. A matching version tag triggers automatic publication as
+**Latest** after the release checks pass.
 
 - Compare the version and source revision in both build manifests with the tag.
 - Check the first-run GUI test in CI and the release workflow. It starts in an
@@ -25,8 +26,8 @@ cannot establish which files GitHub attached.
 - Keep user data outside the installation tree. On a disposable installation,
   check an upgrade, an offline start and update opt-out. After publication,
   confirm that the latest stable download URLs resolve to the reviewed files.
-  The workflow creates a draft. Publish all assets together and designate
-  that stable release as Latest when you are ready to deploy.
+  The workflow uploads the verified assets and publishes without a manual
+  approval step. A failed build or packaging check stops publication.
 - Check signing status separately. Git signatures authenticate source revisions.
   Windows code signing and the workflow's optional checksum signature are separate.
 - Test representative media, high DPI, keyboard access and cancellation before
@@ -70,7 +71,7 @@ below describe earlier builds. They are retained for comparison.
 - Replace the nonexistent-drive test with an owned local failure fixture.
 - Share FFmpeg 9.0.2 archive and executable pins across app, CI and release scripts.
 - Pin existing GUI dependencies and CI actions to source revisions.
-- Build and run real tests before packaging; produce draft releases for review.
+- Build and run real tests before packaging. The current release process is described above.
 - Package runtime DLLs, pin metadata, build manifest, license and upstream notices.
 - Smoke-test the packaged GUI with compiler directories removed from PATH.
 - Apply the owner's selected GPL-3.0-only license to MonoSect's own source.
