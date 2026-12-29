@@ -121,6 +121,19 @@ UiModel::PartLine UiModel::partLine(const SegmentPlan& segment) {
     return line;
 }
 
+std::optional<std::size_t> UiModel::timelinePart(const SplitPlan& plan, double fraction) {
+    if (plan.segments.empty() || !std::isfinite(fraction)) { return {}; }
+    const auto& parts = plan.segments;
+    const auto first = parts.front().startSeconds;
+    const auto last = parts.back().endSeconds;
+    if (!first.isValid() || !last.isValid() || last.toDouble() <= first.toDouble()) { return {}; }
+    const double position = std::lerp(first.toDouble(), last.toDouble(), std::clamp(fraction, 0.0, 1.0));
+    const auto it = std::upper_bound(parts.begin(), parts.end(), position, [](double time, const SegmentPlan& part) {
+        return time < part.endSeconds.toDouble();
+    });
+    return std::min(parts.size() - 1, static_cast<std::size_t>(it - parts.begin()));
+}
+
 std::string UiModel::planSummary(const SplitPlan& plan) {
     if (!plan.planned) {
         return "Not planned: " + plan.failureExplanation;

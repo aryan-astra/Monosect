@@ -35,6 +35,25 @@ SplitPlan plannedSplit(const SyntheticSource& source, ByteCount limit) {
 
 } // namespace
 
+MONOSECT_TEST(timeline_tracks_durations_and_accounts_for_nonzero_start_times) {
+    SplitPlan plan;
+    CHECK(!UiModel::timelinePart(plan, 0));
+    plan.segments.resize(3);
+    for (int i = 0; i < 3; ++i) {
+        constexpr int cuts[] = {-2, 0, 1, 6};
+        plan.segments[i].startSeconds = {cuts[i], 1};
+        plan.segments[i].endSeconds = {cuts[i + 1], 1};
+    }
+    CHECK_EQ(std::size_t{0}, UiModel::timelinePart(plan, -1).value());
+    CHECK_EQ(std::size_t{0}, UiModel::timelinePart(plan, 0.249).value());
+    CHECK_EQ(std::size_t{1}, UiModel::timelinePart(plan, 0.25).value());
+    CHECK_EQ(std::size_t{2}, UiModel::timelinePart(plan, 0.4).value());
+    CHECK_EQ(std::size_t{2}, UiModel::timelinePart(plan, 1).value());
+    CHECK(!UiModel::timelinePart(plan, std::numeric_limits<double>::quiet_NaN()));
+    plan.segments.back().endSeconds = {-2, 1};
+    CHECK(!UiModel::timelinePart(plan, 0.5));
+}
+
 MONOSECT_TEST(the_help_covers_every_concept_the_ui_shows) {
     // Every help topic has enough text to be useful and a stable id.
     for (const HelpTopic& topic : HelpContent::topics()) {

@@ -106,6 +106,8 @@ public:
         bool exactBoundary = false;
     };
     [[nodiscard]] static PartLine partLine(const SegmentPlan& segment);
+    /// Map an on-screen position to its part without scanning long plans.
+    [[nodiscard]] static std::optional<std::size_t> timelinePart(const SplitPlan& plan, double fraction);
     /// The summary above the table: how many parts, what the largest one is, and
     /// whether every prediction is inside the limit.
     [[nodiscard]] static std::string planSummary(const SplitPlan& plan);
