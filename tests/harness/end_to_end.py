@@ -130,6 +130,20 @@ def ffprobe_can_read(path: Path) -> bool:
     return result.returncode == 0
 
 
+def probe_media(path: Path, entries: str, *options: str) -> dict:
+    result = subprocess.run(
+        [FFPROBE, "-v", "error", *options, "-show_entries", entries, "-of", "json", str(path)],
+        capture_output=True, text=True,
+    )
+    if result.returncode == 0 and not result.stderr.strip():
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            pass
+    REPORT.ok(f"ffprobe reads {path.name} without errors", False, result.stderr or result.stdout)
+    return {}
+
+
 # ---------------------------------------------------------------------------
 # probe
 # ---------------------------------------------------------------------------
@@ -295,32 +309,52 @@ def section_split_size(cli: str, main: Path, work: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# duration limits
+# duration limits and direct single-stream copies
 # ---------------------------------------------------------------------------
 def section_split_duration(cli: str, fixtures: Path, work: Path) -> None:
-    section("hard duration limits")
-    short_gop = fixtures / "h264_shortgop.mp4"
-    if not short_gop.exists():
-        REPORT.skip("duration limits", "the short-GOP fixture is missing")
-        return
-    for limit_text, limit_seconds in (("1", 1.0), ("2", 2.0), ("3", 3.0)):
-        out = work / f"split-duration-{limit_text}"
-        result = run_cli(cli, ["split", str(short_gop), "--duration", limit_text,
-                               "--out", str(out)])
-        if not REPORT.ok(f"split with a {limit_text} s duration limit succeeds",
-                         result.returncode == 0, result.stdout + result.stderr):
+    section("hard duration limits on single-stream copies")
+    entries = ("format=format_name,duration:format_tags=major_brand:stream=codec_name:"
+               "packet=data_hash,duration_time,flags")
+    options = ("-show_packets", "-show_data_hash", "sha256")
+    for name, limits in (("h264_shortgop.mp4", (1, 2, 3)), ("audio_only.m4a", (2,))):
+        source = fixtures / name
+        original = probe_media(source, entries, *options)
+        if not original:
             continue
-        parts = sorted(out.glob("*.mp4"))
-        REPORT.ok(f"the {limit_text} s split produced {len(parts)} part(s)", len(parts) >= 2)
-        over = []
-        for part in parts:
-            duration = probe_duration(str(part))
-            if duration is None:
-                over.append(f"{part.name}: duration unreadable")
-            elif duration > limit_seconds + 1e-3:
-                over.append(f"{part.name}: {duration:.6f} s > {limit_seconds} s")
-        REPORT.ok(f"every part of the {limit_text} s split is within the limit",
-                  not over, "\n".join(over))
+        # The first AAC packet is encoder priming, marked discard by the demuxer.
+        packets = [p for p in original["packets"] if "D" not in p["flags"]]
+        expected = [p["data_hash"] for p in packets]
+        for limit in limits:
+            label = f"{name} at {limit} s"
+            out = work / f"split-duration-{source.stem}-{limit}"
+            result = run_cli(cli, ["split", str(source), "--duration", str(limit), "--out", str(out)])
+            if not REPORT.ok(f"split {label}", result.returncode == 0, result.stdout + result.stderr):
+                continue
+            parts = sorted(p for p in out.iterdir() if p.is_file())
+            if not REPORT.ok(f"{label} produced {len(parts)} parts", len(parts) >= 2):
+                continue
+            actual = []
+            problems = []
+            for part in parts:
+                data = probe_media(part, entries, *options)
+                container = data.get("format", {})
+                # MP4 and M4A share a demuxer. Its format_name alone cannot
+                # distinguish a real M4A from an MP4 with a renamed suffix.
+                if (part.suffix != source.suffix or data.get("streams") != original["streams"]
+                        or container.get("format_name") != original["format"]["format_name"]
+                        or container.get("tags", {}).get("major_brand") != original["format"]["tags"]["major_brand"]):
+                    problems.append(f"{part.name}: unexpected container or codec {container} {data.get('streams')}")
+                chunk = data.get("packets", [])
+                reference = packets[len(actual):len(actual) + len(chunk)]
+                expected_duration = sum(float(p["duration_time"]) for p in reference)
+                duration = float(container.get("duration", 0))
+                if not (chunk and 0 < duration <= limit + 1e-3 and abs(duration - expected_duration) <= 1e-3):
+                    problems.append(f"{part.name}: duration {duration} s for {expected_duration:.6f} s of packets")
+                actual.extend(p.get("data_hash") for p in chunk)
+            REPORT.ok(f"{label} keeps the container, codec and packet durations within the limit",
+                      not problems, "\n".join(problems))
+            REPORT.ok(f"{label} preserves every playable source packet in order",
+                      bool(expected) and actual == expected, f"source={len(expected)} parts={len(actual)}")
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +532,6 @@ def section_formats(cli: str, fixtures: Path, work: Path) -> None:
         ("non_zero_start.mkv", "a non-zero first timestamp", ["--duration", "3"]),
         ("negative_audio_offset.mkv", "negative timestamps", ["--duration", "3"]),
         ("mpegts_h264.ts", "MPEG-TS", ["--duration", "3"]),
-        ("audio_only.m4a", "audio only", ["--duration", "2"]),
         ("h264_bframes.mp4", "B-frame reordering", ["--duration", "3"]),
     ]
     for name, label, constraint in cases:
@@ -569,6 +602,27 @@ def section_modes(cli: str, fixtures: Path, work: Path) -> None:
             REPORT.ok(f"{label} reports what it re-encoded",
                       "re-encode" in result.stdout or "re-encod" in result.stdout,
                       result.stdout)
+
+    # With one frame of safety at 25 fps, 5.04 s cuts at 5 s. Part two
+    # re-encodes up to the 6 s keyframe, then copies four seconds of video.
+    # Checking only container duration would miss a missing video tail if
+    # the audio played on past that first second.
+    out = work / "mode-smart-av"
+    result = run_cli(cli, ["split", str(fixtures / "h264_cfr.mp4"), "--duration", "5.04",
+                           "--mode", "smart", "--verify-decode", "--out", str(out)])
+    if REPORT.ok("smart cut between keyframes with AAC audio", result.returncode == 0,
+                 result.stdout + result.stderr):
+        parts = sorted(out.glob("*.mp4"))
+        REPORT.ok("smart cut produced two A/V parts", len(parts) == 2)
+        for part in parts:
+            data = probe_media(part, "stream=codec_name,nb_read_frames,duration", "-count_frames")
+            streams = data.get("streams", [])
+            REPORT.ok(f"{part.name} decodes all 125 video frames and five seconds of audio",
+                      [s.get("codec_name") for s in streams] == ["h264", "aac"]
+                      and int(streams[0].get("nb_read_frames", 0)) == 125
+                      and abs(int(streams[1].get("nb_read_frames", 0)) * 1024 / 44100 - 5) <= 0.05
+                      and all(abs(float(s.get("duration", 0)) - 5) <= 0.04 for s in streams),
+                      f"streams={streams}")
 
     for mode in ("smart", "reencode"):
         out = work / f"offset-{mode}"
