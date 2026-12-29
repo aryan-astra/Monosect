@@ -1,12 +1,17 @@
 #include "engine/JobStore.hpp"
 
 #include "core/Json.hpp"
+#include "core/Utf8Path.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <random>
+#include <string_view>
 #include <system_error>
 
 namespace monosect::core {
@@ -48,6 +53,93 @@ std::filesystem::path applicationDataDirectory() {
 #endif
 }
 
+// Stop as soon as the visitor has enough valid records. Only a line that
+// straddles a block needs a separate buffer, regardless of the file size.
+template <typename Visitor>
+Status visitNewestFirst(const std::filesystem::path& file, int& damaged, Visitor visit) {
+    damaged = 0;
+    const auto readError = [&] {
+        return makeError(ErrorCode::DatabaseError, "The job history could not be read.",
+                         utf8FromPath(file), "Check that the file is readable.");
+    };
+    std::error_code error;
+    const auto status = std::filesystem::status(file, error);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return Status::success();  // no history yet
+    }
+    if (error || !std::filesystem::is_regular_file(status)) {
+        return readError();
+    }
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    std::streamoff remaining = in.tellg();
+    if (remaining < 0) {
+        return readError();
+    }
+
+    const auto consume = [&](std::string_view line, bool truncated) {
+        if (!truncated) {
+            if (line.empty()) {
+                return false;
+            }
+            const auto parsed = parseJson(line);
+            if (parsed.has_value() && parsed.value().isObject()) {
+                return visit(parsed.value());
+            }
+        }
+        if (damaged < std::numeric_limits<int>::max()) {
+            ++damaged;
+        }
+        return false;
+    };
+
+    constexpr std::streamoff blockSize = 64 * 1024;
+    std::string block(blockSize, '\0');
+    std::string reversed;
+    bool truncated = false;
+    while (remaining > 0) {
+        const auto count = std::min(blockSize, remaining);
+        remaining -= count;
+        if (!in.seekg(remaining).read(block.data(), count)) {
+            return readError();
+        }
+        std::string_view bytes(block.data(), static_cast<std::size_t>(count));
+        for (;;) {
+            const auto newline = bytes.rfind('\n');
+            auto line = bytes.substr(newline == std::string_view::npos ? 0 : newline + 1);
+            if (reversed.empty() && !truncated) {
+                const auto last = line.find_last_not_of(" \t\r");
+                line = last == std::string_view::npos ? std::string_view{} : line.substr(0, last + 1);
+                // An interrupted write can be very long. Skip its remaining
+                // fragments without accumulating bytes that cannot be an object.
+                truncated = !line.empty() && line.back() != '}';
+            }
+            const bool continues = newline == std::string_view::npos && remaining > 0;
+            if (!truncated && (continues || !reversed.empty())) {
+                // Appending backwards avoids repeatedly moving a long plan
+                // to prepend each earlier block.
+                reversed.append(line.rbegin(), line.rend());
+            }
+            if (continues) {
+                break;
+            }
+            if (!reversed.empty()) {
+                std::reverse(reversed.begin(), reversed.end());
+                line = reversed;
+            }
+            if (consume(line, truncated)) {
+                return Status::success();
+            }
+            reversed.clear();
+            truncated = false;
+            if (newline == std::string_view::npos) {
+                break;
+            }
+            bytes = bytes.substr(0, newline);
+        }
+    }
+    return Status::success();
+}
+
 } // namespace
 
 std::string currentTimestamp() {
@@ -80,66 +172,64 @@ JobStore JobStore::defaultStore() {
 
 Status JobStore::append(const JobRecord& record) const {
     std::error_code error;
-    std::filesystem::create_directories(file_.parent_path(), error);
+    if (file_.has_parent_path()) {
+        std::filesystem::create_directories(file_.parent_path(), error);
+    }
     if (error) {
         return makeError(ErrorCode::DatabaseError, "The folder for the job history could not be created.",
-                         file_.parent_path().string() + ": " + error.message(),
+                         utf8FromPath(file_.parent_path()) + ": " + error.message(),
                          "Check that your user profile is writable.");
     }
     std::ofstream out(file_, std::ios::binary | std::ios::app);
     if (!out) {
         return makeError(ErrorCode::DatabaseError, "The job history could not be opened for writing.",
-                         file_.string(), "Check that the file is not read-only.");
+                         utf8FromPath(file_), "Check that the file is not read-only.");
     }
-    out << record.toJson() << '\n';
-    out.flush();
+    // Keep an unterminated final record (complete or interrupted) separate
+    // from this new job. If only append access is available, a blank line is safe.
+    std::string line = record.toJson();
+    {
+        std::ifstream tail(file_, std::ios::binary | std::ios::ate);
+        if (tail.tellg() != 0 && tail.seekg(-1, std::ios::end).get() != '\n') {
+            line.insert(line.begin(), '\n');
+        }
+    }
+    line.push_back('\n');
+    out << line;
+    out.close();
     if (!out) {
         return makeError(ErrorCode::DatabaseError, "The job history could not be written.",
-                         file_.string(), "Check that the disk has free space.");
+                         utf8FromPath(file_), "Check that the disk has free space.");
     }
     return Status::success();
 }
 
 Result<std::vector<JobRecord>> JobStore::loadRecent(int limit) const {
     std::vector<JobRecord> records;
-    std::error_code error;
-    if (!std::filesystem::exists(file_, error)) {
-        return records;  // no history yet is not an error
-    }
-    std::ifstream in(file_, std::ios::binary);
-    if (!in) {
-        return Error{ErrorCode::DatabaseError, "The job history could not be read.", file_.string(),
-                     "Check that the file is readable."};
-    }
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        auto parsed = parseJson(line);
-        if (!parsed.has_value() || !parsed.value().isObject()) {
-            ++damagedRecords_;
-            continue;   // a damaged line never hides the lines that are fine
-        }
-        records.push_back(JobRecord::fromJson(parsed.value()));
-    }
-    // Newest first, limited.
-    std::reverse(records.begin(), records.end());
-    if (limit > 0 && records.size() > static_cast<std::size_t>(limit)) {
-        records.resize(static_cast<std::size_t>(limit));
+    const auto status = visitNewestFirst(file_, damagedRecords_, [&](const JsonValue& object) {
+        records.push_back(JobRecord::fromJson(object));
+        return limit > 0 && records.size() >= static_cast<std::size_t>(limit);
+    });
+    if (!status.ok()) {
+        return status.error;
     }
     return records;
 }
 
 Result<JobRecord> JobStore::find(const std::string& jobId) const {
-    auto records = loadRecent(0);
-    if (!records.has_value()) {
-        return failure<JobRecord>(records.error());
-    }
-    for (const auto& record : records.value()) {
-        if (record.jobId == jobId) {
-            return record;
+    std::optional<JobRecord> match;
+    const auto status = visitNewestFirst(file_, damagedRecords_, [&](const JsonValue& object) {
+        if (object.stringOr("job_id") != jobId) {
+            return false;
         }
+        match = JobRecord::fromJson(object);
+        return true;
+    });
+    if (!status.ok()) {
+        return status.error;
+    }
+    if (match) {
+        return std::move(*match);
     }
     return Error{ErrorCode::JobNotFound, "That job is not in the history.", "job id: " + jobId,
                  "It may have been recorded by another user account."};

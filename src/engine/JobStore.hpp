@@ -64,12 +64,15 @@ public:
     /// Appends one record.  The line is written and flushed as a whole.
     [[nodiscard]] Status append(const JobRecord& record) const;
 
-    /// Reads the newest `limit` records (newest first).
+    /// Reads the newest valid records first, stopping at the requested limit.
+    /// A nonpositive limit explicitly requests the entire history.
     [[nodiscard]] Result<std::vector<JobRecord>> loadRecent(int limit = 200) const;
 
+    /// Stops at the newest matching record without collecting other jobs.
     [[nodiscard]] Result<JobRecord> find(const std::string& jobId) const;
 
-    /// Number of jobs whose record could not be parsed (reported, never hidden).
+    /// Damaged lines encountered by the most recent loadRecent or find call.
+    /// Use loadRecent(0) to include lines older than the requested window.
     [[nodiscard]] int damagedRecordCount() const noexcept { return damagedRecords_; }
 
 private:
