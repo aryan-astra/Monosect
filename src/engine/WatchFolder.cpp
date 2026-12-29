@@ -1,6 +1,7 @@
 #include "engine/WatchFolder.hpp"
+#include "core/Utf8Path.hpp"
 
-#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -22,10 +23,41 @@ namespace {
 constexpr std::uint64_t kTickIntervalMillis = 500;
 /// Full directory rescan interval: the safety net for a lost notification.
 constexpr std::uint64_t kRescanIntervalMillis = 30000;
-/// The kernel's per-handle notification buffer.  64 KiB is the documented
-/// default; a burst larger than this is detected through a zero-length result
-/// and recovered by a rescan.
-constexpr DWORD kNotifyBufferBytes = 64 * 1024;
+
+#if defined(_WIN32)
+// The buffer and OVERLAPPED must outlive cancellation, including when a
+// filesystem operation or the consumer callback throws.
+struct DirectoryNotifications {
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    HANDLE changed = nullptr;
+    HANDLE stopped = nullptr;
+    OVERLAPPED read{};
+    alignas(DWORD) std::array<unsigned char, 64 * 1024> buffer{};
+    bool pending = false;
+
+    bool arm() {
+        ::ResetEvent(changed);
+        read = {};
+        read.hEvent = changed;
+        pending = ::ReadDirectoryChangesW(directory, buffer.data(), static_cast<DWORD>(buffer.size()), TRUE,
+                                          FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+                                              FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION,
+                                          nullptr, &read, nullptr) != FALSE;
+        return pending;
+    }
+
+    ~DirectoryNotifications() {
+        if (pending) {
+            ::CancelIoEx(directory, &read);
+            DWORD ignored = 0;
+            ::GetOverlappedResult(directory, &read, &ignored, TRUE);
+        }
+        if (directory != INVALID_HANDLE_VALUE) { ::CloseHandle(directory); }
+        if (changed) { ::CloseHandle(changed); }
+        if (stopped) { ::CloseHandle(stopped); }
+    }
+};
+#endif
 
 std::uint64_t monotonicMillis() {
     return static_cast<std::uint64_t>(
@@ -48,7 +80,7 @@ std::string WatchFolder::start(const std::filesystem::path& folder, Callback cal
     }
     std::error_code error;
     if (!std::filesystem::is_directory(folder, error) || error) {
-        return "The watch folder does not exist or is not a folder: " + folder.string();
+        return "The watch folder does not exist or is not a folder: " + utf8FromPath(folder);
     }
 
     {
@@ -58,11 +90,23 @@ std::string WatchFolder::start(const std::filesystem::path& folder, Callback cal
         settings_ = settings;
         pending_.clear();
         stats_ = WatchFolderStats{};
-        stats_.folder = folder.string();
+        stats_.folder = utf8FromPath(folder);
     }
-    stopRequested_.store(false);
     running_.store(true);
-    worker_ = std::thread([this]() { run(); });
+    worker_ = std::jthread([this](std::stop_token stop) {
+        try {
+            run(stop);
+        } catch (const std::exception& error) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.lastError = error.what();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.lastError = "The folder watch failed unexpectedly.";
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.running = false;
+        running_.store(false);
+    });
     return {};
 }
 
@@ -71,12 +115,7 @@ void WatchFolder::stop() {
         running_.store(false);
         return;
     }
-    stopRequested_.store(true);
-    wake_.notify_all();
-    // The wait inside run() is on an event, so this join returns as soon as the
-    // worker observes the request.  The timeout is a backstop for a bug in the
-    // wake-up path: a detached thread is worse than a late join, and a late join
-    // is better than an application that cannot close.
+    worker_.request_stop();
     worker_.join();
     running_.store(false);
     {
@@ -104,13 +143,9 @@ std::vector<std::pair<std::string, std::string>> WatchFolder::pending() const {
         if (entry.second.history.announced) {
             continue;
         }
-        out.emplace_back(entry.first, entry.second.reason);
+        out.emplace_back(utf8FromPath(entry.first), entry.second.reason);
     }
     return out;
-}
-
-std::uint64_t WatchFolder::nowTicks() const {
-    return monotonicMillis();
 }
 
 WatchCandidate WatchFolder::observe(const std::filesystem::path& path) const {
@@ -140,11 +175,7 @@ WatchCandidate WatchFolder::observe(const std::filesystem::path& path) const {
         // there.  One byte is enough to prove the container has been written to.
         unsigned char probe = 0;
         DWORD read = 0;
-        if (::ReadFile(handle, &probe, 1, &read, nullptr) && read == 1) {
-            candidate.readable = true;
-        } else {
-            candidate.readable = candidate.size > 0;
-        }
+        candidate.readable = ::ReadFile(handle, &probe, 1, &read, nullptr) && read == 1;
         ::CloseHandle(handle);
     } else {
         const DWORD code = ::GetLastError();
@@ -158,10 +189,6 @@ WatchCandidate WatchFolder::observe(const std::filesystem::path& path) const {
         } else if (code == ERROR_ACCESS_DENIED) {
             candidate.openFailureReason = "access denied";
         }
-        // Still readable for our purposes if we can open it for reading with
-        // sharing; the file may exist with a share mode that forbids our probe.
-        std::ifstream stream(path, std::ios::binary);
-        candidate.readable = stream.good();
     }
 #else
     std::ifstream stream(path, std::ios::binary);
@@ -173,67 +200,52 @@ WatchCandidate WatchFolder::observe(const std::filesystem::path& path) const {
     return candidate;
 }
 
-void WatchFolder::evaluate(std::uint64_t nowTicks) {
+void WatchFolder::evaluate(std::stop_token stop) {
     std::vector<std::filesystem::path> candidates;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         candidates.reserve(pending_.size());
         for (const auto& entry : pending_) {
-            candidates.emplace_back(entry.first);
+            if (!entry.second.history.announced) { candidates.push_back(entry.first); }
         }
     }
 
     for (const std::filesystem::path& path : candidates) {
+        if (stop.stop_requested()) { return; }
         const WatchCandidate candidate = observe(path);
-        std::filesystem::path accepted;
+        bool accepted = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const std::string key = path.string();
-            PendingEntry& entry = pending_[key];
+            ++stats_.readinessChecks;
+            PendingEntry& entry = pending_.at(path);
             const ReadinessDecision decision =
-                decideReadiness(candidate, entry.history, nowTicks, settings_);
+                decideReadiness(candidate, entry.history, monotonicMillis(), settings_);
             entry.reason = decision.reason;
             if (decision.verdict == ReadinessVerdict::Rejected) {
                 ++stats_.rejected;
-                pending_.erase(key);
+                pending_.erase(path);
             } else if (decision.verdict == ReadinessVerdict::Ready && decision.newlyReady) {
                 ++stats_.filesAccepted;
-                accepted = path;
+                accepted = true;
             }
         }
-        if (!accepted.empty()) {
-            Callback callback;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                callback = callback_;
-            }
-            if (callback) {
-                callback(accepted);
-            }
-        }
+        // start() always joins this worker before replacing the callback.
+        if (accepted && !stop.stop_requested()) { callback_(path); }
     }
 }
 
-void WatchFolder::rescanDirectory() {
-    std::vector<std::filesystem::path> found;
+void WatchFolder::rescanDirectory(std::stop_token stop) {
     std::error_code error;
     std::filesystem::directory_iterator it(folder_, std::filesystem::directory_options::skip_permission_denied,
                                            error);
-    if (error) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.lastError = "the watch folder could not be read: " + error.message();
-        return;
+    while (!error && it != std::filesystem::directory_iterator{}) {
+        if (stop.stop_requested()) { return; }
+        addCandidate(it->path());
+        it.increment(error);
     }
-    for (const auto& entry : it) {
-        found.push_back(entry.path());
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.rescans;
-    }
-    for (const std::filesystem::path& path : found) {
-        addCandidate(path);
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (error) { stats_.lastError = "the watch folder could not be read: " + error.message(); }
+    else { ++stats_.rescans; }
 }
 
 void WatchFolder::addCandidate(const std::filesystem::path& path) {
@@ -241,158 +253,116 @@ void WatchFolder::addCandidate(const std::filesystem::path& path) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::string key = path.string();
-    if (pending_.find(key) == pending_.end()) {
-        pending_[key] = PendingEntry{};
-    }
+    pending_.try_emplace(path);
     ++stats_.candidatesSeen;
 }
 
 #if defined(_WIN32)
 
-void WatchFolder::run() {
-    const std::filesystem::path folder = [this] {
+void WatchFolder::run(std::stop_token stop) {
+    auto reportError = [this](const char* message, DWORD code) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return folder_;
-    }();
+        stats_.lastError = std::string(message) + " (Windows error " + std::to_string(code) + ")";
+    };
 
-    HANDLE directory = ::CreateFileW(folder.wstring().c_str(), FILE_LIST_DIRECTORY,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (directory == INVALID_HANDLE_VALUE) {
-        const DWORD code = ::GetLastError();
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.running = false;
-        stats_.lastError = "the folder could not be opened for watching (Windows error " +
-                           std::to_string(static_cast<unsigned long>(code)) + ")";
-        running_.store(false);
-        return;
+    DirectoryNotifications watch;
+    watch.directory = ::CreateFileW(folder_.c_str(), FILE_LIST_DIRECTORY,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (watch.directory == INVALID_HANDLE_VALUE) {
+        return reportError("The folder could not be opened for watching", ::GetLastError());
+    }
+    watch.changed = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    watch.stopped = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!watch.changed || !watch.stopped) {
+        return reportError("The watch folder could not create its wait handles", ::GetLastError());
     }
 
-    HANDLE changeEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE tickEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (changeEvent == nullptr || stopEvent == nullptr || tickEvent == nullptr) {
-        if (changeEvent) ::CloseHandle(changeEvent);
-        if (stopEvent) ::CloseHandle(stopEvent);
-        if (tickEvent) ::CloseHandle(tickEvent);
-        ::CloseHandle(directory);
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.running = false;
-        stats_.lastError = "the watch folder could not create its wait handles";
-        running_.store(false);
-        return;
+    // The callback is unregistered before the worker closes the handles. A
+    // stop requested before registration also signals the event immediately.
+    std::stop_callback wake(stop, [event = watch.stopped] { ::SetEvent(event); });
+    if (!watch.arm()) {
+        return reportError("The folder could not be watched", ::GetLastError());
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.running = true;
-        stats_.lastError.clear();
     }
 
-    std::vector<unsigned char> buffer(kNotifyBufferBytes);
+    const HANDLE handles[] = {watch.stopped, watch.changed};
     std::uint64_t lastRescan = monotonicMillis();
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = changeEvent;
-
-    auto arm = [&]() -> bool {
-        ::ResetEvent(changeEvent);
-        DWORD returned = 0;
-        // The overlapped pointer and the completion event are what make this
-        // non-blocking: the call returns immediately and the event fires when a
-        // change arrives (or when the buffer overflowed).
-        return ::ReadDirectoryChangesW(directory, buffer.data(), kNotifyBufferBytes, TRUE,
-                                       FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                                           FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION,
-                                       &returned, &overlapped, nullptr) != FALSE;
-    };
-
-    if (!arm()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.lastError = "the folder could not be watched (Windows error " +
-                           std::to_string(static_cast<unsigned long>(::GetLastError())) + ")";
-    }
-    ::SetEvent(tickEvent);
-
-    while (!stopRequested_.load()) {
-        HANDLE handles[3] = {changeEvent, stopEvent, tickEvent};
-        const DWORD waited = ::WaitForMultipleObjects(3, handles, FALSE, kTickIntervalMillis);
-        const std::uint64_t now = monotonicMillis();
-
-        if (stopRequested_.load()) {
-            break;
+    std::uint64_t nextCheck = lastRescan + kTickIntervalMillis;
+    while (!stop.stop_requested()) {
+        // Bound readiness I/O even during a burst of notifications. A fixed
+        // deadline keeps unrelated activity from postponing checks forever.
+        const auto beforeWait = monotonicMillis();
+        const DWORD timeout = beforeWait < nextCheck ? static_cast<DWORD>(nextCheck - beforeWait) : 0;
+        const DWORD waited = ::WaitForMultipleObjects(2, handles, FALSE, timeout);
+        if (waited == WAIT_OBJECT_0 || stop.stop_requested()) { break; }
+        if (waited == WAIT_FAILED) {
+            return reportError("Waiting for folder changes failed", ::GetLastError());
         }
-        if (waited == WAIT_OBJECT_0) {
+        if (waited == WAIT_OBJECT_0 + 1) {
             DWORD transferred = 0;
-            if (!::GetOverlappedResult(directory, &overlapped, &transferred, FALSE)) {
+            if (!::GetOverlappedResult(watch.directory, &watch.read, &transferred, FALSE)) {
                 const DWORD code = ::GetLastError();
-                if (code == ERROR_OPERATION_ABORTED) {
-                    break;   // CancelIoEx from stop()
+                if (code != ERROR_NOTIFY_ENUM_DIR) {
+                    return reportError("Reading folder changes failed", code);
                 }
+                transferred = 0;
             }
+            watch.pending = false;
             if (transferred == 0) {
-                // The documented overflow signal: the kernel dropped a batch of
-                // changes.  Recovering by rescanning is the whole point.
+                // A zero-length batch means the kernel dropped notifications.
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     ++stats_.bufferOverflows;
                 }
-                rescanDirectory();
+                rescanDirectory(stop);
+                lastRescan = monotonicMillis();
             } else {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     ++stats_.notifications;
                 }
-                auto* info = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(buffer.data());
-                while (info != nullptr) {
+                DWORD offset = 0;
+                while (offset < transferred && !stop.stop_requested()) {
+                    const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(watch.buffer.data() + offset);
                     const std::wstring relative(info->FileName, info->FileNameLength / sizeof(WCHAR));
                     if (!relative.empty()) {
-                        addCandidate(folder / std::filesystem::path(relative));
+                        const auto path = folder_ / relative;
+                        if (info->Action == FILE_ACTION_REMOVED || info->Action == FILE_ACTION_RENAMED_OLD_NAME) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            pending_.erase(path);
+                        } else {
+                            addCandidate(path);
+                        }
                     }
-                    if (info->NextEntryOffset == 0) {
-                        break;
-                    }
-                    info = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(reinterpret_cast<unsigned char*>(info) +
-                                                                       info->NextEntryOffset);
+                    if (info->NextEntryOffset == 0) { break; }
+                    offset += info->NextEntryOffset;
                 }
             }
-            if (!arm()) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                stats_.lastError = "the watch subscription was lost (Windows error " +
-                                   std::to_string(static_cast<unsigned long>(::GetLastError())) + ")";
-                break;
+            if (stop.stop_requested()) { break; }
+            if (!watch.arm()) {
+                return reportError("The watch subscription was lost", ::GetLastError());
             }
-        } else if (waited == WAIT_TIMEOUT || waited == WAIT_OBJECT_0 + 2) {
-            // Nothing happened.  Re-examine whatever is pending and, every
-            // kRescanIntervalMillis, look for something the notifications never
-            // mentioned.
-            ::ResetEvent(tickEvent);
-            ::SetEvent(tickEvent);
         }
-        // WAIT_OBJECT_0 + 1 (stopEvent) is covered by the stopRequested_ check.
 
+        const auto now = monotonicMillis();
         if (now - lastRescan >= kRescanIntervalMillis) {
             lastRescan = now;
-            rescanDirectory();
+            rescanDirectory(stop);
         }
-        evaluate(now);
+        if (now >= nextCheck) {
+            evaluate(stop);
+            nextCheck = monotonicMillis() + kTickIntervalMillis;
+        }
     }
-
-    // Tear the pending operation down before closing anything it may touch.
-    ::CancelIoEx(directory, &overlapped);
-    ::CloseHandle(directory);
-    ::CloseHandle(changeEvent);
-    ::CloseHandle(stopEvent);
-    ::CloseHandle(tickEvent);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.running = false;
-    }
-    running_.store(false);
 }
 
 #else // !_WIN32
 
-void WatchFolder::run() {
+void WatchFolder::run(std::stop_token) {
     // The watcher needs ReadDirectoryChangesW, which is Windows-only.  MonoSect
     // is a Windows product, so this is the only path that matters; the class is
     // still compiled elsewhere so that code driving it links, and it reports the

@@ -34,11 +34,11 @@
 #include "core/WatchReadiness.hpp"
 
 #include <atomic>
-#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -54,6 +54,7 @@ struct WatchFolderStats {
     std::uint64_t rescans = 0;
     std::uint64_t bufferOverflows = 0;
     std::uint64_t candidatesSeen = 0;
+    std::uint64_t readinessChecks = 0;
     std::uint64_t filesAccepted = 0;
     std::uint64_t rejected = 0;
     std::string lastError;
@@ -91,17 +92,15 @@ public:
     void setSettlingSeconds(double seconds);
 
 private:
-    void run();
-    void rescanDirectory();
+    void run(std::stop_token stop);
+    void rescanDirectory(std::stop_token stop);
     /// Registers a path as a candidate, unless it is already known or is not a
     /// media file.
     void addCandidate(const std::filesystem::path& path);
-    void evaluate(std::uint64_t nowTicks);
+    void evaluate(std::stop_token stop);
     [[nodiscard]] WatchCandidate observe(const std::filesystem::path& path) const;
-    [[nodiscard]] std::uint64_t nowTicks() const;
 
     mutable std::mutex mutex_;
-    std::condition_variable wake_;
     Callback callback_;
     std::filesystem::path folder_;
     ReadinessSettings settings_{};
@@ -113,11 +112,10 @@ private:
         ReadinessHistory history;
         std::string reason = "not examined yet";
     };
-    std::map<std::string, PendingEntry> pending_;
+    std::map<std::filesystem::path, PendingEntry> pending_;
     WatchFolderStats stats_{};
     std::atomic<bool> running_{false};
-    std::atomic<bool> stopRequested_{false};
-    std::thread worker_;
+    std::jthread worker_;
 };
 
 } // namespace monosect::core

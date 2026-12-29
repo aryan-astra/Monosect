@@ -520,7 +520,8 @@ public:
         double nextPreferenceCheck = 0;
         bool animate = false;
         while (!glfwWindowShouldClose(window_)) {
-            const bool active = !controller_ || controller_->jobRunning() || controller_->mergeRunning();
+            const bool active = controller_ ? controller_->jobRunning() || controller_->mergeRunning()
+                                            : bootstrapRunning_.load();
             if (first || (smokeTest && controller_)) {
                 glfwPollEvents();
             } else {
@@ -596,7 +597,9 @@ public:
         if (controller_->mergeVisible()) {
             for (const auto& path : paths) { controller_->addMergeInput(path); }
         } else {
-            for (const auto& path : paths) { controller_->addSource(path); }
+            int last = 0;
+            for (const auto& path : paths) { last = controller_->addSource(path, false); }
+            if (last) { controller_->select(last); }
             controller_->probeSelectedAsync();
         }
     }
@@ -1482,11 +1485,12 @@ public:
         : watcher_(watcher), queueMutex_(queueMutex), accepted_(accepted) {}
 
     std::string startWatch(const std::string& folder, double settlingSeconds) override {
-        watcher_.setSettlingSeconds(settlingSeconds);
-        return watcher_.start(folder, [this](const std::filesystem::path& file) {
+        ReadinessSettings settings;
+        settings.settlingSeconds = settlingSeconds;
+        return watcher_.start(std::filesystem::path(wideFromUtf8(folder)), [this](const std::filesystem::path& file) {
             std::lock_guard<std::mutex> guard(queueMutex_);
             accepted_.push_back(utf8FromPath(file));
-        });
+        }, settings);
     }
 
     void stopWatch() override { watcher_.stop(); }
@@ -1740,21 +1744,12 @@ private:
                 }
             }
         }
-        ImGui::SameLine();
         ImGui::SetNextItemWidth(-1.0f);
-        // Written back only when the field changed, for the same reason as the merge
-        // panel's fields: a buffer written every frame overrides anything else that
-        // sets this value, and a folder chosen with the button on the next line would
-        // otherwise take a frame to arrive.
-        const bool typedWatchFolder = ImGui::InputText("##watchfolder", watchFolderBuffer_, sizeof(watchFolderBuffer_));
-        if (typedWatchFolder) {
-            // The edit field is a char buffer because that is what ImGui wants; the
-            // watcher takes a std::string, so the conversion is explicit and happens
-            // here rather than through a cast somewhere less visible.
+        ImGui::InputTextWithHint("##watchfolder", "Folder path", watchFolderBuffer_, sizeof(watchFolderBuffer_));
+        // Switching a directory restarts the subscription. Do it once per edit.
+        if (ImGui::IsItemDeactivatedAfterEdit() && watchFolder_ != watchFolderBuffer_) {
             watchFolder_ = watchFolderBuffer_;
-            if (watchEnabled_) {
-                applyWatchSettings();
-            }
+            if (watchEnabled_) { applyWatchSettings(); }
         }
 
         if (motion_.checkbox("Queue new files from this folder", &watchEnabled_)) {
@@ -1771,18 +1766,16 @@ private:
             ImGui::EndTooltip();
         }
 
-        if (motion_.checkbox("Wait longer before accepting a file", &watchSettling_)) {
-            applyWatchSettings();
-        }
+        bool changed = motion_.checkbox("Custom settling time", &watchSettling_);
         if (watchSettling_) {
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::SliderFloat("##settling", &watchSettlingSlider_, 0.5f, 30.0f, "%.1f s")) {
-                watchSettlingSeconds_ = watchSettlingSlider_;
-                applyWatchSettings();
-            }
+            ImGui::SetNextItemWidth(-1.0f);
+            changed |= ImGui::SliderFloat("##settling", &watchSettlingSlider_, 0.5f, 30.0f, "%.1f s",
+                                          ImGuiSliderFlags_AlwaysClamp);
         }
-
+        if (changed && watcher_) { watcher_->setSettlingSeconds(settlingTime()); }
+        if (watchEnabled_ && watcher_ && !watcher_->running() && watchProblem_.empty()) {
+            watchProblem_ = watcher_->stats().lastError;
+        }
         if (!watchProblem_.empty()) {
             ImGui::TextColored(toneColor(StatusTone::Warning), "%s", watchProblem_.c_str());
         }
@@ -1793,7 +1786,7 @@ private:
             return;
         }
 
-        ImGui::Text("Watching %s", watchFolder_.c_str());
+        ImGui::TextWrapped("Watching %s", watchFolder_.c_str());
         // The pending list is the answer to "why has my file not been picked up
         // yet", so it is shown rather than summarised away.
         const std::vector<std::pair<std::string, std::string>> pending = watchSource_->pending();
@@ -1807,11 +1800,10 @@ private:
         }
     }
 
-    /// Starts or stops the watcher to match the panel's settings.
-    ///
-    /// Applied through one function because the settings are interdependent: turning
-    /// the folder off must stop the watch, and changing the settling interval while
-    /// watching must take effect immediately rather than at the next restart.
+    double settlingTime() const {
+        return watchSettling_ ? static_cast<double>(watchSettlingSlider_) : ReadinessSettings{}.settlingSeconds;
+    }
+
     void applyWatchSettings() {
         if (watchSource_ == nullptr) {
             return;
@@ -1821,7 +1813,7 @@ private:
             watchProblem_.clear();
             return;
         }
-        watchProblem_ = watchSource_->startWatch(watchFolder_, watchSettlingSeconds_);
+        watchProblem_ = watchSource_->startWatch(watchFolder_, settlingTime());
     }
 
     /// Moves files the watcher accepted into the queue, on the UI thread.
@@ -2408,11 +2400,7 @@ private:
     std::string watchFolder_;
     bool watchEnabled_ = false;
     bool watchSettling_ = false;
-    double watchSettlingSeconds_ = 2.0;
-    // ImGui's float slider needs a float; the watcher takes a double.  They are kept
-    // as two members rather than casting at the call site so the value the user is
-    // dragging and the value the watcher is given cannot drift apart.
-    float watchSettlingSlider_ = 2.0f;
+    float watchSettlingSlider_ = static_cast<float>(ReadinessSettings{}.settlingSeconds);
     std::string watchProblem_;
 
     std::jthread bootstrapThread_;

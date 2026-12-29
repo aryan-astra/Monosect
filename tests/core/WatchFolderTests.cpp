@@ -10,6 +10,16 @@
 
 #include "core/WatchReadiness.hpp"
 
+#if defined(_WIN32)
+#include "core/Utf8Path.hpp"
+#include "engine/JobStore.hpp"
+#include "engine/WatchFolder.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <thread>
+#endif
+
 using namespace monosect::core;
 using namespace monosect::test;
 
@@ -155,3 +165,86 @@ MONOSECT_TEST(the_extension_list_covers_the_capability_matrix) {
     CHECK(std::is_sorted(all.begin(), all.end()));
     CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
 }
+
+#if defined(_WIN32)
+namespace {
+
+template<class Predicate>
+bool waitForWatch(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) { return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+} // namespace
+
+MONOSECT_TEST(windows_watcher_limits_readiness_checks_and_applies_live_settings) {
+    using namespace std::chrono_literals;
+    const auto folder = std::filesystem::temp_directory_path() / makeJobId();
+    std::filesystem::create_directory(folder);
+    const auto file = folder / L"recording \u65e5\u672c.mp4";
+    std::vector<std::filesystem::path> delivered;
+    WatchFolder watcher;
+    ReadinessSettings settings;
+    settings.settlingSeconds = 30.0;
+    settings.minimumBytes = 1;
+    CHECK(watcher.start(folder, [&](const auto& path) { delivered.push_back(path); }, settings).empty());
+    CHECK(waitForWatch([&] { return watcher.stats().running; }));
+    std::ofstream(file, std::ios::binary).put('x');
+    CHECK(waitForWatch([&] { return watcher.stats().readinessChecks > 0; }));
+    const auto pending = watcher.pending();
+    CHECK_EQ(1u, pending.size());
+    if (!pending.empty()) { CHECK_EQ(utf8FromPath(file), pending.front().first); }
+
+    // An always-signalled timer used to probe thousands of times per second.
+    const auto start = std::chrono::steady_clock::now();
+    const auto initial = watcher.stats().readinessChecks;
+    std::this_thread::sleep_for(150ms);
+    const auto extra = watcher.stats().readinessChecks - initial;
+    const auto ticks = (std::chrono::steady_clock::now() - start) / 500ms;
+    CHECK(extra <= static_cast<std::uint64_t>(ticks) + 1);
+    CHECK_EQ(0u, watcher.stats().filesAccepted);
+
+    // No new notification or restart is needed to finish a pending file.
+    watcher.setSettlingSeconds(0.1);
+    CHECK(waitForWatch([&] { return watcher.stats().filesAccepted == 1; }));
+    CHECK(watcher.pending().empty());
+    const auto acceptedChecks = watcher.stats().readinessChecks;
+    std::this_thread::sleep_for(600ms);
+    CHECK_EQ(acceptedChecks, watcher.stats().readinessChecks);
+    watcher.stop();
+    CHECK(watcher.stats().lastError.empty());
+    CHECK_EQ(1u, delivered.size());
+    if (!delivered.empty()) { CHECK_EQ(file, delivered.front()); }
+    std::filesystem::remove(file);
+    std::filesystem::remove(folder);
+}
+
+MONOSECT_TEST(windows_watcher_drops_removed_candidates_and_stops_with_a_pending_read) {
+    const auto folder = std::filesystem::temp_directory_path() / makeJobId();
+    std::filesystem::create_directory(folder);
+    const auto file = folder / "partial.mkv";
+    WatchFolder watcher;
+    const auto ignore = [](const auto&) {};
+    CHECK(watcher.start(folder, ignore).empty());
+    CHECK(waitForWatch([&] { return watcher.stats().running; }));
+    std::ofstream(file, std::ios::binary).put('x');
+    CHECK(waitForWatch([&] { return !watcher.pending().empty(); }));
+    CHECK(std::filesystem::remove(file));
+    CHECK(waitForWatch([&] { return watcher.pending().empty(); }));
+    CHECK_EQ(0u, watcher.stats().filesAccepted);
+
+    // Replacing an idle watch must wake and drain its outstanding Windows I/O.
+    CHECK(watcher.start(folder, ignore).empty());
+    CHECK(waitForWatch([&] { return watcher.stats().running; }));
+    watcher.stop();
+    watcher.stop();
+    CHECK(!watcher.running());
+    CHECK(!watcher.stats().running);
+    CHECK(watcher.stats().lastError.empty());
+    std::filesystem::remove(folder);
+}
+#endif
