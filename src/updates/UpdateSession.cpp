@@ -65,6 +65,11 @@ HANDLE lockSession(const fs::path& file, DWORD access, DWORD sharing) {
     return INVALID_HANDLE_VALUE;
 }
 
+struct Unlock {
+    HANDLE handle;
+    ~Unlock() { CloseHandle(handle); }
+};
+
 // Update.exe waits for the old process to exit, outliving its exclusive
 // session handle. Only the updater in this installation can replace our files.
 bool updaterRunning(const fs::path& updater) {
@@ -97,7 +102,7 @@ UpdateSession::UpdateSession(const fs::path& directory, std::string version, con
                              UpdateSchedule schedule)
     : lockFile_(directory.parent_path() / ".sessions"), disabledFile_(data / "disable-updates"),
       source_(source ? std::move(source) : Source(github)), update_(directory.parent_path(), std::move(version)) {
-    if (!managed(directory)) {
+    if (!recognized(directory)) {
         state_.message = "Open MonoSect from its installed or extracted folder to check for updates.";
         return;
     }
@@ -108,6 +113,12 @@ UpdateSession::UpdateSession(const fs::path& directory, std::string version, con
     if (applyingElsewhere_) { state_.message = "Another copy is installing an update."; return; }
     if (session_ == INVALID_HANDLE_VALUE) {
         state_.message = "Updates need a writable MonoSect folder.";
+        return;
+    }
+    // An updater or SDK probe may briefly make the layout unavailable.
+    // Keep this reader until exit so a peer cannot replace our running app.
+    if (!managed(directory)) {
+        state_.message = "Updates are unavailable. Check the MonoSect folder and reopen the app.";
         return;
     }
     state_ = disabled();
@@ -165,7 +176,7 @@ void UpdateSession::run(UpdateSchedule schedule) {
         lock.unlock();
 
         UpdateSnapshot result;
-        try { result = performCheck(stop, automatic); }
+        try { result = performCheck(stop, automatic, schedule.writerTimeout); }
         catch (...) { result = errorState("Update failed. Check your connection and try again."); }
 
         lock.lock();
@@ -183,19 +194,24 @@ void UpdateSession::run(UpdateSchedule schedule) {
     }
 }
 
-UpdateSnapshot UpdateSession::performCheck(std::stop_token stop, bool automatic) {
+UpdateSnapshot UpdateSession::performCheck(std::stop_token stop, bool automatic,
+                                           std::chrono::milliseconds writerTimeout) {
     // Wait interruptibly for a peer to finish staging. The last open copy
     // independently checks the feed and the bytes already present on disk.
+    const auto deadline = std::chrono::steady_clock::now() + writerTimeout;
     HANDLE writer;
     while ((writer = lockSession(lockFile_, GENERIC_WRITE, FILE_SHARE_READ)) == INVALID_HANDLE_VALUE) {
         if (GetLastError() != ERROR_SHARING_VIOLATION) { return errorState("Update cache unavailable."); }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return errorState("Another copy is using the update cache. Close it and try again.");
+        }
         std::unique_lock lock(mutex_);
-        if (wake_.wait_for(lock, 500ms, [&] { return stop.stop_requested(); })) { return {}; }
+        if (wake_.wait_until(lock, (std::min)(deadline, now + 500ms), [&] { return stop.stop_requested(); })) {
+            return {};
+        }
     }
-    struct Unlock {
-        HANDLE handle;
-        ~Unlock() { CloseHandle(handle); }
-    } unlock{writer};
+    Unlock unlock{writer};
     if (stop.stop_requested()) { return {}; }
     if (automatic && !automaticAllowed(disabledFile_)) { return disabled(); }
     if (!update_.open(source_())) {
@@ -208,7 +224,7 @@ UpdateSnapshot UpdateSession::performCheck(std::stop_token stop, bool automatic)
         state_ = progress;
         state_.automatic = enabled;
         state_.busy = true;
-    });
+    }, [&] { return !automatic || automaticAllowed(disabledFile_); });
     if (automatic && !automaticAllowed(disabledFile_)) { return disabled(); }
     return result;
 }
@@ -249,23 +265,49 @@ void UpdateSession::stop() {
     if (worker_.joinable()) { worker_.join(); }
 }
 
+bool UpdateSession::reserveForExit() {
+    const auto state = snapshot();
+    if (state.phase != UpdatePhase::Ready || session_ == INVALID_HANDLE_VALUE ||
+        (state.automatic && !automaticAllowed(disabledFile_))) {
+        return false;
+    }
+    if (reserved_) { return true; }
+
+    // Windows cannot upgrade the sharing mode of an open file. Serialize
+    // every handoff so a competing exit cannot slip into the short interval
+    // between releasing our reader and taking (or failing to take) exclusivity.
+    const auto root = lockFile_.parent_path();
+    if (!managed(root / "current")) { return false; }
+    const auto guard = CreateFileW((root / ".sessions.handoff").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (guard == INVALID_HANDLE_VALUE) { return false; }
+    Unlock releaseGuard{guard};
+    if (updaterRunning(root / "Update.exe")) { return false; }
+    // Check write permission and take the staging slot before dropping the
+    // reader. A download already in progress must keep both windows open.
+    const auto writer = lockSession(lockFile_, GENERIC_WRITE, FILE_SHARE_READ);
+    if (writer == INVALID_HANDLE_VALUE) { return false; }
+    CloseHandle(session_);
+    CloseHandle(writer);
+    session_ = lockSession(lockFile_, GENERIC_WRITE, 0);
+    if (session_ == INVALID_HANDLE_VALUE) {
+        session_ = lockSession(lockFile_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        return false;
+    }
+    reserved_ = true;
+    return true;
+}
+
 void UpdateSession::finish() noexcept {
     try {
         if (!worker_.joinable()) { return; }
         stop();
-        bool automatic;
+        const bool apply = reserveForExit();
         {
             std::lock_guard lock(mutex_);
-            if (state_.phase != UpdatePhase::Ready || !update_.ready()) { return; }
-            automatic = state_.automatic;
-            state_ = {};
+            if (state_.phase == UpdatePhase::Ready) { state_ = {}; }
         }
-        // A second copy can turn off automatic updates after this one staged
-        // a package. Respect that opt-out even if this is the last window.
-        if (automatic && !automaticAllowed(disabledFile_)) { return; }
-        CloseHandle(session_);
-        session_ = lockSession(lockFile_, GENERIC_WRITE, 0);
-        if (session_ != INVALID_HANDLE_VALUE) { update_.applyOnExit(); }
+        if (apply) { update_.applyOnExit(); }
     } catch (...) {
         // Offline, missing or modified files must never interrupt shutdown.
     }

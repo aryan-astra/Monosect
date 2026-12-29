@@ -190,6 +190,7 @@ UpdateSnapshot waitUntil(UpdateSession& session, auto condition) {
 // source is replaced. Its worker, progress callback and file writes are real.
 struct PausedDownload {
     std::string feed;
+    bool pauseFeed = false;
     std::promise<void> resume;
     std::future<void> gate = resume.get_future();
     std::atomic<int> checks = 0;
@@ -200,6 +201,7 @@ struct PausedDownload {
             [](void* context, const char*) {
                 auto& value = *static_cast<PausedDownload*>(context);
                 ++value.checks;
+                if (value.pauseFeed) { (void)value.gate.wait_for(5s); }
                 return value.feed.data();
             },
             [](void*, char*) {}, // the feed buffer belongs to the fixture
@@ -247,6 +249,49 @@ void testNotifications(const fs::path& root) {
     session.setAutomatic(false);
     session.finish();
     require(!session.ready() && !session.busy(), "Disabling updates left an installation armed");
+}
+
+void testPeerOptOutAndReservation(const fs::path& root) {
+    const auto cached = root / "packages/MonoSect.Desktop-2.1.1-win-x64-full.nupkg";
+    fs::remove(cached);
+    fs::remove(root / "disable-updates");
+    PausedDownload fixture;
+    fixture.pauseFeed = true;
+    std::ifstream feed(root / "feed/releases.win-x64.json");
+    std::getline(feed, fixture.feed);
+    auto source = [&] { return fixture.source(); };
+    UpdateSession session(root / "current", "2.1.0", root, source);
+    waitUntil(session, [&](const auto& s) { return s.phase == UpdatePhase::Checking && fixture.checks == 1; });
+    writeFile(root / "disable-updates", "");
+    fixture.resume.set_value();
+    const auto optedOut = waitUntil(session, [](const auto& s) { return !s.busy; });
+    require(optedOut.phase == UpdatePhase::Disabled && !optedOut.automatic &&
+            fixture.downloads == 0 && !fs::exists(cached), "Started an automatic download after another copy opted out");
+    require(!session.reserveForExit(), "Reserved a handoff without a verified package");
+
+    session.check();
+    const auto staged = waitUntil(session, [](const auto& s) { return !s.busy; });
+    require(staged.phase == UpdatePhase::Ready && !staged.automatic && fixture.downloads == 1,
+            "An explicit download was blocked by the saved automatic preference");
+    const auto lock = root / ".sessions";
+    {
+        UpdateSession peer(root / "current", "2.1.0", root, source);
+        require(!session.reserveForExit() && session.ready(), "Reserved an installation while a peer was open");
+    }
+    const auto writer = CreateFileW(lock.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(writer != INVALID_HANDLE_VALUE, "Could not simulate an active download");
+    const bool reservedWhileWriting = session.reserveForExit();
+    CloseHandle(writer);
+    require(!reservedWhileWriting && session.ready(), "Reserved while a download was active");
+    require(CreateFileW(lock.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) ==
+                INVALID_HANDLE_VALUE, "Reservation failure dropped the session reader");
+    require(session.reserveForExit() && session.reserveForExit(), "Could not retain an exclusive reservation");
+    UpdateSession late(root / "current", "2.1.0", root, source);
+    require(late.applyingElsewhere(), "A new window entered during a reserved handoff");
+    writeFile(cached, "modified package"); // force rejection before any updater process can be started
+    session.finish();
+    require(!session.ready() && !session.busy(), "A reserved handoff remained armed after shutdown");
 }
 
 void testSchedule(const fs::path& root) {
@@ -297,8 +342,16 @@ void testSessions(const fs::path& root) {
     auto exclusive = [&] {
         return CreateFileW(lock.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     };
+    writeFile(root / ".velopack_dir_test", "SDK probe");
     {
-        UpdateSession first(root / "current", "2.1.0", root, offline);
+        UpdateSession unavailable(root / "current", "2.1.0", root, offline);
+        require(UpdateSession::recognized(root / "current") && !UpdateSession::managed(root / "current") &&
+                unavailable.snapshot().phase == UpdatePhase::Unavailable && exclusive() == INVALID_HANDLE_VALUE,
+                "An unavailable updater left a running copy unprotected");
+    }
+    fs::remove(root / ".velopack_dir_test");
+    {
+        UpdateSession first(root / "current", "2.1.0", root, offline, {6h, 15min, 40ms});
         require(!first.automatic() && !first.busy(), "Ignored the saved update preference");
         UpdateSession second(root / "current", "2.1.0", root, offline);
         require(!second.applyingElsewhere(), "Blocked a second ordinary session");
@@ -308,7 +361,11 @@ void testSessions(const fs::path& root) {
         require(peer != INVALID_HANDLE_VALUE, "Could not lock the download slot");
         second.check();
         second.finish();
+        first.check();
+        const auto timedOut = waitUntil(first, [](const auto& s) { return !s.busy; });
         CloseHandle(peer);
+        require(timedOut.phase == UpdatePhase::Error && timedOut.message.find("try again") != std::string::npos &&
+                attempts == 0, "A stuck download slot did not produce a retryable timeout");
         require(!second.ready() && !second.busy() && attempts == 0, "Closing did not release a queued update check");
         first.setAutomatic(true);
         auto failed = waitUntil(first, [](const auto& s) { return !s.busy; });
@@ -339,6 +396,7 @@ int main() try {
     } cleanup{root};
     testUpdates(root);
     testNotifications(root);
+    testPeerOptOutAndReservation(root);
     testSchedule(root);
     testSessions(root);
     return 0;

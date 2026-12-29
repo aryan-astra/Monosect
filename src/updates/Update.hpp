@@ -30,9 +30,11 @@ public:
         : root_(std::move(root)), current_(std::move(currentVersion)) {}
 
     using Report = std::function<void(const UpdateSnapshot&)>;
+    static bool recognized(const std::filesystem::path& directory);
     static bool managed(const std::filesystem::path& directory);
     bool open(vpkc_update_source_t* source, vpkc_locator_config_t* locator = nullptr);
-    UpdateSnapshot prepare(std::stop_token closing, const Report& report);
+    UpdateSnapshot prepare(std::stop_token closing, const Report& report,
+                           const std::function<bool()>& allowDownload = {});
     std::string checkAndDownload(std::stop_token closing = {}) { return prepare(closing, {}).message; }
     bool ready() const { return !updaterHash_.empty(); }
     bool applyOnExit();

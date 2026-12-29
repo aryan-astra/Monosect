@@ -119,13 +119,15 @@ struct DownloadProgress {
 };
 } // namespace
 
+bool Update::recognized(const fs::path& directory) {
+    const auto root = directory.parent_path();
+    return directory.filename() == "current" && root.has_filename() && plainDirectory(root) &&
+           plainDirectory(directory) && plainFile(directory / "Monosect.exe") && plainFile(directory / "sq.version");
+}
+
 bool Update::managed(const fs::path& directory) {
     const auto root = directory.parent_path();
-    if (directory.filename() != "current" || !root.has_filename() || !plainDirectory(root) ||
-        !plainDirectory(directory) || !plainFile(directory / "Monosect.exe") ||
-        !plainFile(directory / "sq.version") || !privateFile(root / "Update.exe")) {
-        return false;
-    }
+    if (!recognized(directory) || !privateFile(root / "Update.exe")) { return false; }
     // Startup can prune old packages and creates a temporary writability
     // probe. Neither path may redirect SDK writes outside this folder.
     const auto packages = root / "packages";
@@ -182,7 +184,8 @@ bool Update::verifiedPackage() const {
     return core::sha256HexOfFile(file) == expected;
 }
 
-UpdateSnapshot Update::prepare(std::stop_token closing, const Report& report) {
+UpdateSnapshot Update::prepare(std::stop_token closing, const Report& report,
+                               const std::function<bool()>& allowDownload) {
     updaterHash_.clear();
     if (!manager_) { return failure("Open MonoSect from its installed or extracted folder."); }
     if (closing.stop_requested()) { return {}; }
@@ -226,6 +229,11 @@ UpdateSnapshot Update::prepare(std::stop_token closing, const Report& report) {
         if (report) { report(download.state); }
         if (closing.stop_requested()) { return {}; }
         vpkc_update_info_t full{asset, nullptr, nullptr, 0, false};
+        // A peer may have opted out during the feed check. The SDK cannot
+        // interrupt a download once it has started.
+        if (allowDownload && !allowDownload()) {
+            return {UpdatePhase::Disabled, {}, -1, "Automatic updates are off."};
+        }
         if (!vpkc_download_updates(manager_.get(), &full, DownloadProgress::onProgress, &download)) {
             return failure("Update download failed. Try again later.");
         }
