@@ -215,17 +215,15 @@ const std::vector<HelpTopic>& topicList() {
             HelpTopicId::Merge,
             "merge",
             "Merging parts",
-            "Merging joins files that carry the same streams, by copying - and refuses anything else instead of "
-            "producing a file that breaks halfway through.",
-            "Before writing, every input is probed and the streams are compared (codec, profile, level, pixel format, "
-            "dimensions, sample rate, channels, time base, display rotation). A difference is reported in words and "
-            "the merge stops; nothing is written.\n"
-            "After writing, the result is verified against the inputs: the same streams, the same number of packets, "
-            "every packet byte-identical (the first packet after a junction may carry the next input's parameter sets "
-            "in band, which is redundant data the container already holds), and the decoded video frames identical in "
-            "order.",
-            "Merging five parts of a split reproduces the source's 250 decoded frames exactly; the container is "
-            "0.06 s longer because the last packet of every part ends one audio frame later.",
+            "Merge combines compatible files in the order shown. Select a file and use Up or Down to move it.",
+            "Choose a name with the first file's container extension. Check compatibility compares stream order, "
+            "codecs, timing and track properties before writing. If a file differs, review the explanation and "
+            "replace or convert that file first.\n"
+            "MonoSect checks streams, packet counts, packet content where available and the combined duration. "
+            "Review any warnings about unavailable packet data. Full decode check also compares decoded video "
+            "frames in order. Audio decoding can vary at a join even when the encoded packets match.",
+            "After a verified split, use Merge these parts to load them in sequence. Playback timing can differ "
+            "slightly at keyframes and audio packet boundaries.",
             {"verification", "preservation-modes"},
         },
         {

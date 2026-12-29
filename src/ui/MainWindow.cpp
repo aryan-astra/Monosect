@@ -2,6 +2,7 @@
 #include "ui/MainWindow.hpp"
 
 #include "core/Bytes.hpp"
+#include "core/OutputNaming.hpp"
 #include "core/DependencyPin.hpp"
 #include "core/Utf8Path.hpp"
 #include "engine/FFmpegBootstrap.hpp"
@@ -545,6 +546,7 @@ public:
         }
         if (controller_->mergeVisible()) {
             for (const auto& path : paths) { controller_->addMergeInput(path); }
+            suggestMergeName();
         } else {
             int last = 0;
             for (const auto& path : paths) { last = controller_->addSource(path, false); }
@@ -697,7 +699,7 @@ private:
         if (controller_->mergeVisible()) {
             const auto& merge = controller_->merge();
             return merge.inputs.size() >= 2 && mergeOutputBuffer_[0] && mergeNameBuffer_[0] &&
-                   (preview || merge.planned);
+                   !merge.succeeded && (preview || merge.planned);
         }
         return controller_->selected() && controller_->validate().valid;
     }
@@ -1707,7 +1709,7 @@ private:
             ImGui::TextUnformatted(part.verificationSummary.c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
         });
-        if (motion_.button("Open the output folder")) {
+        if (motion_.button("Open folder")) {
             // The destination field may already point at the next split.
             const auto& folder = snapshot.plan && !snapshot.plan->outputDirectory.empty()
                                      ? snapshot.plan->outputDirectory : controller_->outputDirectory();
@@ -1720,6 +1722,17 @@ private:
                 // and the user is told nothing.  See core/Utf8Path.hpp.
                 ::ShellExecuteW(nullptr, L"open", wideFromUtf8(folder).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
+        }
+        if (idle() && snapshot.verified && snapshot.parts.size() > 1) {
+            if (ImGui::GetContentRegionAvail().x > ImGui::GetFontSize() * 18) { ImGui::SameLine(); }
+            ImGui::BeginDisabled(!controller_->merge().inputs.empty());
+            if (motion_.button("Merge these parts") && controller_->queueVerifiedPartsForMerge()) {
+                enterMerge();
+                suggestMergeName();
+            }
+            tooltip(controller_->merge().inputs.empty() ? "Load the verified parts in sequence"
+                                                        : "Clear the existing Merge queue first");
+            ImGui::EndDisabled();
         }
     }
 
@@ -1859,129 +1872,176 @@ private:
     std::atomic<bool> workerFinished_{true};
 };
 
-/// Join several files into one, without re-encoding.
-    ///
-    /// The order of the list is the join order and is not cosmetic - a
-    /// concatenation plays in the order given - so it is editable here rather than
-    /// left to a file dialog that always returns alphabetical order.
-    ///
-    /// The panel refuses to start a merge before it has planned one, for the same
-    /// reason the split panel does: a merge of files whose codecs differ fails
-    /// seconds later, and a plan states that up front with the actual difference.
-    void drawMergePanel() {
-        const MergeSession& merge = controller_->merge();
-        const bool busy = controller_->mergeRunning() || controller_->jobRunning();
-        ImGui::BeginDisabled(busy);
+    // Keep a file name chosen by the user. Update the suggestion only when
+    // the first input changes, including when an item is moved or removed.
+    void suggestMergeName() {
+        const auto& paths = controller_->merge().inputs;
+        if (paths.empty()) { mergeIndex_ = 0; }
+        else { mergeIndex_ = std::min(mergeIndex_, paths.size() - 1); }
+        if (mergeNameEdited_) { return; }
+        const auto name = paths.empty() ? std::string{} : "joined." + suggestedMergeExtension(paths.front());
+        std::snprintf(mergeNameBuffer_, sizeof(mergeNameBuffer_), "%s", name.c_str());
+        controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
+    }
 
-        ImGui::SeparatorText("Merge");
-        ImGui::TextWrapped("Drop files here or choose Add files. Files join in the order shown.");
-
-        // Apply a single edit after drawing so row indexes stay valid.
-        std::optional<std::size_t> edit;
-        int direction = 0;
-        for (std::size_t i = 0; i < merge.inputs.size(); ++i) {
-            ImGui::PushID(static_cast<int>(i));
-            ImGui::BeginDisabled(i == 0);
-            if (ImGui::SmallButton("Up")) { edit = i; direction = -1; }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(i + 1 == merge.inputs.size());
-            if (ImGui::SmallButton("Down")) { edit = i; direction = 1; }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Remove")) { edit = i; }
-            ImGui::SameLine();
-            ImGui::TextWrapped("%zu. %s", i + 1, merge.inputs[i].c_str());
-            ImGui::PopID();
-        }
-        if (edit) {
-            if (direction) { controller_->moveMergeInput(*edit, direction); }
-            else { controller_->removeMergeInput(*edit); }
-        }
-        if (merge.inputs.size() < 2) {
-            ImGui::TextDisabled("A merge needs at least two files.");
-        }
-
-        if (motion_.button("Add files...")) {
+    void drawMergeQueue() {
+        const auto& paths = controller_->merge().inputs;
+        const auto count = paths.size();
+        const float font = ImGui::GetFontSize();
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        const float h = ImGui::GetFrameHeight();
+        ImGui::PushFont(appearance_.strong);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Merge queue   ·   %zu", count);
+        ImGui::PopFont();
+        ImGui::SameLine(right - 5.4f * font);
+        if (iconButton(motion_, "##merge-add", "Add", Symbol::Plus, {5.4f * font, h}, false, "Add files   Ctrl+O")) {
             chooseFiles();
         }
+        hint("Select a file to change the order.");
+        const float row = std::round(font * 2.2f);
+        const float height = std::min<std::size_t>(paths.size(), 9) * row + 4;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ImGui::BeginChild("##sequence", {0, height});
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(paths.size()), row);
+        if (scrollMerge_) { clipper.IncludeItemByIndex(static_cast<int>(mergeIndex_)); }
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const auto index = static_cast<std::size_t>(i);
+                const auto& path = paths[index];
+                const auto pos = ImGui::GetCursorScreenPos();
+                ImGui::PushID(i);
+                if (ImGui::Selectable("##clip", mergeIndex_ == index, 0, {0, row})) { mergeIndex_ = index; }
+                const float y = pos.y + (row - font) * 0.5f;
+                auto* draw = ImGui::GetWindowDrawList();
+                const auto number = std::to_string(i + 1);
+                draw->AddText({pos.x + 0.55f * font, y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), number.c_str());
+                const auto file = path.c_str() + (path.find_last_of("\\/") + 1);
+                draw->AddText({pos.x + 3.3f * font, y}, ImGui::GetColorU32(ImGuiCol_Text), file);
+                tooltip(path);
+                if (scrollMerge_ && index == mergeIndex_) { ImGui::SetScrollHereY(0.5f); }
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        scrollMerge_ = false;
+
+        int move = 0;
+        ImGui::BeginDisabled(mergeIndex_ == 0);
+        if (motion_.button("Up")) { move = -1; }
+        ImGui::EndDisabled();
         ImGui::SameLine();
-        if (motion_.button("Clear")) {
+        ImGui::BeginDisabled(mergeIndex_ + 1 >= paths.size());
+        if (motion_.button("Down")) { move = 1; }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool remove = motion_.button("Remove");
+        if (ImGui::GetContentRegionAvail().x > font * 5.4f) { ImGui::SameLine(right - 5 * font); }
+        const bool clear = motion_.button("Clear", {5 * font, h});
+        if (move) {
+            controller_->moveMergeInput(mergeIndex_, move);
+            if (move < 0) { --mergeIndex_; } else { ++mergeIndex_; }
+        } else if (remove) {
+            controller_->removeMergeInput(mergeIndex_);
+        } else if (clear) {
             controller_->clearMergeInputs();
         }
-
-        ImGui::SeparatorText("Output");
-        ImGui::TextUnformatted("Folder:");
-        ImGui::SetNextItemWidth(-1.0f);
-        const bool typedFolder = ImGui::InputText("##mergeout", mergeOutputBuffer_, sizeof(mergeOutputBuffer_));
-        ImGui::TextUnformatted("File name with extension");
-        ImGui::SetNextItemWidth(-1.0f);
-        const bool typedName = ImGui::InputText("##mergename", mergeNameBuffer_, sizeof(mergeNameBuffer_));
-        if (typedFolder || typedName) {
-            controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
+        if (move || remove || clear) {
+            suggestMergeName();
+            scrollMerge_ = !paths.empty();
         }
-        if (motion_.button("Choose a folder...")) {
-            const std::string folder = chooseFolderDialog(L"Write the merged file here", nativeWindow());
+    }
+
+    void drawMergeDestination() {
+        const MergeSession& merge = controller_->merge();
+        const float h = ImGui::GetFrameHeight();
+        section("Destination");
+        ImGui::BeginDisabled(!idle());
+        ImGui::TextUnformatted("File name");
+        ImGui::SetNextItemWidth(-1);
+        bool changed = ImGui::InputText("##mergename", mergeNameBuffer_, sizeof(mergeNameBuffer_));
+        if (changed) { mergeNameEdited_ = mergeNameBuffer_[0] != 0; }
+        ImGui::TextUnformatted("Folder");
+        ImGui::SetNextItemWidth(-h - ImGui::GetStyle().ItemSpacing.x);
+        changed |= ImGui::InputText("##mergeout", mergeOutputBuffer_, sizeof(mergeOutputBuffer_));
+        tooltip(mergeOutputBuffer_);
+        ImGui::SameLine();
+        if (iconButton(motion_, "##merge-folder", nullptr, Symbol::Folder, {h, h}, false, "Choose output folder")) {
+            const auto folder = chooseFolderDialog(L"Choose a folder for the merged file", nativeWindow());
             if (!folder.empty()) {
                 std::snprintf(mergeOutputBuffer_, sizeof(mergeOutputBuffer_), "%s", folder.c_str());
-                controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_);
+                changed = true;
             }
         }
-
-        if (!merge.planProblem.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
-            ImGui::TextWrapped("%s", merge.planProblem.c_str());
-            ImGui::PopStyleColor();
-        }
-        if (merge.planned && !merge.planSummary.empty() && ImGui::TreeNode("Merge plan details")) {
-            ImGui::TextWrapped("%s", merge.planSummary.c_str());
-            ImGui::TreePop();
-        }
-
+        if (changed) { controller_->setMergeDestination(mergeOutputBuffer_, mergeNameBuffer_); }
+        ImGui::Spacing();
+        if (motion_.checkbox("Full decode check", &verifyDecode_)) { applySettingsToController(); }
+        tooltip("Also decode the output and compare video frames with the inputs. This takes longer and applies to future jobs.");
         ImGui::EndDisabled();
+
+        ImGui::Spacing();
         if (controller_->mergeRunning()) {
             motion_.busy(merge.headline.c_str());
-            if (motion_.button(controller_->preparing() ? "Cancel preview" : "Cancel merge")) {
+            ImGui::BeginDisabled(controller_->cancelling());
+            if (motion_.button(controller_->preparing() ? "Cancel check" : "Cancel merge")) {
                 controller_->requestMergeCancel();
             }
+            ImGui::EndDisabled();
+        } else if (merge.succeeded) {
+            ImGui::TextColored(toneColor(merge.verified ? StatusTone::Good : StatusTone::Warning),
+                               "%s", merge.verified ? "Merged and verified" : "Merged without verification");
+            auto detail = formatBytesShort(merge.fileSizeBytes);
+            if (merge.durationKnown) { detail += "   ·   " + formatDuration(merge.duration); }
+            ImGui::TextUnformatted(detail.c_str());
+            tooltip(merge.path);
+            if (primaryButton(motion_, "Open output folder", {-1, h * 1.25f}, appearance_.strong)) {
+                const auto folder = std::filesystem::path(wideFromUtf8(merge.path)).parent_path();
+                if (!folder.empty()) { ::ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+            }
         } else {
-            ImGui::BeginDisabled(busy || merge.inputs.size() < 2 || !mergeOutputBuffer_[0] || !mergeNameBuffer_[0]);
-            if (motion_.button("Preview")) {
-                controller_->previewMergeAsync(mergeOutputBuffer_, mergeNameBuffer_);
+            if (merge.inputs.size() < 2) { hint("Add at least two files to merge."); }
+            else if (merge.planned) {
+                ImGui::TextColored(toneColor(StatusTone::Good), "Compatible   ·   Stream copy");
+            } else {
+                hint("Check the streams and timing before saving.");
             }
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!merge.planned);
-            if (motion_.button("Join files")) {
-                controller_->startMerge();
-            }
-            ImGui::EndDisabled();
+            const bool preview = !merge.planned;
+            ImGui::BeginDisabled(!canRun(preview));
+            if (primaryButton(motion_, preview ? "Check compatibility" : "Merge files",
+                              {-1, h * 1.25f}, appearance_.strong)) { runAction(preview); }
+            tooltip(preview ? "Check without writing files   Ctrl+Enter" : "Merge and verify   F5");
             ImGui::EndDisabled();
         }
-
-        if (!merge.message.empty()) {
-            ImGui::SeparatorText("Result");
-            ImGui::TextWrapped("%s", merge.message.c_str());
-            if (merge.succeeded && !merge.path.empty()) {
-                ImGui::Text("Verified: %s", merge.verified ? "yes" : "no");
-                if (motion_.button("Open the output folder")) {
-                    // Built from the UTF-8 bytes, not through path(const std::string&),
-                    // which would decode them as the ANSI code page and mangle any path
-                    // outside ASCII - the very filenames this product guarantees to
-                    // handle.
-                    const std::filesystem::path folder =
-                        std::filesystem::path(wideFromUtf8(merge.path)).parent_path();
-                    if (!folder.empty()) {
-                        ::ShellExecuteW(nullptr, L"open", folder.wstring().c_str(), nullptr, nullptr,
-                                        SW_SHOWNORMAL);
-                    }
-                }
-            }
+        if (!merge.planProblem.empty() || (!merge.succeeded && !merge.message.empty())) {
+            ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
+            ImGui::TextWrapped("%s", merge.planProblem.empty() ? merge.message.c_str() : merge.planProblem.c_str());
+            ImGui::PopStyleColor();
         }
-        for (const std::string& warning : merge.warnings) {
+        for (const auto& warning : merge.warnings) {
             ImGui::PushStyleColor(ImGuiCol_Text, toneColor(StatusTone::Warning));
             ImGui::TextWrapped("%s", warning.c_str());
             ImGui::PopStyleColor();
         }
+    }
+
+    void drawMergePanel() {
+        const bool wide = ImGui::GetContentRegionAvail().x >= 45 * ImGui::GetFontSize();
+        const bool columns = wide && ImGui::BeginTable("##merge-layout", 2,
+            ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV);
+        if (columns) {
+            ImGui::TableSetupColumn("Queue", ImGuiTableColumnFlags_WidthStretch, 1.1f);
+            ImGui::TableSetupColumn("Destination", ImGuiTableColumnFlags_WidthStretch, 1);
+            ImGui::TableNextColumn();
+        }
+        ImGui::BeginDisabled(!idle());
+        drawMergeQueue();
+        ImGui::EndDisabled();
+        if (columns) { ImGui::TableNextColumn(); }
+        else { ImGui::Spacing(); }
+        drawMergeDestination();
+        if (columns) { ImGui::EndTable(); }
     }
 
     /// Watch a folder and ingest whatever lands in it.
@@ -2368,7 +2428,12 @@ private:
         ImGui::SeparatorText("Technical details");
         if (controller_->mergeVisible()) {
             const auto& merge = controller_->merge();
-            ImGui::TextWrapped("Stream copy   /   %zu inputs", merge.inputs.size());
+            ImGui::TextWrapped("Stream copy   ·   %zu inputs", merge.inputs.size());
+            if (!merge.planSummary.empty() && ImGui::TreeNode("Compatibility report")) {
+                ImGui::TextWrapped("%s", merge.planSummary.c_str());
+                ImGui::TreePop();
+            }
+            for (const auto& finding : merge.findings) { ImGui::TextWrapped("%s", finding.c_str()); }
             if (merge.succeeded) {
                 ImGui::TextWrapped("%s", formatBytesExact(merge.fileSizeBytes).c_str());
                 if (merge.durationKnown) { ImGui::Text("Duration  %s s", rationalToString(merge.duration).c_str()); }
@@ -2725,6 +2790,9 @@ private:
     char watchFolderBuffer_[kPathBufferSize] = {};
     char mergeOutputBuffer_[kPathBufferSize] = {};
     char mergeNameBuffer_[256] = {};
+    bool mergeNameEdited_ = false;
+    bool scrollMerge_ = false;
+    std::size_t mergeIndex_ = 0;
     char historyFilter_[64] = {};
     const HelpTopic* lastTopic_ = nullptr;
     char helpQueryBuffer_[128] = {};
