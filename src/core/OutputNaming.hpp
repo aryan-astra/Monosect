@@ -49,6 +49,9 @@ struct NamingContext {
 /// Extension for the target container, based on the source format family.
 [[nodiscard]] std::string extensionForFormat(std::string_view formatNames, std::string_view sourcePath);
 
+/// Filename suggestion before probing. The merge planner checks the actual container.
+[[nodiscard]] std::string suggestedMergeExtension(std::string_view sourcePath);
+
 struct NameCollision {
     bool acceptable = true;
     std::string finalName;

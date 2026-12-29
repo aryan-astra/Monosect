@@ -3,6 +3,8 @@
 #include "Fixtures.hpp"
 
 #include "core/MergePlanner.hpp"
+#include "core/OutputNaming.hpp"
+#include "engine/FfmpegArgs.hpp"
 #include "engine/JobStore.hpp"
 #include "engine/MergeRunner.hpp"
 
@@ -24,6 +26,21 @@ MONOSECT_TEST(parts_of_one_source_are_compatible) {
     CHECK(plan.value().expectedDurationKnown);
     CHECK(compareRational(plan.value().expectedDuration, Rational{30, 1}) == 0);
     CHECK_EQ(std::string("mp4"), plan.value().outputExtension);
+}
+
+MONOSECT_TEST(merge_names_match_the_actual_container_and_muxer) {
+    const auto input = makeSyntheticSource().model;
+    CHECK(planMerge({input, input}, "case.MP4").value().planned);
+    for (const char* name : {"video.mkv", "no_extension", "video.mp4.exe"}) {
+        auto refused = planMerge({input, input}, name);
+        CHECK(refused && !refused.value().planned);
+        CHECK(refused.value().failureExplanation.find(".mp4") != std::string::npos);
+    }
+    CHECK_EQ(std::string("ts"), suggestedMergeExtension("camera.M2TS"));
+    CHECK_EQ(std::string("mkv"), suggestedMergeExtension("folder.mp4\\no_ext"));
+    CHECK_EQ(std::string("mka"), suggestedMergeExtension("speech.MKA"));
+    CHECK_EQ(std::string("matroska"), containerNameForExtension("mka"));
+    CHECK_EQ(std::string("mp4"), containerNameForExtension("m4v"));
 }
 
 MONOSECT_TEST(a_different_codec_is_refused_with_the_difference_spelled_out) {

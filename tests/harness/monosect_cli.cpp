@@ -140,7 +140,7 @@ void printUsage() {
         "  --verify-decode       decode every part as an extra verification step\n"
         "  --verify-hash         compare the copied streams with the source bit by bit\n"
         "  --name <file>         merge: the name of the merged file\n"
-        "  --ext <extension>     merge: the container extension (default: the first input's)\n"
+        "  --ext <extension>     merge: extension matching the first input (inferred by default)\n"
         "  --db <file>           job history file (default: the user's data folder)\n"
         "  --ffmpeg <path>       ffmpeg to use\n"
         "  --ffprobe <path>      ffprobe to use\n"
@@ -683,13 +683,7 @@ int commandMerge(const Options& options) {
     // extension defaults to the first input's own extension.
     std::string extension = options.mergeExtension;
     if (extension.empty()) {
-        extension = std::filesystem::path(inputs.front()).extension().string();
-        if (!extension.empty() && extension.front() == '.') {
-            extension.erase(0, 1);
-        }
-        if (extension.empty()) {
-            extension = "mkv";
-        }
+        extension = suggestedMergeExtension(inputs.front());
     }
 
     MergeJobRequest request;

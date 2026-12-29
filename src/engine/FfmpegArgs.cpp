@@ -39,13 +39,13 @@ std::string formatSecondsForFfmpeg(const Rational& seconds) {
 }
 
 std::string containerNameForExtension(const std::string& extension) {
-    if (extension == "mkv") {
+    if (extension == "mkv" || extension == "mka") {
         return "matroska";
     }
     if (extension == "webm") {
         return "webm";
     }
-    if (extension == "mp4") {
+    if (extension == "mp4" || extension == "m4v") {
         return "mp4";
     }
     if (extension == "mov") {

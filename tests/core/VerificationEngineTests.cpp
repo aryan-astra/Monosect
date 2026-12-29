@@ -627,10 +627,10 @@ MONOSECT_TEST(merge_duration_allows_one_input_packet_per_junction_in_either_dire
 MONOSECT_TEST(merge_verification_tracks_each_stream_across_interleaved_inputs) {
     TemporaryPart part;
     std::ofstream(part.file) << "ab";
-    const auto second = part.directory / "second.wav";
+    const auto second = part.directory / "second.mp4";
     std::ofstream(second) << "cd";
     VerificationRunner runner;
-    runner.containerJson = R"({"streams":[
+    runner.containerJson = R"({"format":{"format_name":"mp4"},"streams":[
         {"index":0,"codec_type":"audio","codec_name":"aac","time_base":"1/48000"},
         {"index":7,"codec_type":"audio","codec_name":"aac","time_base":"1/48000"}]})";
     runner.packetJson = R"({"packets":[
@@ -642,7 +642,7 @@ MONOSECT_TEST(merge_verification_tracks_each_stream_across_interleaved_inputs) {
     MergeJobRequest request;
     request.inputs = {part.file.string(), second.string()};
     request.outputDirectory = part.directory.string();
-    request.outputFileName = "joined.wav";
+    request.outputFileName = "joined.mp4";
     request.recordHistory = false;
     const std::string rows = R"({"packets":[
         {"stream_index":0,"pts":0,"size":1,"pos":0},

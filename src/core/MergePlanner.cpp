@@ -269,6 +269,16 @@ Result<MergePlan> planMergeInputs(std::vector<MergeInput> inputs, const std::str
         return plan;
     }
 
+    const auto dot = outputPath.find_last_of('.');
+    std::string suffix = dot == std::string::npos ? "" : outputPath.substr(dot + 1);
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (suffix != plan.outputExtension) {
+        plan.failureExplanation = "Use a ." + plan.outputExtension +
+            " file name to match the first input. Merging keeps its container format.";
+        return plan;
+    }
+
     plan.planned = true;
     return plan;
 }

@@ -24,7 +24,7 @@ std::string padIndex(int index, int width) {
     return text;
 }
 
-[[maybe_unused]] std::string lowercase(std::string_view text) {
+std::string lowercase(std::string_view text) {
     std::string out(text);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -39,6 +39,19 @@ bool isReservedStem(const std::string& stemUpper) {
 }
 
 } // namespace
+
+std::string suggestedMergeExtension(std::string_view sourcePath) {
+    const auto dot = sourcePath.find_last_of(".\\/");
+    if (dot == std::string_view::npos || sourcePath[dot] != '.') { return "mkv"; }
+    const auto ext = lowercase(sourcePath.substr(dot + 1));
+    if (ext == "m2ts" || ext == "mts") { return "ts"; }
+    if (ext == "m4b" || ext == "3gp") { return "mp4"; }
+    if (ext == "opus" || ext == "oga" || ext == "ogv") { return "ogg"; }
+    for (const auto* known : {"mkv", "mka", "webm", "mp4", "mov", "m4a", "m4v", "ts", "avi", "flv", "ogg", "wav", "mp3"}) {
+        if (ext == known) { return ext; }
+    }
+    return "mkv";
+}
 
 std::string extensionForFormat(std::string_view formatNames, std::string_view sourcePath) {
     // Prefer the source's own extension when the format can be written back with
