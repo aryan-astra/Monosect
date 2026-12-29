@@ -1,7 +1,9 @@
 #include "engine/FFmpegBootstrap.hpp"
 
 #include "core/DependencyPin.hpp"
+#include "core/Utf8Path.hpp"
 #include "engine/JobStore.hpp"
+#include "engine/ProcessRunners.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -42,11 +44,11 @@ bool splitPinnedUrl(const std::string& url, std::wstring& host, std::wstring& pa
     return true;
 }
 
-// WinHTTP follows HTTPS redirects by default, including GitHub's signed asset URLs.
-bool downloadFile(const std::wstring& host, const std::wstring& path,
-                  const std::filesystem::path& outputPath,
-                  const std::function<void(const std::string&)>& onStatus,
-                  std::string& failureReason, std::stop_token stop) {
+// Earlier Windows 10 installations may not include the system curl client.
+bool downloadWithWinHttp(const std::wstring& host, const std::wstring& path,
+                         const std::filesystem::path& outputPath,
+                         const std::function<void(const std::string&)>& onStatus,
+                         std::string& failureReason, std::stop_token stop) {
     const auto networkError = [&failureReason]() {
         const DWORD code = GetLastError();
         failureReason = "FFmpeg download failed (WinHTTP error " + std::to_string(code) +
@@ -129,6 +131,58 @@ bool downloadFile(const std::wstring& host, const std::wstring& path,
         return false;
     }
     return true;
+}
+
+bool downloadFile(const std::string& url, const std::filesystem::path& outputPath,
+                  const std::function<void(const std::string&)>& onStatus,
+                  std::string& failureReason, std::stop_token stop) {
+    std::wstring host;
+    std::wstring path;
+    if (!splitPinnedUrl(url, host, path)) {
+        failureReason = "The FFmpeg download address in this build is invalid.";
+        return false;
+    }
+
+    // WinHTTP can time out before receiving the first byte from GitHub.
+    // Call the Windows client directly, ignoring PATH and local curl config.
+    wchar_t systemDirectory[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return downloadWithWinHttp(host, path, outputPath, onStatus, failureReason, stop);
+    }
+    monosect::core::ProcessSpec spec;
+    spec.program = monosect::core::utf8FromPath(std::filesystem::path(systemDirectory) / L"curl.exe");
+    spec.workingDirectory = monosect::core::utf8FromPath(outputPath.parent_path());
+    spec.arguments = {"--disable", "--fail", "--silent", "--location", "--proto", "=https",
+                      "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "600",
+                      "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", "268435456",
+                      "--output", monosect::core::utf8FromPath(outputPath.filename()), "--url", url};
+    monosect::core::ProcessCallbacks callbacks;
+    std::uintmax_t lastMiB = 0;
+    callbacks.shouldCancel = [&] {
+        std::error_code error;
+        const auto bytes = std::filesystem::file_size(outputPath, error);
+        if (!error && onStatus && bytes / (1024 * 1024) > lastMiB) {
+            lastMiB = bytes / (1024 * 1024);
+            onStatus("Downloading FFmpeg... " + std::to_string(lastMiB) + " MiB");
+        }
+        return stop.stop_requested();
+    };
+    const auto result = monosect::core::windowsProcessRunner().run(spec, callbacks);
+    if (result.canceled || stop.stop_requested()) { return false; }
+    if (!result.launched) {
+        return downloadWithWinHttp(host, path, outputPath, onStatus, failureReason, stop);
+    }
+    if (result.exitCode == 0) { return true; }
+    if (result.exitCode == 23) {
+        failureReason = "Cannot save FFmpeg. Check free disk space and write access to the tools folder.";
+    } else if (result.exitCode == 28) {
+        failureReason = "The FFmpeg download timed out. Retry or locate the matching FFmpeg and FFprobe files.";
+    } else {
+        failureReason = "FFmpeg download failed (curl error " + std::to_string(result.exitCode) +
+                        "). Check your connection or locate the matching files.";
+    }
+    return false;
 }
 
 // Only clean a directory we just created. A concurrent launch has its own
@@ -263,13 +317,6 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
     }
 
     const auto archivePin = monosect::core::pinnedArchive();
-    std::wstring host;
-    std::wstring path;
-    if (!splitPinnedUrl(archivePin.url, host, path)) {
-        report("The FFmpeg download address in this build is invalid.");
-        return false;
-    }
-
     const auto stagingPath = toolsDirectory / (".ffmpeg-" + monosect::core::makeJobId());
     if (!std::filesystem::create_directory(stagingPath, error)) {
         report("Cannot prepare the FFmpeg download. Check write access to the tools folder (error " +
@@ -283,7 +330,7 @@ bool ensureFFmpeg(const std::filesystem::path& toolsDirectory,
         return false;
     }
     std::string downloadFailure;
-    if (!downloadFile(host, path, zipPath, onStatus, downloadFailure, stop)) {
+    if (!downloadFile(archivePin.url, zipPath, onStatus, downloadFailure, stop)) {
         report(stop.stop_requested() ? "FFmpeg download cancelled." : downloadFailure);
         return false;
     }
