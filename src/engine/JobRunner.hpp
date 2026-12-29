@@ -122,7 +122,8 @@ private:
     ///
     /// This is the exact copy path: one FFmpeg run per stream, started with the
     /// seek form that is exact for that stream and stopped by an exact packet
-    /// count, followed by a mux that joins the trimmed streams.  See
+    /// count. A single stream goes straight into the temporary part. When
+    /// more streams are needed, a mux joins them after trimming. See
     /// FfmpegArgs.hpp for the measurements that make each part of it necessary.
     ///
     /// `packetlessStreams` are the source's stream indexes that carry no

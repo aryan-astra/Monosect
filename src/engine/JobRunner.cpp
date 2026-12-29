@@ -241,6 +241,14 @@ Result<std::filesystem::path> JobRunner::copyRange(const SplitPlan& plan, const 
     const std::string stem = outputPath.filename().string();
     const std::string containerFormat = containerNameForExtension(plan.outputExtension);
 
+    // A single timed stream can be trimmed straight into the planned container.
+    // The trim already maps metadata, drops chapters and sets the time origin.
+    // Writing the same part through Matroska first would add a full write/read
+    // and a second FFmpeg process. Attachments and data still require the mux.
+    const bool direct = packetlessStreams.empty() &&
+                        std::count_if(trims.begin(), trims.end(), [](const StreamTrimSpec& trim) {
+                            return trim.packetCount != 0;
+                        }) == 1;
     std::vector<std::filesystem::path> trimmedFiles;
     std::vector<std::string> trimNotes;
     for (const StreamTrimSpec& trim : trims) {
@@ -253,14 +261,14 @@ Result<std::filesystem::path> JobRunner::copyRange(const SplitPlan& plan, const 
                                 formatDuration(end) + ", so this part does not carry it");
             continue;
         }
-        const std::filesystem::path trimmed =
-            workDirectory / (stem + ".stream" + std::to_string(trim.streamIndex) + ".mkv");
+        const auto trimmed = direct ? outputPath
+                                    : workDirectory / (stem + ".stream" + std::to_string(trim.streamIndex) + ".mkv");
 
         StreamTrimRequest trimRequest;
         trimRequest.input = plan.sourcePath;
         trimRequest.output = trimmed.string();
         trimRequest.inputStreamIndex = trim.streamIndex;
-        trimRequest.containerFormat = "matroska";
+        trimRequest.containerFormat = direct ? containerFormat : "matroska";
         trimRequest.threads = request.ffmpegThreads;
         if (trim.packetCount > 0) {
             trimRequest.packetCount = trim.packetCount;
@@ -332,32 +340,9 @@ Result<std::filesystem::path> JobRunner::copyRange(const SplitPlan& plan, const 
                      "Check the plan; every part must carry at least one stream."};
     }
 
-    std::filesystem::path resultPath = outputPath;
-    // The trimmed intermediates are always Matroska (it is the one container that
-    // holds every codec unchanged), so a single-stream part can only be renamed
-    // into place when the plan asks for Matroska as well.  Renaming in the other
-    // cases would publish Matroska bytes under a .mp4 name - the file would open,
-    // but the container the user asked for and the extension they see would both
-    // be wrong, and a later merge would have to guess.  A one-stream remux is
-    // cheap, so it always happens unless the containers already agree.
-    // A part that also carries a packetless stream cannot be satisfied by renaming a
-    // single trimmed intermediate into place: the rename would publish one stream
-    // and drop the attachment.  So the mux runs whenever there is anything the
-    // rename cannot carry, and the rename remains the cheap path for the ordinary
-    // single-stream MKV part.
-    const bool singleStreamInPlannedContainer =
-        trimmedFiles.size() == 1 && containerFormat == "matroska" && packetlessStreams.empty();
-    if (singleStreamInPlannedContainer) {
-        std::error_code renameError;
-        std::filesystem::rename(trimmedFiles.front(), resultPath, renameError);
-        if (renameError) {
-            return Error{ErrorCode::OutputWriteFailed, "The written part could not be moved into place.",
-                         renameError.message() + " (" + trimmedFiles.front().string() + ")",
-                         "Check that the output folder is writable and on the same drive."};
-        }
-    } else {
+    if (!direct) {
         MuxStreamsRequest mux;
-        mux.output = resultPath.string();
+        mux.output = outputPath.string();
         for (const auto& file : trimmedFiles) {
             mux.inputs.push_back(file.string());
         }
@@ -383,7 +368,7 @@ Result<std::filesystem::path> JobRunner::copyRange(const SplitPlan& plan, const 
             return Error{ErrorCode::ProcessCanceled, "Writing this part was cancelled.", commandLine};
         }
         if (!result.launched || result.exitCode != 0) {
-            return failure<std::filesystem::path>(interpretFfmpegFailure(result, resultPath, commandLine));
+            return failure<std::filesystem::path>(interpretFfmpegFailure(result, outputPath, commandLine));
         }
         std::error_code removeError;
         for (const auto& file : trimmedFiles) {
@@ -395,7 +380,7 @@ Result<std::filesystem::path> JobRunner::copyRange(const SplitPlan& plan, const 
             notes->push_back(note);
         }
     }
-    return resultPath;
+    return outputPath;
 }
 
 Result<JobRunner::RenderResult> JobRunner::renderCopy(const SplitPlan& plan, const SegmentPlan& segment,
