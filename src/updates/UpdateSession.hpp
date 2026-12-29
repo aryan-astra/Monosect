@@ -4,38 +4,58 @@
 
 #include <windows.h>
 
-#include <future>
-#include <stop_token>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace monosect::updates {
 
-// The window owns the session. Only the worker accesses update_ until its
-// future has been consumed on the window thread.
+struct UpdateSchedule {
+    std::chrono::milliseconds interval = std::chrono::hours(6);
+    std::chrono::milliseconds firstRetry = std::chrono::minutes(15);
+};
+
+// The window owns the controls and the exit handoff. Snapshots can be read
+// from any thread, including while the single worker is blocked on a request.
 class UpdateSession {
 public:
+    using Source = std::function<vpkc_update_source_t*()>;
     UpdateSession(const std::filesystem::path& directory, std::string version,
-                  const std::filesystem::path& data);
+                  const std::filesystem::path& data, Source source = {}, UpdateSchedule schedule = {});
     ~UpdateSession();
 
+    static bool managed(const std::filesystem::path& directory) { return Update::managed(directory); }
+    UpdateSnapshot snapshot() const;
+    // An explicit check can stage a one-off update when automatic checks are off.
     void check();
     void finish() noexcept;
     bool applyingElsewhere() const { return applyingElsewhere_; }
-    bool busy() const { return task_.valid(); }
-    bool ready() const { return !busy() && update_.ready(); }
-    bool automatic() const { return automatic_; }
+    bool busy() const { return snapshot().busy; }
+    bool ready() const { return snapshot().phase == UpdatePhase::Ready; }
+    bool automatic() const { return snapshot().automatic; }
     void setAutomatic(bool enabled);
-    const std::string& status();
+    std::string status() const { return snapshot().message; }
 
 private:
+    void queueCheck();
+    void run(UpdateSchedule schedule);
+    UpdateSnapshot performCheck(std::stop_token stop, bool automatic);
+    void stop();
+
     std::filesystem::path lockFile_;
     std::filesystem::path disabledFile_;
     HANDLE session_ = INVALID_HANDLE_VALUE;
-    bool automatic_ = false;
     bool applyingElsewhere_ = false;
-    std::stop_source closing_;
-    std::string status_;
+    Source source_;
     Update update_;
-    std::future<std::string> task_;
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    UpdateSnapshot state_;
+    bool queued_ = false;
+    bool stopping_ = false;
+    std::stop_source operation_;
+    std::jthread worker_;
 };
 
 } // namespace monosect::updates
