@@ -1843,25 +1843,21 @@ public:
     BackgroundHardwareProbe(IProcessRunner& runner, std::string ffmpegPath)
         : runner_(runner), ffmpegPath_(std::move(ffmpegPath)) {}
 
-    ~BackgroundHardwareProbe() override { join(); }
+    ~BackgroundHardwareProbe() override {
+        worker_.request_stop();
+        if (worker_.joinable()) { worker_.join(); }
+    }
 
     void startProbe() override {
-        {
-            std::lock_guard<std::mutex> guard(mutex_);
-            if (worker_.joinable() || !workerFinished_.load()) {
-                return;   // already running: a second probe would answer the same question
-            }
-        }
-        // Outside the lock.  Joining while holding it is not a deadlock today only
-        // because the worker publishes its result before it sets workerFinished_, and
-        // that ordering is one careless edit away from being one.
-        join();
-        workerFinished_ = false;
-        worker_ = std::thread([this] {
+        // Only the window thread owns the worker. Never hold the publication
+        // mutex while waiting for a completed probe to return.
+        if (!workerFinished_.exchange(false)) { return; }
+        if (worker_.joinable()) { worker_.join(); }
+        worker_ = std::jthread([this](std::stop_token stop) {
             HardwareCapabilityProbe probe(runner_, ffmpegPath_);
             HardwareCapabilities answer;
             try {
-                answer = probe.probe();
+                answer = probe.probe(stop);
             } catch (...) {
                 // A probe that throws has told us it cannot answer.  Recording that
                 // is the honest outcome; propagating it would take the window down
@@ -1885,28 +1881,11 @@ public:
     }
 
 private:
-    /// Joins the worker if there is one, and blocks until the probe is finished.
-    ///
-    /// This used to return immediately when a probe was still running, on the
-    /// reasoning that blocking would freeze the window.  But then a probe that was
-    /// still running at destruction time left a joinable std::thread behind, and
-    /// destroying that calls std::terminate - so closing the window during the
-    /// several seconds the probe can take killed the process instead of closing it.
-    ///
-    /// The UI thread therefore never calls this while a probe is in flight (startProbe
-    /// returns early in that case); only destruction does, where blocking is the
-    /// correct and unavoidable trade.
-    void join() {
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-    }
-
     mutable std::mutex mutex_;
     IProcessRunner& runner_;
     std::string ffmpegPath_;
     HardwareCapabilities result_;
-    std::thread worker_;
+    std::jthread worker_;
     std::atomic<bool> workerFinished_{true};
 };
 
@@ -2221,6 +2200,7 @@ private:
             return;
         }
 
+        if (hardware_ && motion_.button("Test encoders again")) { hardware_->startProbe(); }
         const auto encoders = controller_->hardwareEncoders();
         for (const EncoderProbe& encoder : encoders) {
             const char* icon = encoder.usable ? "[+]" : "[-]";

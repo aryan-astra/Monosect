@@ -32,11 +32,11 @@ constexpr EncoderCandidate kCandidates[] = {
 
 // Both the listing and the test encode run below normal priority. A hung
 // listing must also release the background worker when the window closes.
-ProcessResult runProbe(IProcessRunner& runner, ProcessSpec& spec, double timeoutSeconds) {
+ProcessResult runProbe(IProcessRunner& runner, ProcessSpec& spec, double timeoutSeconds, std::stop_token stop) {
     spec.lowPriority = true;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeoutSeconds);
     ProcessCallbacks callbacks;
-    callbacks.shouldCancel = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+    callbacks.shouldCancel = [deadline, stop] { return stop.stop_requested() || std::chrono::steady_clock::now() >= deadline; };
     return runner.run(spec, callbacks);
 }
 
@@ -78,13 +78,13 @@ HardwareCapabilityProbe::HardwareCapabilityProbe(IProcessRunner& runner, std::st
       perEncoderTimeoutSeconds_(std::isfinite(perEncoderTimeoutSeconds) && perEncoderTimeoutSeconds > 0.5
                                     ? perEncoderTimeoutSeconds : 8.0) {}
 
-std::vector<EncoderProbe> HardwareCapabilityProbe::listEncoders(std::string& error) {
+std::vector<EncoderProbe> HardwareCapabilityProbe::listEncoders(std::string& error, std::stop_token stop) {
     ProcessSpec spec;
     spec.program = ffmpegPath_;
     spec.arguments = {"-hide_banner", "-nostdin", "-loglevel", "error", "-encoders"};
     spec.captureStdout = true;
     spec.maxCapturedBytes = 1024 * 1024;
-    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_);
+    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_, stop);
     if (result.canceled) {
         error = "FFmpeg did not finish listing encoders before the deadline.";
         return {};
@@ -134,7 +134,7 @@ std::vector<EncoderProbe> HardwareCapabilityProbe::listEncoders(std::string& err
     return out;
 }
 
-bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::string& detail) {
+bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::string& detail, std::stop_token stop) {
     // Let FFmpeg negotiate the pixel format in the same process. Forcing
     // yuv420p first used to repeat every failed probe, including missing drivers.
     ProcessSpec spec;
@@ -144,7 +144,7 @@ bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::strin
                       "-f", "lavfi", "-i", "color=c=black:s=320x240:r=25",
                       "-frames:v", "1", "-threads", "1", "-c:v", encoder, "-f", "null", "-"};
     spec.maxCapturedBytes = 16 * 1024;
-    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_);
+    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_, stop);
     if (result.canceled) {
         detail = "the one-frame test encode did not finish before the deadline";
     } else if (!result.launched) {
@@ -159,14 +159,16 @@ bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::strin
     return false;
 }
 
-HardwareCapabilities HardwareCapabilityProbe::probe() {
+HardwareCapabilities HardwareCapabilityProbe::probe(std::stop_token stop) {
+    if (stop.stop_requested()) { return {}; }
     HardwareCapabilities capabilities;
     const auto started = std::chrono::steady_clock::now();
-    capabilities.encoders = listEncoders(capabilities.probeError);
+    capabilities.encoders = listEncoders(capabilities.probeError, stop);
 
     for (EncoderProbe& probe : capabilities.encoders) {
         std::string detail;
-        probe.usable = testEncoder(probe.encoder, detail);
+        if (stop.stop_requested()) { return {}; }
+        probe.usable = testEncoder(probe.encoder, detail, stop);
         probe.detail = probe.usable ? "a one-frame test encode succeeded on this machine" : detail;
         if (probe.usable &&
             std::find(capabilities.usableVendors.begin(), capabilities.usableVendors.end(), probe.vendor) ==
@@ -175,6 +177,7 @@ HardwareCapabilities HardwareCapabilityProbe::probe() {
         }
     }
 
+    if (stop.stop_requested()) { return {}; }
     capabilities.probed = true;
     capabilities.probeSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return capabilities;

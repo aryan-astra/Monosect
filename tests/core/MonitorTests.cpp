@@ -10,6 +10,7 @@ namespace {
 
 struct ProbeRunner final : IProcessRunner {
     ProcessResult listing;
+    std::stop_source* stopOnEncode = nullptr;
     std::vector<ProcessSpec> calls;
 
     ProcessResult run(const ProcessSpec& spec, const ProcessCallbacks& callbacks) override {
@@ -20,6 +21,11 @@ struct ProbeRunner final : IProcessRunner {
             return listing;
         }
         ProcessResult result;
+        if (stopOnEncode) {
+            stopOnEncode->request_stop();
+            CHECK(callbacks.shouldCancel());
+            return result;
+        }
         result.launched = true;
         if (std::find(spec.arguments.begin(), spec.arguments.end(), "h264_qsv") != spec.arguments.end()) {
             result.exitCode = 0;
@@ -34,6 +40,20 @@ struct ProbeRunner final : IProcessRunner {
 };
 
 } // namespace
+
+MONOSECT_TEST(hardware_probe_cancels_the_active_encoder_and_skips_the_remaining_list) {
+    ProbeRunner runner;
+    runner.listing.launched = true;
+    runner.listing.exitCode = 0;
+    runner.listing.stdoutText = " V....D h264_nvenc  NVIDIA\n V..... h264_qsv  Intel\n";
+    std::stop_source stop;
+    runner.stopOnEncode = &stop;
+    HardwareCapabilityProbe probe(runner, "ffmpeg");
+    CHECK(!probe.probe(stop.get_token()).probed);
+    CHECK_EQ(2u, runner.calls.size());
+    CHECK(!probe.probe(stop.get_token()).probed);
+    CHECK_EQ(2u, runner.calls.size());
+}
 
 MONOSECT_TEST(hardware_probe_checks_each_supported_video_encoder_once) {
     ProbeRunner runner;

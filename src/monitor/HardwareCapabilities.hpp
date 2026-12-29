@@ -39,6 +39,7 @@
 #include "core/ResourcePolicy.hpp"
 #include "engine/ProcessRunner.hpp"
 
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -101,18 +102,18 @@ public:
 
     /// Lists encoders once and tests each supported candidate once. The listing
     /// and each test get their own cancellation deadline.
-    [[nodiscard]] HardwareCapabilities probe();
+    [[nodiscard]] HardwareCapabilities probe(std::stop_token stop = {});
 
     /// Vendors MonoSect knows how to talk about, in the order it prefers them
     /// when more than one can encode the same codec.
     [[nodiscard]] static const std::vector<std::string>& vendorPreferenceOrder();
 
 private:
-    [[nodiscard]] std::vector<EncoderProbe> listEncoders(std::string& error);
+    [[nodiscard]] std::vector<EncoderProbe> listEncoders(std::string& error, std::stop_token stop);
     /// Encodes a single black frame with `encoder`.  Returns false and fills
     /// `detail` when the encoder refuses, when it is not listed, or when the
     /// probe did not finish inside the deadline.
-    [[nodiscard]] bool testEncoder(const std::string& encoder, std::string& detail);
+    [[nodiscard]] bool testEncoder(const std::string& encoder, std::string& detail, std::stop_token stop);
 
     IProcessRunner& runner_;
     std::string ffmpegPath_;
