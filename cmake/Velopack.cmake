@@ -1,4 +1,4 @@
-# The portable build never links or loads the updater.
+# Only managed packages link the updater. A bare, standalone EXE has no updater.
 if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
     message(FATAL_ERROR "The MonoSect installer requires Windows x64")
 endif ()
@@ -34,6 +34,11 @@ add_custom_target(velopack_runtime
 add_dependencies(MonosectInstalled velopack_runtime)
 
 if (MONOSECT_BUILD_TESTS)
+    add_executable(monosect-apply-fixture EXCLUDE_FROM_ALL tests/updates/ApplyFixture.cpp)
+    target_link_libraries(monosect-apply-fixture PRIVATE monosect_updates)
+    if (MINGW)
+        target_link_options(monosect-apply-fixture PRIVATE -static)
+    endif ()
     add_executable(monosect-update-tests tests/updates/UpdateTests.cpp)
     target_link_libraries(monosect-update-tests PRIVATE monosect_updates)
     set_target_properties(monosect-update-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/installed")
