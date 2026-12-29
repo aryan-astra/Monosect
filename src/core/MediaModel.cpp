@@ -254,6 +254,7 @@ StreamSignature StreamSignature::from(const StreamModel& stream) {
     signature.hasBFrames = stream.hasBFrames;
     signature.rotationDegrees = stream.rotationDegrees;
     signature.rotationKnown = stream.rotationKnown;
+    signature.extradataHash = stream.extradataHash;
     return signature;
 }
 

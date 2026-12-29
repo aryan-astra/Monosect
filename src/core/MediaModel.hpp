@@ -73,6 +73,7 @@ struct StreamModel {
     std::vector<std::pair<std::string, std::string>> tags;
     bool isDefault = false;
     bool isForced = false;
+    std::string extradataHash;  // Optional codec initialization data digest for merge planning.
 
     [[nodiscard]] bool isVideo() const noexcept { return kind == StreamKind::Video; }
     /// True when the display matrix turns the picture on its side.
@@ -199,6 +200,7 @@ struct StreamSignature {
     std::optional<int> hasBFrames;
     int rotationDegrees = 0;
     bool rotationKnown = false;
+    std::string extradataHash;
 
     [[nodiscard]] static StreamSignature from(const StreamModel& stream);
     [[nodiscard]] std::string describe() const;
