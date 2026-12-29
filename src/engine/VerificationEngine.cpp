@@ -43,7 +43,7 @@ Result<SegmentMeasurement> VerificationEngine::measureFile(const std::filesystem
                      file.string() + ": " + error.message(), "The part was not published."};
     }
 
-    auto model = prober_.probe(file, shouldCancel, /*hashExtradata=*/static_cast<bool>(onHash));
+    auto model = prober_.probe(file, shouldCancel, /*hashExtradata=*/keepIndex);
     if (!model.has_value()) {
         if (model.error().code == ErrorCode::ProcessCanceled) {
             return failure<SegmentMeasurement>(model.error());

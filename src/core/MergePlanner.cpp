@@ -163,8 +163,11 @@ Result<MergePlan> planMergeInputs(std::vector<MergeInput> inputs, const std::str
     // the reference (not to its neighbour) means one bad file is reported once,
     // against the file that defines the stream layout.
     plan.expectedSignatures = plan.inputs.front().signatures;
-    const bool matroska = std::all_of(plan.inputs.begin(), plan.inputs.end(),
-        [](const MergeInput& input) { return isMatroskaFormat(input.formatNames); });
+    const bool samePacketFormat =
+        std::all_of(plan.inputs.begin(), plan.inputs.end(),
+                    [](const MergeInput& input) { return isMatroskaFormat(input.formatNames); }) ||
+        std::all_of(plan.inputs.begin(), plan.inputs.end(),
+                    [](const MergeInput& input) { return isIsoBaseMediaFormat(input.formatNames); });
     bool hasH264 = false;
     bool knownHeaders = true;
     bool allCompatible = true;
@@ -172,9 +175,9 @@ Result<MergePlan> planMergeInputs(std::vector<MergeInput> inputs, const std::str
     for (std::size_t i = 1; i < plan.inputs.size(); ++i) {
         MergeCompatibility check = checkMergeCompatibility(plan.expectedSignatures, plan.inputs[i].signatures,
                                                            plan.inputs.front().path, plan.inputs[i].path);
-        // FFconcat normally inserts H.264 parameter sets at each join. It is safe
-        // to preserve the original Matroska packets only for matching headers.
-        if (matroska && check.compatible) {
+        // FFconcat's Annex B conversion can insert parameter sets at every IDR,
+        // including keyframes inside a part. Bypass it only for matching headers.
+        if (samePacketFormat && check.compatible) {
             for (std::size_t j = 0; j < plan.expectedSignatures.size(); ++j) {
                 const auto& expected = plan.expectedSignatures[j];
                 if (expected.codecName != "h264") {

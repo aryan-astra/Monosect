@@ -155,10 +155,26 @@ MONOSECT_TEST(large_merge_retains_the_input_size_but_never_reports_a_partial_dur
     CHECK_EQ(std::string("last.mp4"), plan.value().inputs.back().path);
 }
 
+MONOSECT_TEST(mp4_preserves_h264_packets_only_with_matching_known_decoder_settings) {
+    auto first = makeSyntheticSource().model;
+    first.formatNames = "mov,mp4,m4a,3gp,3g2,mj2";
+    first.streams.front().extradataHash = "SHA256:" + std::string(64, 'a');
+    auto other = first;
+    CHECK(planMerge({first, other}, "out.mp4").value().preserveH264Packets);
+    other.formatNames = "matroska,webm";
+    CHECK(!planMerge({first, other}, "out.mp4").value().preserveH264Packets);
+    other.formatNames = first.formatNames;
+    other.streams.front().extradataHash.clear();
+    CHECK(!planMerge({first, other}, "out.mp4").value().preserveH264Packets);
+    other.streams.front().extradataHash = "SHA256:" + std::string(64, 'b');
+    const auto mismatch = planMerge({first, other}, "out.mp4");
+    CHECK(mismatch && !mismatch.value().planned);
+    CHECK(mismatch.value().failureExplanation.find("H.264 decoder settings") != std::string::npos);
+}
+
 MONOSECT_TEST(matroska_preserves_h264_packets_only_with_matching_known_decoder_settings) {
     auto first = makeSyntheticSource().model;
     first.streams.front().extradataHash = "SHA256:" + std::string(64, 'a');
-    CHECK(!planMerge({first, first}, "out.mp4").value().preserveH264Packets);
     first.formatNames = "matroska,webm";
     first.path = "part.mkv";
     auto other = first;

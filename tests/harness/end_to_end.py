@@ -356,6 +356,18 @@ def section_split_duration(cli: str, fixtures: Path, work: Path) -> None:
                       not problems, "\n".join(problems))
             REPORT.ok(f"{label} preserves every playable source packet in order",
                       bool(expected) and actual == expected, f"source={len(expected)} parts={len(actual)}")
+            if name == "h264_shortgop.mp4" and limit == 2:
+                # Concat's default H.264 conversion can rewrite interior keyframes.
+                joined = work / "merged-multi-gop" / "joined.mp4"
+                result = run_cli(cli, ["merge", str(joined.parent), *map(str, parts),
+                                       "--name", joined.name, "--verify-decode", "--verify-hash"])
+                if REPORT.ok("rejoin MP4 parts containing multiple keyframes",
+                             result.returncode == 0, result.stdout + result.stderr):
+                    merged = probe_media(joined, entries, *options).get("packets", [])
+                    REPORT.ok("every H.264 packet survives rejoining, including interior keyframes",
+                              sum("K" in p["flags"] for p in packets) > len(parts)
+                              and [p.get("data_hash") for p in merged] == expected,
+                              f"source={len(expected)} merged={len(merged)}")
 
 
 def section_split_av(cli: str, source: Path, work: Path) -> None:

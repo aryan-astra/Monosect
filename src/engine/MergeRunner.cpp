@@ -228,9 +228,8 @@ Result<MergePlan> MergeRunner::preparePlan(const MergeJobRequest& request, const
                              input + " (" + error.message() + ")"};
             }
         }
-        // Only an all-Matroska list needs matching decoder initialization data.
-        const bool hashExtradata = inputs.empty() || isMatroskaFormat(inputs.front().formatNames);
-        auto model = prober_.probe(path, events.shouldCancel, hashExtradata);
+        // Collect decoder configuration hashes in the existing stream probe.
+        auto model = prober_.probe(path, events.shouldCancel, /*hashExtradata=*/true);
         if (!model.has_value()) {
             return failure<MergePlan>(model.error());
         }
@@ -588,6 +587,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                         continue;
                     }
                     if (i != 0 || signature == measured.signatures.end() ||
+                        (outcome.plan.preserveH264Packets && signature->codecName == "h264") ||
                         !packetDiffersOnlyByParameterSets(actualBytes, expectedBytes, *signature)) {
                         passed = false;
                         outcome.findings.push_back("A packet of stream " + std::to_string(track.streamIndex()) +

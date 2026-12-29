@@ -72,7 +72,7 @@ struct MergePlan {
 
     std::vector<std::string> warnings;
     std::vector<std::string> notes;
-    /// Keep length-prefixed H.264 packets when every Matroska decoder configuration matches.
+    /// Keep H.264 packets intact for same-family inputs with matching decoder configurations.
     bool preserveH264Packets = false;
 
     [[nodiscard]] std::string describe() const;
