@@ -1,6 +1,10 @@
 # Windows release checks
 
-## 3.0.0
+## 3.1.0
+
+Read the [Windows 3.1 notes](Windows-3.1.md) for measured performance,
+known limits and the upgrade test. Setup and the portable ZIP use the same
+managed payload. The separate standalone EXE with bundled tools is local only.
 
 Both release builds use the same core and artwork. Review the CI run for the
 exact commit, then the tag build and draft assets. A successful local build
@@ -13,18 +17,22 @@ cannot establish which files GitHub attached.
 - Verify the ZIP, Setup, full package and feed against `SHA256SUMS.txt`. Check
   the Windows installer test, including the native install hook and installed
   file hashes. The public packages must exclude FFmpeg, FFprobe and test drivers.
+- Exercise the background updater in a disposable copy with `tools/test-upgrade.ps1`.
+  Check that files outside `current` survive and reopening the app works.
 - Review the update feed's package ID, channel, version, filename, size and hash.
   The update client trusts the release published on GitHub. Feed checksums do
   not provide an independent publisher signature.
 - Keep user data outside the installation tree. On a disposable installation,
   check an upgrade, an offline start and update opt-out. After publication,
   confirm that the latest stable download URLs resolve to the reviewed files.
+  The workflow creates a draft. Publish all assets together and designate
+  that stable release as Latest when you are ready to deploy.
 - Check signing status separately. Git signatures authenticate source revisions.
   Windows code signing and the workflow's optional checksum signature are separate.
 - Test representative media, high DPI, keyboard access and cancellation before
   broad deployment. See the limitations in the historical review below.
 
-## Historical 2.x review
+## Historical 2.x review (archived findings)
 
 The [original audit](audits/PROJECT_AUDIT_AND_ROADMAP.md) and the results
 below describe earlier builds. They are retained for comparison.

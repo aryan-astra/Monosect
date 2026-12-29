@@ -144,9 +144,11 @@ jobs:
 
             **Portable ZIP** runs without installation. Extract the entire `MonoSect` folder to a fresh, writable location and run `MonoSect\MonoSect.exe`. Keep media outside that folder. If your old portable copy uses manual updates, switch to this ZIP once and keep your old output folder.
 
-            Both editions check for stable releases on startup and apply verified updates when you close the app. Manage updates under **Help > About MonoSect**. They download and verify FFmpeg on first use. Media processing stays on your computer.
+            Both editions check for stable releases at startup and every six hours. Updates download in the app. Check the footer for progress or open **… → About and updates** to manage them. Verified updates install when the last copy closes.
 
-            This release improves size-limit retries, multi-track verification, merge timing, setup recovery and the accuracy of previews and results.
+            The first launch downloads and verifies FFmpeg if needed. Media processing stays on your computer.
+
+            This release adds an interactive cut timeline, an ordered merge queue, automatic portable updates, faster packet indexing and stricter timing checks.
 
             The `.nupkg` and `releases.win-x64.json` files are for the updater. Use `SHA256SUMS.txt` to verify downloads.
           generate_release_notes: true

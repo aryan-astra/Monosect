@@ -15,20 +15,20 @@
 
 ---
 
-## MonoSect 3.0.0 for Windows x64
+## MonoSect 3.1.0 for Windows x64
 
-Choose an edition on the [Releases page](https://github.com/aryan-astra/Monosect/releases).
+When published, the Windows downloads are on the [Releases page](https://github.com/aryan-astra/Monosect/releases).
 
-| Download | Best for | Updates |
+| Download | How to use it | Updates |
 | --- | --- | --- |
-| `MonoSect.Desktop-win-x64-Setup.exe` | Installing for your Windows account | Automatic, with an option to turn them off |
-| `Monosect-3.0.0-portable.zip` | Running from a writable folder | Download and extract a fresh ZIP |
+| `MonoSect.Desktop-win-x64-Setup.exe` | Install for your Windows account | Automatic by default |
+| `Monosect-3.1.0-portable.zip` | Extract the whole folder to a writable location and run `MonoSect\MonoSect.exe` | Automatic by default |
 
-**Coming from 2.x?** Run Setup once to switch to automatic updates. Keep your
-old output folder. Setup leaves your portable copy in place. Installed copies
-default to `Videos\MonoSect` and store downloaded tools under
-`%LOCALAPPDATA%\MonoSect\tools`. Job history stays in `%LOCALAPPDATA%\MonoSect`.
-Keep your media outside the installation folder, which is replaced during updates.
+If your older portable edition updates manually, switch to the new ZIP or
+Setup once. Keep any output files from your old folder. Both editions default
+to `Videos\MonoSect` and share the tools in `%LOCALAPPDATA%\MonoSect\tools`.
+Job history stays in `%LOCALAPPDATA%\MonoSect`. Keep your media outside the
+installation and extracted folders so an update can safely replace the app.
 
 Both editions built from this revision check for the pinned FFmpeg and FFprobe
 on startup. If a tool is missing or damaged, MonoSect uses the Windows curl client
@@ -41,14 +41,16 @@ split and merge offline. Files and job history stay on your computer.
 
 1. **Split** by dropping a file or pressing Ctrl+O. Set the limits and check
    the destination. Ctrl+Enter previews the cuts. F5 starts the job.
-2. **Merge** by choosing Merge files. Add at least two compatible files in
-   playback order, enter an output filename with its extension, preview the
-   merge and choose **Join files**.
-3. **Check the results** for warnings. Keyframe cuts can overlap even when
-   each part meets its limits. Esc cancels work and keeps published parts.
+2. **Merge** by adding compatible files in playback order. Select a row and
+   use **Up** or **Down** to adjust it. Check the suggested name and folder,
+   choose **Check compatibility**, then **Merge files**. After a verified
+   split, **Merge these parts** fills an empty queue in the original order.
+3. **Check the results** for warnings. Audio packets can extend past a cut.
+   A duration difference alone cannot establish a gap or duplicated content.
+   Esc cancels an active task. Closing the window asks before canceling.
 
-**Technical** shows stream details, cut decisions and the log. Hover over a
-start cut to compare requested and actual times. For example, a 3-second limit
+**Technical** shows stream details, cut decisions and the log. Select a
+segment in the timeline to see the requested and actual cut times. For example, a 3-second limit
 with keyframes every 2 seconds can give you a cut 1 second early. The results
 table shows measured sizes and opens the folder used for that job.
 
@@ -59,15 +61,18 @@ the planner sorts potential cut positions once per planning pass.
 
 ## Updates
 
-Installed copies check the [latest published stable release](https://github.com/aryan-astra/Monosect/releases/latest)
-at startup. Velopack sends the package ID, current version and a random
-installation ID to GitHub. Use **Help > About MonoSect** to check manually or
-turn automatic updates off. A verified update installs after you close the app.
-It does not restart the app or interrupt an active job.
+Setup and the 3.1 portable ZIP check the [latest published stable release](https://github.com/aryan-astra/Monosect/releases/latest)
+at startup and every six hours. Velopack sends the package ID, current version
+and a random installation ID to GitHub. The footer reports download progress
+and when a verified update is ready. Click the status or open **… → About and
+updates** to check manually, opt out, or choose **Close and install**.
+A manual check also downloads a newer version. The update applies when the
+last copy closes. Start MonoSect again when you are ready.
 
-Only the installed edition uses the update feed and full package. Keep the JSON and
-`.nupkg` files together in each published release. Drafts, prereleases and
-ordinary pushes to `main` do not trigger client updates.
+Publish the full Windows package and `releases.win-x64.json` together in
+the stable release marked **Latest**. A draft, prerelease or push to a
+branch leaves installed clients unchanged. See [Windows release notes and
+validation](docs/Windows-3.1.md) for the update contract and test procedure.
 
 ## Limits and verification
 
@@ -78,16 +83,18 @@ If it is too large or too long, the job retries or fails.
 The default copies streams and cuts at available keyframes. Smart cut can
 re-encode around boundaries. Full re-encode processes the whole stream.
 For an additional check, enable **Full decode check** before starting a split.
-MonoSect then decodes every video and audio track.
+MonoSect then decodes every video and audio track. On a merge the same
+option additionally compares the decoded video frames with the inputs in order.
 
-**Pause** waits for the current part. **View** opens history, logs, or
+**Pause** waits for the current part. **… → View** opens history, logs, or
 resources. Watching a folder queues files for you to select and process.
 
 ## Build and test
 
 Use CMake 3.24 or later, Ninja, MinGW-w64 g++ with C++23 support and a
 Windows 10 or 11 SDK. The installer build also uses the pinned Velopack
-1.2.161 native SDK. Omit `-DMONOSECT_BUILD_INSTALLER=ON` for portable only.
+1.2.161 native SDK. Without `-DMONOSECT_BUILD_INSTALLER=ON`, the GUI
+is a plain development build with manual updates.
 The core, CLI and unit tests also build on Linux and macOS.
 
 ```powershell
@@ -120,7 +127,7 @@ tools. It restores missing or damaged tools in `%LOCALAPPDATA%\MonoSect\tools`
 and uses the installed edition's output location. Updates are manual. This
 local target is excluded from public release packages.
 
-To test the public portable edition's first launch, use
+To test the plain GUI’s first launch and the real download, use
 `./tools/test-first-run.ps1 -BuildDirectory build -Destination build/first-run`
 with a new destination and an internet connection. It runs the hidden GUI
 without preloading any tools, then checks both installed files.
@@ -145,7 +152,8 @@ checksums. To verify Setup, compare `(Get-FileHash .\MonoSect.Desktop-win-x64-Se
 with its entry in `SHA256SUMS.txt`. GitHub Actions also runs a silent install
 on a disposable Windows runner. A signed version tag matching `version.txt`
 triggers the draft release. Review [release checks](docs/PRODUCTION_READINESS.md)
-before publishing.
+before publishing. Use the [local upgrade test](docs/Windows-3.1.md#testing-an-upgrade)
+to validate the same feed and binary against an isolated 3.0.0 fixture.
 
 Hardware probes report available encoders. Jobs use stream copy or software
 encoding. Some codecs and container combinations cannot be joined losslessly.

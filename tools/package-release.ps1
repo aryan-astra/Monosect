@@ -38,7 +38,9 @@ function New-ReleaseStage([string]$Stage, [string]$AppDirectory, [switch]$Instal
     }
     Copy-Item -LiteralPath (Join-Path $repo 'docs/licenses') -Destination $Stage -Recurse
     $docs = New-Item -ItemType Directory -Path (Join-Path $Stage 'docs')
-    Copy-Item -LiteralPath (Join-Path $repo 'docs/PRODUCTION_READINESS.md') -Destination $docs.FullName
+    foreach ($document in 'PRODUCTION_READINESS.md', 'Windows-3.1.md') {
+        Copy-Item -LiteralPath (Join-Path $repo "docs/$document") -Destination $docs.FullName
+    }
     Copy-Item -LiteralPath (Join-Path $repo 'docs/audits') -Destination $docs.FullName -Recurse
     $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Encoding utf8
 
