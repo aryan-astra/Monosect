@@ -565,12 +565,8 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
     }
 
     const Rational end = sourceEnd();
-    if (compareRational(start, end) >= 0) {
-        if (plan.segments.empty()) {
-            plan.failureExplanation = "The source is empty or the first boundary is at the end of the file.";
-            return plan;
-        }
-        plan.planned = true;
+    if (compareRational(start, end) >= 0 && plan.segments.empty()) {
+        plan.failureExplanation = "The source is empty or the first boundary is at the end of the file.";
         return plan;
     }
 
@@ -677,7 +673,7 @@ Result<SplitPlan> SplitPlanner::buildPlan(const std::string& outputDirectory, in
                 "the part begins at the exact position because the head of the part is re-encoded; " +
                 segment.startBoundary.explanation;
         }
-        plan.segments.push_back(segment);
+        plan.segments.push_back(std::move(segment));
         start = chosenEnd;
         // This end decision describes the next part's start, including any
         // adjustment made above to avoid an unusably short part.
@@ -797,32 +793,14 @@ Result<SplitPlan> SplitPlanner::replanRemaining(const SplitPlan& previous, std::
     }
     const Rational start = completedParts > 0 ? previous.segments[completedParts - 1].endSeconds
                                              : previous.segments.front().startSeconds;
-    auto result = buildPlan(previous.outputDirectory, static_cast<int>(completedParts) + 1, start,
-                            completedParts, &previous);
-    if (!result.has_value()) {
-        return result;
-    }
-    SplitPlan& plan = result.value();
-    // Changing parts that were already written would invalidate their record.
-    for (std::size_t i = 0; i < completedParts && i < previous.segments.size(); ++i) {
-        if (i >= plan.segments.size()) {
-            plan.segments.push_back(previous.segments[i]);
-        } else {
-            plan.segments[i] = previous.segments[i];
-        }
-    }
-    std::sort(plan.segments.begin(), plan.segments.end(),
-              [](const SegmentPlan& a, const SegmentPlan& b) { return a.index < b.index; });
-    for (auto& segment : plan.segments) {
-        segment.total = static_cast<int>(plan.segments.size());
-    }
-    plan.planned = true;
-    plan.sizeModel = sizeModel_;
-    return plan;
+    // buildPlan already keeps the completed prefix in order. A failed tail can
+    // still return a partial plan with an explanation; it must stay unplanned.
+    return buildPlan(previous.outputDirectory, static_cast<int>(completedParts) + 1, start,
+                     completedParts, &previous);
 }
 
 Result<SegmentPlan> SplitPlanner::planOnePart(const SplitPlan& reference, Rational startSeconds, int index,
-                                              int totalHint, const std::string& outputDirectory) {
+                                              int totalHint, const std::string& /*outputDirectory*/) {
     stats_ = PlannerStats{};
     const Rational end = sourceEnd();
     if (compareRational(startSeconds, end) >= 0) {
@@ -838,10 +816,9 @@ Result<SegmentPlan> SplitPlanner::planOnePart(const SplitPlan& reference, Ration
                      "position: " + secondsText(startSeconds),
                      "Raise the size limit, raise the duration limit, or allow a mode that can re-encode."};
     }
-    SplitPlan shell = reference;
-    shell.outputDirectory = outputDirectory;
+    // A single part needs only the source metadata. Its name is directory-independent.
     const auto boundary = initialBoundary(&reference, index, startSeconds);
-    SegmentPlan segment = makeSegment(shell, startSeconds, choice.end, index, totalHint, boundary);
+    SegmentPlan segment = makeSegment(reference, startSeconds, choice.end, index, totalHint, boundary);
     segment.endsAtSourceEnd = compareRational(choice.end, end) >= 0;
     return segment;
 }

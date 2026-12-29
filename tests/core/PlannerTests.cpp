@@ -246,6 +246,53 @@ MONOSECT_TEST(replanning_starts_at_the_actual_completed_boundary) {
     CHECK(tail.value().endsAtSourceEnd);
 }
 
+MONOSECT_TEST(a_retry_cannot_publish_an_unplannable_tail_or_break_the_part_count_limit) {
+    const auto source = makeSyntheticSource(250, 50, 25, 0, 44100, false);
+    UserConstraint constraint;
+    constraint.duration = DurationLimit{Rational{2}};
+    const auto original = planFor(source, constraint);
+    CHECK(original.planned && original.partCount() == 5);
+
+    SizeModel calibrated = original.sizeModel;
+    SizeObservation measurement;
+    measurement.actualPayloadBytes = 100'000;
+    measurement.actualFileBytes = 400'000;
+    calibrated.observe(measurement);
+    constraint.size = SizeLimit{.maxBytes = 200'000, .minBytes = std::nullopt};
+    SplitPlanner smaller(source.model, source.index, constraint, {}, calibrated);
+    const auto failed = smaller.replanRemaining(original, 1);
+    CHECK(failed && !failed.value().planned);
+    CHECK(!failed.value().failureExplanation.empty());
+    CHECK_EQ(1u, failed.value().partCount());
+    CHECK_EQ(original.segments.front().outputFileName, failed.value().segments.front().outputFileName);
+    CHECK_EQ(1u, failed.value().sizeModel.observationCount());
+
+    constraint.size.reset();
+    constraint.maxParts = 4;
+    SplitPlanner capped(source.model, source.index, constraint, {}, original.sizeModel);
+    const auto tooMany = capped.replanRemaining(original, 1);
+    CHECK(tooMany && !tooMany.value().planned);
+    CHECK(tooMany.value().failureExplanation.find("at most 4") != std::string::npos);
+}
+
+MONOSECT_TEST(a_larger_retry_that_consumes_the_tail_still_updates_the_plan_totals) {
+    const auto source = makeSyntheticSource(250, 50, 25, 0, 44100, false);
+    UserConstraint constraint;
+    constraint.duration = DurationLimit{Rational{2}};
+    auto original = planFor(source, constraint);
+    constraint.duration = DurationLimit{Rational{10}};
+    SplitPlanner planner(source.model, source.index, constraint, {}, original.sizeModel);
+    const auto larger = planner.planOnePart(original, Rational{0}, 1, 5, "out");
+    CHECK(larger && larger.value().endsAtSourceEnd);
+    original.segments.front() = larger.value();
+    const auto revised = planner.replanRemaining(original, 1);
+    CHECK(revised && revised.value().planned);
+    CHECK_EQ(1u, revised.value().partCount());
+    CHECK_EQ(1, revised.value().segments.front().total);
+    CHECK_EQ(Rational{10}, revised.value().predictedTotalDuration);
+    CHECK_EQ(larger.value().predictedFileBytes, revised.value().predictedTotalBytes);
+}
+
 MONOSECT_TEST(the_source_start_includes_audio_before_the_first_video_frame) {
     SyntheticSource source = makeSyntheticSource();
     PacketIndex shifted;
