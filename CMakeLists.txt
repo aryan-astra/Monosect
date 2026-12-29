@@ -199,6 +199,7 @@ if (MONOSECT_BUILD_TESTS)
         tests/core/MergePlannerTests.cpp
         tests/core/JobStoreTests.cpp
         tests/core/JobRunnerTests.cpp
+        tests/core/MonitorTests.cpp
         tests/core/UiModelTests.cpp
         tests/core/MotionTests.cpp
         tests/core/UiControllerTests.cpp

@@ -70,7 +70,8 @@ struct HardwareCapabilities {
     /// Vendors for which a usable encoder was found, in probe order.
     std::vector<std::string> usableVendors;
 
-    /// Whether GPU utilization telemetry can be read (NVML on Windows).
+    /// Optional evidence from a telemetry source. The FFmpeg probe leaves this
+    /// unconfirmed. SystemMonitor measures utilization independently.
     bool telemetryAvailable = false;
     std::string telemetryDetail;
 
@@ -98,8 +99,8 @@ public:
     HardwareCapabilityProbe(IProcessRunner& runner, std::string ffmpegPath,
                             double perEncoderTimeoutSeconds = 8.0);
 
-    /// Runs `ffmpeg -encoders` and then one encode per listed hardware encoder.
-    /// Never throws and never blocks indefinitely.
+    /// Lists encoders once and tests each supported candidate once. The listing
+    /// and each test get their own cancellation deadline.
     [[nodiscard]] HardwareCapabilities probe();
 
     /// Vendors MonoSect knows how to talk about, in the order it prefers them
@@ -107,7 +108,7 @@ public:
     [[nodiscard]] static const std::vector<std::string>& vendorPreferenceOrder();
 
 private:
-    [[nodiscard]] std::vector<EncoderProbe> listEncoders();
+    [[nodiscard]] std::vector<EncoderProbe> listEncoders(std::string& error);
     /// Encodes a single black frame with `encoder`.  Returns false and fills
     /// `detail` when the encoder refuses, when it is not listed, or when the
     /// probe did not finish inside the deadline.

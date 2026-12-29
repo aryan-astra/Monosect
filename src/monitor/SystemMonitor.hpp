@@ -27,7 +27,9 @@
 
 #include "ui/UiModel.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -56,8 +58,8 @@ public:
     SystemMonitor(const SystemMonitor&) = delete;
     SystemMonitor& operator=(const SystemMonitor&) = delete;
 
-    /// Samples everything that can be sampled right now.  `mediaBytesWritten` and
-    /// `remainingSeconds` come from the job (they are MonoSect's own numbers).
+    /// The UI requests a sample once per second while the panel is open.
+    /// Media throughput uses the job's published bytes and elapsed time.
     [[nodiscard]] ResourceSample sample(std::int64_t mediaBytesWritten, double elapsedSeconds,
                                         double cpuSecondsUsedByJob);
 
@@ -65,15 +67,7 @@ public:
     /// in the resources panel so an "n/a" is explained rather than mysterious.
     [[nodiscard]] const std::string& availabilityNote() const noexcept { return availabilityNote_; }
 
-    /// The display adapters Windows reports, and whether utilization can be read.
-    ///
-    /// The name is known for every vendor, because it comes from DXGI rather than
-    /// from a vendor SDK.  Whether a *percentage* can be read is a separate
-    /// question and is answered separately, so an integrated GPU is never shown as
-    /// though the machine had no GPU at all.
-    ///
-    /// One line describing the adapters, e.g.
-    /// "Intel(R) UHD Graphics (integrated)".
+    /// Names are available on first draw, independently of the utilization sample.
     [[nodiscard]] std::string gpuDescription() const;
 
     /// Physical/logical cores, used by the resource policy and shown in the UI.
@@ -94,7 +88,7 @@ private:
     /// Enumerates the display adapters, once.  Whether the attempt happened is
     /// recorded even when it found nothing: the set of adapters in a machine does
     /// not change between two samples, so re-asking is pure cost.
-    void discoverGpuAdapters();
+    void discoverGpuAdapters() const;
 
     /// Opens the "\GPU Engine" counter set and binds it to the adapters found above.
     void initGpuTelemetry();
@@ -115,25 +109,17 @@ private:
     bool diskTried_ = false;
 
     // --- GPU telemetry -----------------------------------------------------------------
-    struct GpuAdapter {
-        std::uint32_t luidHigh = 0;
-        std::uint32_t luidLow = 0;
-        std::string name;
-        // The performance-counter instance name fragment for this adapter, e.g.
-        // L"luid_0x00000000_0x00008994".  The counters carry the LUID and nothing
-        // else that links them to an adapter, so this is the join key.  Wide because
-        // that is what PdhGetFormattedCounterArrayW hands back.
-        std::wstring luidToken;
-    };
-
-    std::vector<GpuAdapter> gpuAdapters_;
-    std::string gpuAdapterSummary_;
-
-    bool gpuAdaptersTried_ = false;
+    // Lazily populated on the UI thread. Jobs that only need the CPU topology
+    // never create a DXGI factory or open performance counters.
+    mutable std::vector<std::wstring> gpuLuidTokens_;
+    mutable std::string gpuAdapterSummary_;
+    mutable bool gpuAdaptersTried_ = false;
     bool gpuTried_ = false;
     // PDH handles, held as void* so this header needs no SDK include.
     void* gpuQuery_ = nullptr;    // PDH_HQUERY
     void* gpuCounter_ = nullptr;  // PDH_HCOUNTER - the wildcard "\GPU Engine" counter
+    std::unique_ptr<std::byte[]> gpuBuffer_;
+    std::uint32_t gpuBufferBytes_ = 0;
 
     int logicalCores_ = 1;
     int physicalCores_ = 1;

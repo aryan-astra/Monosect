@@ -1,10 +1,12 @@
 #include "monitor/SystemMonitor.hpp"
 
-#include <cstdio>
+#include <cmath>
+#include <cwchar>
 #include <iterator>
 #include <string_view>
 
 #if defined(_WIN32)
+#include <unordered_map>
 #include <windows.h>
 // IDXGIFactory1 / IDXGIAdapter1 / DXGI_ADAPTER_DESC1.  DXGI is how Windows itself
 // names every display adapter from every vendor, which is what replaced the
@@ -26,6 +28,14 @@ namespace {
 double ratio(double numerator, double denominator) {
     return denominator > 0.0 ? numerator / denominator : 0.0;
 }
+
+#if defined(_WIN32)
+bool validCounter(const PDH_FMT_COUNTERVALUE& value) {
+    // Both statuses describe measurements. On errors the union is undefined.
+    return (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA) &&
+           std::isfinite(value.doubleValue) && value.doubleValue >= 0.0;
+}
+#endif
 
 } // namespace
 
@@ -82,13 +92,11 @@ SystemMonitor::SystemMonitor() {
     logicalCores_ = cores == 0 ? 1 : static_cast<int>(cores);
     physicalCores_ = logicalCores_;
 #endif
-    availabilityNote_ = "CPU and memory from the operating system";
-    // The adapters in a machine do not change while it is running, so they are
-    // enumerated once here rather than on the first sample.  It matters for more than
-    // tidiness: the UI asks for the adapter *name* the moment the panel is drawn, and
-    // deferring this to the first sample made a machine with a GPU announce "no display
-    // adapter" for the first second.
-    discoverGpuAdapters();
+    availabilityNote_ = "CPU and memory are system-wide readings from the operating system. "
+                        "Media written is the job's average output rate.";
+#if defined(_WIN32)
+    availabilityNote_.append(" Windows performance counters measure disk activity across all drives.");
+#endif
 }
 
 SystemMonitor::~SystemMonitor() {
@@ -149,7 +157,9 @@ MeasuredValue SystemMonitor::cpuPercent() {
     std::uint64_t iowait = 0;
     std::uint64_t irq = 0;
     std::uint64_t softirq = 0;
-    stream >> label >> user >> nice >> system >> idle >> iowait >> irq >> softirq;
+    if (!(stream >> label >> user >> nice >> system >> idle >> iowait >> irq >> softirq) || label != "cpu") {
+        return MeasuredValue::unknown("/proc/stat did not report CPU times");
+    }
     const std::uint64_t idleTicks = idle + iowait;
     const std::uint64_t busyTicks = user + nice + system + irq + softirq;
     if (!cpuBaseline_) {
@@ -185,21 +195,26 @@ MeasuredValue SystemMonitor::memoryPercent() {
     std::ifstream info("/proc/meminfo");
     std::string line;
     double total = 0.0;
-    double available = 0.0;
+    double available = -1.0;
     while (std::getline(info, line)) {
+        if (!line.starts_with("MemTotal:") && !line.starts_with("MemAvailable:")) {
+            continue;
+        }
         std::istringstream stream(line);
         std::string key;
         double value = 0.0;
-        std::string unit;
-        stream >> key >> value >> unit;
-        if (key == "MemTotal:") {
-            total = value;
-        } else if (key == "MemAvailable:") {
-            available = value;
+        if (stream >> key >> value) {
+            (key == "MemTotal:" ? total : available) = value;
+        }
+        if (total > 0.0 && available >= 0.0) {
+            break;
         }
     }
     if (total <= 0.0) {
         return MeasuredValue::unknown("/proc/meminfo did not report MemTotal");
+    }
+    if (available < 0.0 || available > total) {
+        return MeasuredValue::unknown("/proc/meminfo did not report a valid MemAvailable");
     }
     return MeasuredValue::of(100.0 * ratio(total - available, total));
 #else
@@ -207,12 +222,7 @@ MeasuredValue SystemMonitor::memoryPercent() {
 #endif
 }
 
-void SystemMonitor::discoverGpuAdapters() {
-    // Guarded on "tried", not on a handle: the adapters in a machine do not change
-    // between two samples, so this is done once and the answer kept.  The previous
-    // NVML-based version guarded on the library handle, which stays null on every
-    // failure path, so on any machine without an NVIDIA card the search - and its
-    // sentence of explanation - repeated on every sample.
+void SystemMonitor::discoverGpuAdapters() const {
     if (gpuAdaptersTried_) {
         return;
     }
@@ -232,11 +242,8 @@ void SystemMonitor::discoverGpuAdapters() {
 
     for (UINT index = 0;; ++index) {
         IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        if (FAILED(factory->EnumAdapters1(index, &adapter)) || adapter == nullptr) {
             break;
-        }
-        if (adapter == nullptr) {
-            continue;
         }
         DXGI_ADAPTER_DESC1 description{};
         const HRESULT described = adapter->GetDesc1(&description);
@@ -253,78 +260,39 @@ void SystemMonitor::discoverGpuAdapters() {
             continue;
         }
 
-        GpuAdapter entry;
-        entry.luidHigh = static_cast<std::uint32_t>(description.AdapterLuid.HighPart);
-        entry.luidLow = static_cast<std::uint32_t>(description.AdapterLuid.LowPart);
-        // No integrated/discrete label, because there is no way to get one that can be
-        // trusted: DedicatedVideoMemory is *not* the test.  Measured on an Intel UHD
-        // integrated part, DXGI reports 128 MiB of dedicated memory - a reserved BIOS
-        // region - and Windows would call the same card "discrete" on that number.
-        // IDXGIAdapter3::GetDesc3's GraphicsPreemptionGranularity is the documented
-        // discriminator and MinGW's DXGI headers stop at IDXGIAdapter2, so rather than
-        // guess in a panel whose whole purpose is not guessing, the panel states the
-        // name and nothing it cannot support.
-
-        // DXGI_ADAPTER_DESC1::Description is a WCHAR[128] that the documentation
-        // describes as NUL-padded rather than guaranteed NUL-terminated, so the
-        // length is bounded explicitly rather than by strlen, and the two-call size
-        // query means a name that somehow fills all 128 units still converts rather
-        // than degrading to "unnamed adapter".
-        {
-            constexpr int capacity = 128;
-            const int needed = WideCharToMultiByte(CP_UTF8, 0, description.Description, capacity, nullptr, 0,
-                                                   nullptr, nullptr);
-            if (needed > 0) {
-                std::string narrow(static_cast<std::size_t>(needed), '\0');
-                if (WideCharToMultiByte(CP_UTF8, 0, description.Description, capacity, narrow.data(),
-                                        needed, nullptr, nullptr) > 0) {
-                    while (!narrow.empty() && narrow.back() == '\0') {
-                        narrow.pop_back();
-                    }
-                    entry.name = narrow;
-                }
-            }
+        if (!gpuAdapterSummary_.empty()) {
+            gpuAdapterSummary_.append(", ");
         }
-        if (entry.name.empty()) {
-            entry.name = "unnamed adapter";
+        // DXGI's fixed-size field may fill all 128 UTF-16 units.
+        const std::wstring_view name(description.Description, std::size(description.Description));
+        const auto length = name.substr(0, name.find(L'\0')).size();
+        char utf8[4 * std::size(description.Description)];
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, name.data(), static_cast<int>(length), utf8,
+                                               static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+        if (bytes > 0) {
+            gpuAdapterSummary_.append(utf8, static_cast<std::size_t>(bytes));
+        } else {
+            gpuAdapterSummary_.append("unnamed adapter");
         }
-
         wchar_t token[64]{};
-        std::swprintf(token, std::size(token), L"luid_0x%08X_0x%08X", entry.luidHigh, entry.luidLow);
-        entry.luidToken = token;
-
-        gpuAdapters_.push_back(std::move(entry));
-        if (gpuAdapters_.size() == 8) {
-            // A machine with more than eight adapters is not a thing, and the
-            // enumeration below is unbounded.
-            break;
-        }
+        std::swprintf(token, std::size(token), L"luid_0x%08x_0x%08x",
+                      static_cast<unsigned>(description.AdapterLuid.HighPart),
+                      static_cast<unsigned>(description.AdapterLuid.LowPart));
+        gpuLuidTokens_.emplace_back(token);
     }
     factory->Release();
 
-    if (gpuAdapters_.empty()) {
+    if (gpuLuidTokens_.empty()) {
         gpuAdapterSummary_ = "Windows reports no display adapter through DXGI";
-        return;
     }
-
-    gpuAdapterSummary_ = gpuDescription();
 #else
     gpuAdapterSummary_ = "display adapter enumeration is only implemented on Windows";
 #endif
 }
 
 std::string SystemMonitor::gpuDescription() const {
-    if (gpuAdapters_.empty()) {
-        return "no display adapter";
-    }
-    std::string text;
-    for (std::size_t index = 0; index < gpuAdapters_.size(); ++index) {
-        if (index != 0) {
-            text.append(", ");
-        }
-        text.append(gpuAdapters_[index].name);
-    }
-    return text;
+    discoverGpuAdapters();
+    return gpuAdapterSummary_;
 }
 
 void SystemMonitor::initGpuTelemetry() {
@@ -334,7 +302,7 @@ void SystemMonitor::initGpuTelemetry() {
     }
     gpuTried_ = true;
 #if defined(_WIN32)
-    if (gpuAdapters_.empty()) {
+    if (gpuLuidTokens_.empty()) {
         // Already explained by discoverGpuAdapters; gpuAdapterSummary_ says why.
         return;
     }
@@ -348,7 +316,7 @@ void SystemMonitor::initGpuTelemetry() {
     // already make this point.
     PDH_HQUERY query = nullptr;
     if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS || query == nullptr) {
-        availabilityNote_.append(". GPU: the Windows GPU Engine counters are not present on this system");
+        availabilityNote_.append(" Windows GPU Engine counters are unavailable.");
         return;
     }
     gpuQuery_ = query;
@@ -363,13 +331,14 @@ void SystemMonitor::initGpuTelemetry() {
         counter == nullptr) {
         PdhCloseQuery(query);
         gpuQuery_ = nullptr;
-        availabilityNote_.append(". GPU: the Windows GPU Engine counter could not be opened");
+        availabilityNote_.append(" The Windows GPU Engine counter could not be opened.");
         return;
     }
     gpuCounter_ = counter;
-    availabilityNote_.append(". GPU: name and utilization from the Windows GPU Engine counters");
+    availabilityNote_.append(" GPU names come from DXGI. GPU usage is the busiest engine "
+                             "across all processes, measured by Windows performance counters.");
 #else
-    availabilityNote_.append(". GPU telemetry is only implemented on Windows");
+    availabilityNote_.append(" GPU telemetry is only implemented on Windows.");
 #endif
 }
 
@@ -390,10 +359,8 @@ void SystemMonitor::shutdownGpuTelemetry() {
 
 MeasuredValue SystemMonitor::gpuPercent() {
     initGpuTelemetry();
-    if (gpuAdapters_.empty()) {
-        return MeasuredValue::unknown(gpuAdapterSummary_.empty()
-                                          ? std::string("no display adapter was found on this machine")
-                                          : gpuAdapterSummary_);
+    if (gpuLuidTokens_.empty()) {
+        return MeasuredValue::unknown(gpuAdapterSummary_);
     }
 #if defined(_WIN32)
     if (gpuQuery_ == nullptr || gpuCounter_ == nullptr) {
@@ -406,58 +373,71 @@ MeasuredValue SystemMonitor::gpuPercent() {
         return MeasuredValue::unknown("the GPU Engine counters could not be sampled");
     }
 
-    // The array comes back with an instance name per item, which is what makes the
-    // LUID filter below possible: the counter set is machine-wide, and only the
-    // instance name says which adapter an engine belongs to.
-    std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items(64);
-    DWORD bufferBytes = static_cast<DWORD>(items.size() * sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
+    // PDH returns an array followed by its instance names. Keep that byte buffer
+    // between samples. Only a zero-length request gives a reliable required size.
     DWORD itemCount = 0;
-    PDH_STATUS read = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bufferBytes, &itemCount,
-                                                    items.data());
+    auto readItems = [&]() {
+        DWORD bytes = gpuBufferBytes_;
+        return PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bytes, &itemCount,
+                                             reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(gpuBuffer_.get()));
+    };
+    PDH_STATUS read = gpuBuffer_ ? readItems() : static_cast<PDH_STATUS>(PDH_MORE_DATA);
     if (read == static_cast<PDH_STATUS>(PDH_MORE_DATA)) {
-        // The instance set grew between the collect and the read.  Sizing from the
-        // byte count PDH just reported and trying once more is enough; a machine
-        // growing the set again inside one sample is not a case worth looping on.
-        const std::size_t needed = bufferBytes / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) + 1;
-        items.resize(needed);
-        bufferBytes = static_cast<DWORD>(items.size() * sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
-        itemCount = 0;
-        read = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bufferBytes, &itemCount,
-                                             items.data());
+        DWORD required = 0;
+        constexpr DWORD maxBytes = 8 * 1024 * 1024;
+        if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &required, &itemCount, nullptr) !=
+                static_cast<PDH_STATUS>(PDH_MORE_DATA) || required == 0 || required > maxBytes) {
+            return MeasuredValue::unknown("the GPU Engine counters could not be buffered");
+        }
+        // Leave room for new processes. A second overflow waits for the next sample.
+        DWORD bytes = required + required / 4;
+        if (bytes > maxBytes) {
+            bytes = maxBytes;
+        }
+        gpuBuffer_ = std::make_unique_for_overwrite<std::byte[]>(bytes);
+        gpuBufferBytes_ = bytes;
+        read = readItems();
     }
-    if (read != static_cast<PDH_STATUS>(ERROR_SUCCESS)) {
+    if (read != ERROR_SUCCESS || itemCount > gpuBufferBytes_ / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W)) {
         return MeasuredValue::unknown("the GPU Engine counters have no value yet");
     }
 
-    // One adapter reports a separate percentage per engine (3D, video decode, video
-    // processing, copy, ...).  Windows' own headline figure is the busiest engine,
-    // and that is what is reported here: summing them can exceed 100 % and would be
-    // read as a measurement when it is really an overlap of several.
-    double busiest = 0.0;
-    bool sawOurs = false;
-    const std::size_t reported = itemCount < items.size() ? itemCount : items.size();
-    for (std::size_t index = 0; index < reported; ++index) {
+    // Instances are per process. Strip pid_* and group by adapter, physical
+    // device and engine. Parallel engines can overlap, so report the busiest.
+    const auto* items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(gpuBuffer_.get());
+    std::unordered_map<std::wstring_view, double> usage;
+    double busiest = -1.0;
+    for (DWORD index = 0; index < itemCount; ++index) {
         const PDH_FMT_COUNTERVALUE_ITEM_W& item = items[index];
-        bool ours = false;
-        for (const GpuAdapter& adapter : gpuAdapters_) {
-            if (std::wstring_view(item.szName).find(adapter.luidToken) != std::wstring_view::npos) {
-                ours = true;
-                break;
+        if (!item.szName || !validCounter(item.FmtValue) ||
+            (busiest >= 0.0 && item.FmtValue.doubleValue == 0.0)) {
+            continue;
+        }
+        const std::wstring_view instance(item.szName);
+        const auto start = instance.find(L"luid_");
+        if (start == std::wstring_view::npos) {
+            continue;
+        }
+        const auto key = instance.substr(start);
+        for (const auto& token : gpuLuidTokens_) {
+            if (key.size() < token.size() || _wcsnicmp(key.data(), token.c_str(), token.size()) != 0) {
+                continue;
             }
-        }
-        if (!ours) {
-            continue;
-        }
-        sawOurs = true;
-        if (item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA || item.FmtValue.doubleValue < 0.0) {
-            continue;
-        }
-        if (item.FmtValue.doubleValue > busiest) {
-            busiest = item.FmtValue.doubleValue;
+            if (busiest < 0.0) {
+                busiest = 0.0;
+            }
+            if (item.FmtValue.doubleValue > 0.0) {
+                const auto engine = key.substr(0, key.find(L"_engtype_"));
+                const double total = (usage[engine] += item.FmtValue.doubleValue);
+                if (total > busiest) {
+                    busiest = total;
+                }
+            }
+            break;
         }
     }
-    if (!sawOurs) {
-        return MeasuredValue::unknown("no process is currently using " + gpuDescription());
+    if (busiest < 0.0) {
+        return MeasuredValue::unknown("no valid GPU Engine sample is available for " + gpuAdapterSummary_);
     }
     if (busiest > 100.0) {
         busiest = 100.0;
@@ -491,7 +471,6 @@ void SystemMonitor::initDiskCounters() {
 
 MeasuredValue SystemMonitor::diskBytesPerSecond(bool read) {
 #if defined(_WIN32)
-    initDiskCounters();
     if (diskQuery_ == nullptr) {
         return MeasuredValue::unknown("the disk throughput counters are not present on this system");
     }
@@ -500,15 +479,9 @@ MeasuredValue SystemMonitor::diskBytesPerSecond(bool read) {
     // after a query is opened produces.  doubleValue is undefined then, so it is not
     // read - and a zero is never shown in its place, which would read as "idle disk".
     PDH_FMT_COUNTERVALUE value{};
-    if (PdhGetFormattedCounterValue(read ? diskReadCounter_ : diskWriteCounter_, PDH_FMT_DOUBLE, nullptr,
-                                    &value) != ERROR_SUCCESS) {
+    if (PdhGetFormattedCounterValue(read ? diskReadCounter_ : diskWriteCounter_, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                                    nullptr, &value) != ERROR_SUCCESS || !validCounter(value)) {
         return MeasuredValue::unknown("the disk counter value is not available yet");
-    }
-    if (value.CStatus != PDH_CSTATUS_VALID_DATA) {
-        return MeasuredValue::unknown("the first disk sample establishes the baseline");
-    }
-    if (value.doubleValue < 0.0) {
-        return MeasuredValue::unknown("the disk counter reported a negative rate");
     }
     return MeasuredValue::of(value.doubleValue);
 #else
@@ -523,20 +496,21 @@ ResourceSample SystemMonitor::sample(std::int64_t mediaBytesWritten, double elap
     sample.cpuPercent = cpuPercent();
     sample.memoryPercent = memoryPercent();
     sample.gpuPercent = gpuPercent();
+    // Both rates must use the same collection. A failed collection would
+    // otherwise leave the previous sample readable.
+    bool diskCollectionFailed = false;
 #if defined(_WIN32)
-    // One collection for both disk figures.  This used to call diskBytesPerSecond
-    // twice, and each call collected the query itself, so the read and write numbers
-    // were measured over two different windows a microsecond apart - they could not
-    // agree with each other or with a graph drawn from either.  Collecting once makes
-    // both describe the same interval and halves the PDH work per sample.
     initDiskCounters();
-    if (diskQuery_ != nullptr) {
-        PdhCollectQueryData(diskQuery_);
-    }
+    diskCollectionFailed = diskQuery_ != nullptr && PdhCollectQueryData(diskQuery_) != ERROR_SUCCESS;
 #endif
-    sample.diskReadBytesPerSecond = diskBytesPerSecond(true);
-    sample.diskWriteBytesPerSecond = diskBytesPerSecond(false);
-    if (elapsedSeconds > 0.5 && mediaBytesWritten >= 0) {
+    if (diskCollectionFailed) {
+        sample.diskReadBytesPerSecond = MeasuredValue::unknown("the disk counters could not be sampled");
+        sample.diskWriteBytesPerSecond = sample.diskReadBytesPerSecond;
+    } else {
+        sample.diskReadBytesPerSecond = diskBytesPerSecond(true);
+        sample.diskWriteBytesPerSecond = diskBytesPerSecond(false);
+    }
+    if (std::isfinite(elapsedSeconds) && elapsedSeconds > 0.5 && mediaBytesWritten >= 0) {
         // MonoSect's own number: bytes of published media per second.  It counts
         // only verified output, which is what makes it useful next to the disk
         // counters (the rest of the disk traffic is the source being read).

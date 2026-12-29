@@ -1,18 +1,10 @@
 #include "monitor/HardwareCapabilities.hpp"
 
-#include "core/Sha256.hpp"
-#include "engine/ProcessRunners.hpp"
-
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cctype>
-#include <cstdlib>
+#include <cmath>
 #include <sstream>
-
-#if defined(_WIN32)
-#include <windows.h>
-#endif
+#include <string_view>
 
 namespace monosect::core {
 namespace {
@@ -38,74 +30,36 @@ constexpr EncoderCandidate kCandidates[] = {
     {"hevc_videotoolbox", "Apple", "hevc"},
 };
 
-std::string vendorOf(const std::string& encoder) {
-    for (const EncoderCandidate& candidate : kCandidates) {
-        if (encoder == candidate.encoder) {
-            return candidate.vendor;
-        }
-    }
-    return {};
-}
-
-std::string codecOf(const std::string& encoder) {
-    for (const EncoderCandidate& candidate : kCandidates) {
-        if (encoder == candidate.encoder) {
-            return candidate.codec;
-        }
-    }
-    return {};
+// Both the listing and the test encode run below normal priority. A hung
+// listing must also release the background worker when the window closes.
+ProcessResult runProbe(IProcessRunner& runner, ProcessSpec& spec, double timeoutSeconds) {
+    spec.lowPriority = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeoutSeconds);
+    ProcessCallbacks callbacks;
+    callbacks.shouldCancel = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+    return runner.run(spec, callbacks);
 }
 
 /// True when FFmpeg's `-encoders` flag column looks like one.  The column is six
 /// characters drawn from `-.AVSDFTXBOLmisl8I`; anything else is a banner or a
 /// blank line and must not be mistaken for a row.
-bool looksLikeFlagColumn(const std::string& column) {
-    if (column.size() != 6) {
-        return false;
-    }
-    static const std::string kAllowed = "-.AVSDFTXBOLmisl8I";
-    for (const char c : column) {
-        if (kAllowed.find(c) == std::string::npos) {
-            return false;
-        }
-    }
-    return true;
+bool looksLikeFlagColumn(std::string_view column) {
+    return column.size() == 6 && column.front() == 'V' &&
+           column.find_first_not_of("-.AVSDFTXBOLmisl8I") == std::string_view::npos;
 }
 
-std::vector<std::string> splitWhitespace(const std::string& text) {
-    std::vector<std::string> out;
-    std::istringstream stream(text);
-    std::string token;
-    while (stream >> token) {
-        out.push_back(token);
+// A listing contains hundreds of descriptions. Read only flags and name until
+// a row matches one of our vendor encoders.
+std::string_view takeColumn(std::string_view& line) {
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string_view::npos) {
+        line = {};
+        return {};
     }
-    return out;
-}
-
-/// True when nvml.dll can be loaded, which is the only telemetry interface
-/// MonoSect implements.  The AMD and Intel equivalents are deliberately absent
-/// (see the class comment): reporting a guessed number for a GPU MonoSect cannot
-/// measure would be a false claim, so those machines get "n/a" with a reason.
-bool nvmlTelemetryAvailable(std::string& detail) {
-#if defined(_WIN32)
-    HMODULE library = ::LoadLibraryW(L"nvml.dll");
-    if (library == nullptr) {
-        detail = "NVML is not present, which means no NVIDIA driver is installed on this machine";
-        return false;
-    }
-    const bool hasUtilization = ::GetProcAddress(library, "nvmlDeviceGetUtilizationRates") != nullptr;
-    const bool hasInit = ::GetProcAddress(library, "nvmlInit_v2") != nullptr;
-    ::FreeLibrary(library);
-    if (!hasInit || !hasUtilization) {
-        detail = "nvml.dll is present but does not expose nvmlInit_v2/nvmlDeviceGetUtilizationRates";
-        return false;
-    }
-    detail = "NVIDIA NVML";
-    return true;
-#else
-    detail = "GPU telemetry is only implemented for NVIDIA GPUs on Windows";
-    return false;
-#endif
+    line.remove_prefix(first);
+    const auto token = line.substr(0, line.find_first_of(" \t"));
+    line.remove_prefix(token.size());
+    return token;
 }
 
 } // namespace
@@ -121,125 +75,86 @@ const std::vector<std::string>& HardwareCapabilityProbe::vendorPreferenceOrder()
 HardwareCapabilityProbe::HardwareCapabilityProbe(IProcessRunner& runner, std::string ffmpegPath,
                                                  double perEncoderTimeoutSeconds)
     : runner_(runner), ffmpegPath_(std::move(ffmpegPath)),
-      perEncoderTimeoutSeconds_(perEncoderTimeoutSeconds > 0.5 ? perEncoderTimeoutSeconds : 8.0) {}
+      perEncoderTimeoutSeconds_(std::isfinite(perEncoderTimeoutSeconds) && perEncoderTimeoutSeconds > 0.5
+                                    ? perEncoderTimeoutSeconds : 8.0) {}
 
-std::vector<EncoderProbe> HardwareCapabilityProbe::listEncoders() {
-    std::vector<EncoderProbe> out;
+std::vector<EncoderProbe> HardwareCapabilityProbe::listEncoders(std::string& error) {
     ProcessSpec spec;
     spec.program = ffmpegPath_;
     spec.arguments = {"-hide_banner", "-nostdin", "-loglevel", "error", "-encoders"};
     spec.captureStdout = true;
-    const ProcessResult result = runner_.run(spec, ProcessCallbacks{});
-    if (!result.launched) {
-        return out;
+    spec.maxCapturedBytes = 1024 * 1024;
+    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_);
+    if (result.canceled) {
+        error = "FFmpeg did not finish listing encoders before the deadline.";
+        return {};
     }
-    for (const std::string& line : splitLines(result.stdoutText)) {
-        // " V....D h264_nvenc    NVIDIA NVENC H.264 encoder"
-        const std::vector<std::string> columns = splitWhitespace(line);
-        if (columns.size() < 2 || !looksLikeFlagColumn(columns[0])) {
+    if (!result.launched) {
+        error = "FFmpeg could not be started, so no encoder could be checked: " + result.launchError;
+        return {};
+    }
+    if (result.exitCode != 0) {
+        error = "FFmpeg could not list the encoders (exit code " + std::to_string(result.exitCode) + ").";
+        return {};
+    }
+
+    std::vector<EncoderProbe> out;
+    std::string_view listing(result.stdoutText);
+    while (!listing.empty()) {
+        const auto end = listing.find_first_of("\r\n");
+        auto line = listing.substr(0, end);
+        listing = end == std::string_view::npos ? std::string_view{} : listing.substr(end + 1);
+        if (!looksLikeFlagColumn(takeColumn(line))) {
             continue;
         }
-        const std::string& name = columns[1];
-        // Video encoders only: MonoSect's re-encode paths are video and audio,
-        // and an audio hardware encoder would have to be probed separately.
-        if (columns[0].find('V') == std::string::npos) {
-            continue;
-        }
-        bool interesting = false;
+        const auto name = takeColumn(line);
         for (const EncoderCandidate& candidate : kCandidates) {
-            if (name == candidate.encoder) {
-                interesting = true;
+            if (name != candidate.encoder) {
+                continue;
+            }
+            if (std::any_of(out.begin(), out.end(), [name](const auto& row) { return row.encoder == name; })) {
                 break;
             }
+            EncoderProbe probe;
+            probe.encoder = name;
+            probe.vendor = candidate.vendor;
+            probe.codecName = candidate.codec;
+            probe.listed = true;
+            const auto first = line.find_first_not_of(" \t");
+            if (first != std::string_view::npos) {
+                probe.description = line.substr(first);
+            }
+            out.push_back(std::move(probe));
+            break;
         }
-        if (!interesting) {
-            continue;
-        }
-        EncoderProbe probe;
-        probe.encoder = name;
-        probe.vendor = vendorOf(name);
-        probe.codecName = codecOf(name);
-        probe.listed = true;
-        std::istringstream description(line);
-        std::string flags;
-        std::string ignored;
-        description >> flags >> ignored;
-        std::getline(description, probe.description);
-        // Trim the leading whitespace the stream left behind.
-        const std::size_t first = probe.description.find_first_not_of(" \t");
-        probe.description = first == std::string::npos ? std::string() : probe.description.substr(first);
-        out.push_back(std::move(probe));
+    }
+    if (out.empty()) {
+        error = "This FFmpeg build lists none of the hardware encoders MonoSect knows how to test.";
     }
     return out;
 }
 
 bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::string& detail) {
-    // A one-frame encode of FFmpeg's own synthetic source, written to the null
-    // muxer: nothing is written to disk, so the result depends only on the
-    // encoder and the machine.
-    //
-    // `-pix_fmt yuv420p` is passed on the first attempt because most vendor
-    // encoders reject an unspecified pixel format; if that is what failed, a
-    // second attempt without it distinguishes "this encoder cannot run" from
-    // "this encoder needs a pixel format MonoSect did not guess", which are
-    // different answers for the user.
-    struct Attempt {
-        bool withPixelFormat;
-    };
-    const Attempt attempts[] = {{true}, {false}};
-
-    std::string lastDetail;
-    for (const Attempt& attempt : attempts) {
-        ProcessSpec spec;
-        spec.program = ffmpegPath_;
-        spec.arguments = {"-hide_banner", "-nostdin", "-loglevel", "error",
-                          "-f", "lavfi", "-i", "color=c=black:s=128x128:r=25",
-                          "-frames:v", "1"};
-        if (attempt.withPixelFormat) {
-            spec.arguments.push_back("-pix_fmt");
-            spec.arguments.push_back("yuv420p");
-        }
-        spec.arguments.push_back("-c:v");
-        spec.arguments.push_back(encoder);
-        spec.arguments.push_back("-f");
-        spec.arguments.push_back("null");
-        spec.arguments.push_back("-");
-        spec.captureStderr = true;
-
-        // A bounded probe: a wedged driver must not freeze the application.
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(static_cast<int>(perEncoderTimeoutSeconds_ * 1000.0));
-        auto expired = std::make_shared<std::atomic<bool>>(false);
-        auto clock = std::make_shared<std::chrono::steady_clock::time_point>(deadline);
-        ProcessCallbacks callbacks;
-        callbacks.shouldCancel = [expired, clock]() {
-            if (std::chrono::steady_clock::now() >= *clock) {
-                expired->store(true);
-                return true;
-            }
-            return false;
-        };
-
-        const ProcessResult result = runner_.run(spec, callbacks);
-        if (result.canceled || expired->load()) {
-            detail = "the probe did not finish within " + std::to_string(static_cast<int>(perEncoderTimeoutSeconds_)) +
-                     " s, so the encoder is treated as unusable";
-            return false;
-        }
-        if (result.launched && result.exitCode == 0) {
-            detail.clear();
-            return true;
-        }
-        if (!result.launched) {
-            detail = "FFmpeg could not be started for the probe: " + result.launchError;
-            return false;
-        }
-        lastDetail = joinForDisplay(result.stderrTail, 400);
-    }
-    if (lastDetail.empty()) {
-        detail = "the one-frame test encode failed without a message";
+    // Let FFmpeg negotiate the pixel format in the same process. Forcing
+    // yuv420p first used to repeat every failed probe, including missing drivers.
+    ProcessSpec spec;
+    spec.program = ffmpegPath_;
+    spec.arguments = {"-hide_banner", "-nostdin", "-loglevel", "error",
+                      "-abort_on", "empty_output", "-filter_threads", "1",
+                      "-f", "lavfi", "-i", "color=c=black:s=320x240:r=25",
+                      "-frames:v", "1", "-threads", "1", "-c:v", encoder, "-f", "null", "-"};
+    spec.maxCapturedBytes = 16 * 1024;
+    const ProcessResult result = runProbe(runner_, spec, perEncoderTimeoutSeconds_);
+    if (result.canceled) {
+        detail = "the one-frame test encode did not finish before the deadline";
+    } else if (!result.launched) {
+        detail = "FFmpeg could not be started for the probe: " + result.launchError;
+    } else if (result.exitCode != 0) {
+        const std::string message = joinForDisplay(result.stderrTail, 400);
+        detail = message.empty() ? "the one-frame test encode failed without a message"
+                                 : "the one-frame test encode failed: " + message;
     } else {
-        detail = "the one-frame test encode failed: " + lastDetail;
+        return true;
     }
     return false;
 }
@@ -247,24 +162,7 @@ bool HardwareCapabilityProbe::testEncoder(const std::string& encoder, std::strin
 HardwareCapabilities HardwareCapabilityProbe::probe() {
     HardwareCapabilities capabilities;
     const auto started = std::chrono::steady_clock::now();
-
-    capabilities.encoders = listEncoders();
-    if (capabilities.encoders.empty()) {
-        // No candidate encoder is even present in this FFmpeg build, which is a
-        // real answer (not a failed probe) - but it must be distinguishable from
-        // "FFmpeg could not be run", so the reason is recorded either way.
-        ProcessSpec spec;
-        spec.program = ffmpegPath_;
-        spec.arguments = {"-hide_banner", "-nostdin", "-loglevel", "error", "-encoders"};
-        const ProcessResult result = runner_.run(spec, ProcessCallbacks{});
-        if (!result.launched) {
-            capabilities.probeError = "FFmpeg could not be started, so no encoder could be checked: " +
-                                      result.launchError;
-        } else {
-            capabilities.probeError =
-                "This FFmpeg build lists none of the hardware encoders MonoSect knows how to test.";
-        }
-    }
+    capabilities.encoders = listEncoders(capabilities.probeError);
 
     for (EncoderProbe& probe : capabilities.encoders) {
         std::string detail;
@@ -277,9 +175,6 @@ HardwareCapabilities HardwareCapabilityProbe::probe() {
         }
     }
 
-    std::string telemetryDetail;
-    capabilities.telemetryAvailable = nvmlTelemetryAvailable(telemetryDetail);
-    capabilities.telemetryDetail = telemetryDetail;
     capabilities.probed = true;
     capabilities.probeSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return capabilities;
@@ -316,7 +211,7 @@ GpuCapability HardwareCapabilities::toGpuCapability(bool userEnabledGpu, bool jo
     }
     if (!probeError.empty() && encoders.empty()) {
         gpu.vendor = "none";
-        gpu.name = "no usable hardware encoder";
+        gpu.name = "no hardware encoder was verified";
         gpu.probeDetail = probeError;
         return gpu;
     }
@@ -344,9 +239,10 @@ GpuCapability HardwareCapabilities::toGpuCapability(bool userEnabledGpu, bool jo
                 break;
             }
         }
-    } else if (anyListed && jobWillEncode) {
+    } else if (jobWillEncode) {
         gpu.vendor = usableVendors.empty() ? "none" : usableVendors.front();
-        gpu.name = "hardware encoders are listed but none of them produced a frame";
+        gpu.name = userEnabledGpu ? "no usable H.264 hardware encoder was verified"
+                                  : "hardware encoding is disabled";
     } else {
         gpu.vendor = "none";
         gpu.name = "no hardware encoder is needed by this job (it copies packets)";
@@ -361,12 +257,9 @@ std::string HardwareCapabilities::describe() const {
                 "accelerate. Until it has, the software encoders are used.";
         return text.str();
     }
-    if (!probeError.empty()) {
-        text << probeError << " ";
-    }
     if (encoders.empty()) {
-        text << "No hardware video encoder was found. MonoSect will use the software encoders when it has to "
-                "re-encode at all.";
+        text << (probeError.empty() ? "No hardware video encoder was verified." : probeError)
+             << " MonoSect will use software encoders when re-encoding is required.";
         return text.str();
     }
     int usable = 0;
@@ -381,9 +274,11 @@ std::string HardwareCapabilities::describe() const {
         text << (probe.usable ? "  " : "  ") << probe.encoder << ": " << (probe.usable ? "usable" : "not usable")
              << (probe.usable ? std::string() : " (" + probe.detail + ")") << "\n";
     }
-    text << "  GPU utilization telemetry: " << (telemetryAvailable ? telemetryDetail : "not available - " +
-                                               telemetryDetail)
-         << ".";
+    // Encoder support and utilization come from independent sources.
+    if (!telemetryDetail.empty()) {
+        text << "  GPU utilization telemetry: " << (telemetryAvailable ? "" : "not available - ")
+             << telemetryDetail << ".";
+    }
     return text.str();
 }
 
