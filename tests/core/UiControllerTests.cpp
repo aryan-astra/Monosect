@@ -1327,6 +1327,7 @@ struct FakeMergeEngine final : UiEngine {
 
     Result<MergeOutcome> runMerge(const MergeJobRequest& request, const JobEvents& events) override {
         ++runCalls;
+        decodeRequested = request.verification.decodeCheck;
         while (waitForCancel && events.shouldCancel && !events.shouldCancel()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -1348,6 +1349,7 @@ struct FakeMergeEngine final : UiEngine {
 
     std::thread::id planThread;
     bool planFails = false;
+    bool decodeRequested = false;
     bool waitForCancel = false;
     int planCalls = 0;
     int runCalls = 0;
@@ -1578,6 +1580,34 @@ MONOSECT_TEST(changing_the_merge_destination_requires_a_fresh_preview) {
     controller.setMergeDestination("other", "renamed.mp4");
     CHECK_EQ(std::string("renamed.mp4"), controller.merge().outputName);
     checkMergeInvalidated(controller.merge());
+}
+
+MONOSECT_TEST(merge_honors_full_verification_and_blocks_an_accidental_second_write) {
+    FakeMergeEngine engine;
+    UiController controller(engine);
+    controller.addMergeInput("one.mp4");
+    controller.addMergeInput("two.mp4");
+    controller.previewMergeAsync("out", "joined.mp4");
+    controller.waitForMerge();
+    auto policy = controller.verificationPolicy();
+    policy.decodeCheck = true;
+    controller.setVerificationPolicy(policy);
+    controller.startMerge();
+    controller.waitForMerge();
+    CHECK(engine.decodeRequested);
+    CHECK(controller.merge().verified);
+    controller.startMerge();
+    controller.waitForMerge();
+    CHECK_EQ(1, engine.runCalls);
+    CHECK_EQ(std::string("out/joined.mp4"), controller.merge().path);
+    policy.decodeCheck = false;
+    controller.setVerificationPolicy(policy);
+    controller.previewMergeAsync("out", "other.mp4");
+    controller.waitForMerge();
+    controller.startMerge();
+    controller.waitForMerge();
+    CHECK(!engine.decodeRequested);
+    CHECK_EQ(2, engine.runCalls);
 }
 
 MONOSECT_TEST(a_merge_cannot_be_started_before_it_has_been_planned) {

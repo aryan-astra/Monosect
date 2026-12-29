@@ -1066,6 +1066,7 @@ MergeJobRequest UiController::makeMergeRequest() const {
     request.inputs = merge_.inputs;
     request.outputDirectory = merge_.outputDirectory;
     request.outputFileName = merge_.outputName;
+    request.verification.decodeCheck = verification_.decodeCheck;
     request.overwriteExisting = false;
     request.lowPriority = lowPriority_;
     request.threads = ffmpegThreads_;
@@ -1084,6 +1085,9 @@ void UiController::startMerge() {
     if (mergeRunning()) {
         return;
     }
+    // Keep the verified result visible until the user edits the job. A second
+    // start would target the same file, which we deliberately never overwrite.
+    if (merge_.succeeded) { return; }
     if (!merge_.planned) {
         merge_.message = "Preview the merge before starting it.";
         return;
