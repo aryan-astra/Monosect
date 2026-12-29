@@ -397,6 +397,9 @@ public:
         imguiReady_ = true;
 
         glfwSetWindowUserPointer(window_, this);
+        glfwSetWindowCloseCallback(window_, [](GLFWwindow* window) {
+            static_cast<MainWindow*>(glfwGetWindowUserPointer(window))->requestClose();
+        });
         glfwSetDropCallback(window_, [](GLFWwindow* window, int count, const char** paths) {
             auto* self = static_cast<MainWindow*>(glfwGetWindowUserPointer(window));
             self->addFiles(std::vector<std::string>(paths, paths + count));
@@ -463,6 +466,7 @@ public:
         bool first = true;
         double lastFrame = 0;
         double nextPreferenceCheck = 0;
+        double interactiveUntil = 0;
         bool animate = false;
         while (!glfwWindowShouldClose(window_)) {
             const bool active = controller_ ? controller_->jobRunning() || controller_->mergeRunning()
@@ -474,16 +478,26 @@ public:
                 // Input wakes the wait immediately. A settled hover needs no extra frames.
                 const bool drag = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
                 const bool typing = ImGui::GetIO().WantTextInput;
-                const double interval = motion_.moving() || drag ? 1.0 / 60.0 : (active || typing) ? 0.05 : 0.2;
+                bool progress = active || typing;
+#ifdef MONOSECT_VELOPACK
+                progress = progress || updateState_.busy;
+#endif
+                // A short burst handles delayed tooltips and popup layout.
+                // Established idle views need only a heartbeat for the watcher.
+                const double interval = motion_.moving() || drag ? 1.0 / 60.0 :
+                    progress || lastFrame < interactiveUntil ? 0.05 : showResources_ ? 0.25 : 1.0;
                 const double wait = lastFrame + interval - glfwGetTime();
-                if (wait > 0) { glfwWaitEventsTimeout(wait); }
-                else { glfwPollEvents(); }
+                if (wait > 0) {
+                    glfwWaitEventsTimeout(wait);
+                    const double now = glfwGetTime();
+                    if (now < lastFrame + interval - 0.001) { interactiveUntil = now + 0.4; }
+                } else { glfwPollEvents(); }
             }
             first = false;
             if (glfwWindowShouldClose(window_)) { break; }
             if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED)) {
                 if (controller_) { controller_->poll(); }
-                glfwWaitEventsTimeout(0.25);
+                glfwWaitEventsTimeout(active ? 0.25 : 1.0);
                 continue;
             }
             lastFrame = glfwGetTime();
@@ -715,8 +729,52 @@ private:
         }
     }
 
+    void requestClose() {
+        if (controller_ && !idle()) {
+            glfwSetWindowShouldClose(window_, GLFW_FALSE);
+            confirmExit_ = true;
+        } else {
+            glfwSetWindowShouldClose(window_, GLFW_TRUE);
+        }
+    }
+
+    void drawExitDialog() {
+        constexpr auto title = "Close MonoSect?";
+        if (confirmExit_) {
+            confirmExit_ = false;
+            if (!ImGui::IsPopupOpen(title)) { ImGui::OpenPopup(title); }
+        }
+        if (!ImGui::IsPopupOpen(title)) { return; }
+        const auto* viewport = ImGui::GetMainViewport();
+        const float width = std::min(25.0f * ImGui::GetFontSize(), viewport->WorkSize.x - 20.0f);
+        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+        ImGui::SetNextWindowSize({width, 0});
+        if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
+                                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+            const bool busy = !idle();
+            if (busy) {
+                ImGui::TextWrapped("A task is running. Closing now will cancel it. Files already saved will stay in your output folder.");
+            } else {
+                ImGui::TextWrapped("The task has finished. You can review the result or close MonoSect.");
+            }
+            ImGui::Spacing();
+            if (primaryButton(motion_, "Keep open", {-1, 0}, appearance_.strong) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SetItemDefaultFocus();
+            if (motion_.button(busy ? "Cancel task and exit" : "Exit", {-1, 0})) {
+                ImGui::CloseCurrentPopup();
+                // The destructor cancels workers and waits for their cleanup
+                // before handing a verified update to the installer.
+                glfwSetWindowShouldClose(window_, GLFW_TRUE);
+            }
+            ImGui::EndPopup();
+        }
+    }
+
     void handleShortcuts() {
-        if (ImGui::GetIO().WantTextInput || popupWasOpen_ ||
+        if (confirmExit_ || ImGui::GetIO().WantTextInput || popupWasOpen_ ||
             ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) { return; }
         const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
         if (showAbout_ || controller_->helpVisible()) {
@@ -820,7 +878,7 @@ private:
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Exit")) {
-                    glfwSetWindowShouldClose(window_, 1);
+                    requestClose();
                 }
                 ImGui::EndMenu();
             }
@@ -1018,6 +1076,7 @@ private:
         if (showResources_) { reveal(resourcesPanel_, [this] { drawResourcesPanel(); }); }
         if (showHistory_) { reveal(historyPanel_, [this] { drawHistoryPanel(); }); }
         if (!stacked) { ImGui::EndChild(); }
+        drawExitDialog();
         ImGui::End();
     }
 
@@ -2747,6 +2806,7 @@ private:
     std::size_t timelineIndex_ = 0;
     int timelineFocus_ = -1;
     bool popupWasOpen_ = false;
+    bool confirmExit_ = false;
     Panel sourcePanel_, runPanel_, mergePanel_, planPanel_, resultsPanel_;
     Panel technicalPanel_, historyPanel_, resourcesPanel_, logPanel_;
     Transition aboutFade_, helpFade_;
