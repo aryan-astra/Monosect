@@ -30,9 +30,12 @@ default to `Videos\MonoSect` and store downloaded tools under
 `%LOCALAPPDATA%\MonoSect\tools`. Job history stays in `%LOCALAPPDATA%\MonoSect`.
 Keep your media outside the installation folder, which is replaced during updates.
 
-On first launch MonoSect downloads and verifies the pinned FFmpeg and FFprobe.
-If setup fails, use **Retry** or locate the matching pair on disk. After setup,
-you can split and merge offline. Files and job history stay on your computer.
+Both editions built from this revision check for the pinned FFmpeg and FFprobe
+on startup. If a tool is missing or damaged, MonoSect uses the Windows curl client
+to fetch the archive over HTTPS, with WinHTTP for systems without curl. It checks
+the archive and each replacement against the built-in SHA-256 values. If setup
+fails, use **Retry** or locate the matching pair on disk. After setup, you can
+split and merge offline. Files and job history stay on your computer.
 
 ## Split or merge a file
 
@@ -99,6 +102,28 @@ time for the [real media suite](tests/harness/end_to_end.py), which
 [checks outputs independently](tests/harness/check_parts.py). The installed
 build adds offline update tests for damaged packages, version checks, changed
 files and concurrent windows.
+
+### Local standalone EXE
+
+To build a single EXE that works on first launch without a connection, point
+CMake at a folder with both pinned tools. A working installation already has
+them in the folder below. Alternatively, use the output of `prepare-ffmpeg.ps1`.
+
+```powershell
+cmake -S . -B build -G Ninja "-DMONOSECT_OFFLINE_TOOLS=$env:LOCALAPPDATA/MonoSect/tools"
+cmake --build build --target MonosectOffline -j 4
+ctest --test-dir build -R monosect-offline-startup --output-on-failure
+```
+
+Run `build\offline\Monosect.exe`. This target embeds the artwork and both
+tools. It restores missing or damaged tools in `%LOCALAPPDATA%\MonoSect\tools`
+and uses the installed edition's output location. Updates are manual. This
+local target is excluded from public release packages.
+
+To test the public portable edition's first launch, use
+`./tools/test-first-run.ps1 -BuildDirectory build -Destination build/first-run`
+with a new destination and an internet connection. It runs the hidden GUI
+without preloading any tools, then checks both installed files.
 
 ## Package a release
 

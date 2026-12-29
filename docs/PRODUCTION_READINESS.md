@@ -7,6 +7,9 @@ exact commit, then the tag build and draft assets. A successful local build
 cannot establish which files GitHub attached.
 
 - Compare the version and source revision in both build manifests with the tag.
+- Check the first-run GUI test in CI and the release workflow. It starts in an
+  empty stage and verifies the downloaded tools before the media suite uses them.
+  The separate offline package tests provide tools temporarily to check rendering.
 - Verify the ZIP, Setup, full package and feed against `SHA256SUMS.txt`. Check
   the Windows installer test, including the native install hook and installed
   file hashes. The public packages must exclude FFmpeg, FFprobe and test drivers.
