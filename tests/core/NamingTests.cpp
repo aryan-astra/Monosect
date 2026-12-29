@@ -22,6 +22,21 @@ MONOSECT_TEST(placeholders_are_filled_and_unknown_ones_refused) {
     CHECK(!renderOutputName(policy, context).has_value());
 }
 
+MONOSECT_TEST(name_padding_rejects_unbounded_or_malformed_widths_before_allocation) {
+    NamingContext context;
+    context.extension = "mkv";
+    context.index = 7;
+    context.total = 15;
+    NamingPolicy policy;
+    for (const char* pattern : {"{index:2147483647}", "{total:9999999999999999}", "{index:201}",
+                                "{index:3abc}", "{index:-8}"}) {
+        policy.pattern = pattern;
+        CHECK(!renderOutputName(policy, context).has_value());
+    }
+    policy.pattern = "{index:02} of {total:003}";
+    CHECK_EQ(std::string("07 of 015.mkv"), renderOutputName(policy, context).value());
+}
+
 MONOSECT_TEST(windows_reserved_names_and_trailing_characters_are_repaired) {
     CHECK(isReservedDeviceName("CON"));
     CHECK(isReservedDeviceName("com1"));

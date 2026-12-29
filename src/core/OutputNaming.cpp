@@ -6,7 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
-#include <cstdlib>
+#include <charconv>
 #include <functional>
 #include <set>
 
@@ -18,8 +18,8 @@ constexpr std::size_t kMaxPathLength = 250;          // conservative on purpose
 
 std::string padIndex(int index, int width) {
     std::string text = std::to_string(index);
-    while (static_cast<int>(text.size()) < width) {
-        text.insert(text.begin(), '0');
+    if (static_cast<int>(text.size()) < width) {
+        text.insert(0, static_cast<std::size_t>(width) - text.size(), '0');
     }
     return text;
 }
@@ -113,9 +113,7 @@ std::string sanitizeFileName(std::string_view name) {
     while (!out.empty() && (out.back() == ' ' || out.back() == '.')) {
         out.pop_back();
     }
-    while (!out.empty() && out.front() == ' ') {
-        out.erase(out.begin());
-    }
+    out.erase(0, out.find_first_not_of(' '));
     if (out.empty()) {
         out = "part";
     }
@@ -177,10 +175,13 @@ Result<std::string> renderOutputName(const NamingPolicy& policy, const NamingCon
         }
         int width = 0;
         if (!padding.empty()) {
-            if (padding.size() > 1 && padding[0] == '0') {
-                width = std::atoi(padding.c_str() + 1);
-            } else {
-                width = std::atoi(padding.c_str());
+            const auto* end = padding.data() + padding.size();
+            const auto parsed = std::from_chars(padding.data(), end, width);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || width < 0 ||
+                static_cast<std::size_t>(width) > kMaxFileNameLength) {
+                return Error{ErrorCode::ConstraintInvalid, "The number padding in the file name is invalid.",
+                             "Pattern " + policy.pattern,
+                             "Use a width from 0 to 200, such as {index:03}."};
             }
         }
 
