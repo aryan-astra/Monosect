@@ -1,6 +1,7 @@
 #include "engine/MergeRunner.hpp"
 
 #include "core/OutputNaming.hpp"
+#include "core/Sha256.hpp"
 #include "engine/FfmpegArgs.hpp"
 #include "engine/JobStore.hpp"
 
@@ -8,13 +9,39 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
-#include <map>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <string_view>
 #include <system_error>
 
 namespace monosect::core {
 namespace {
+
+// The input consists of fixed-width SHA-256 strings in demux or decode order.
+// Keep a running digest and count, independent of the number of packets/frames.
+struct HashSequence {
+    Sha256 hash;
+    std::size_t count = 0;
+
+    void append(std::string_view digest) {
+        hash.update(digest);
+        ++count;
+    }
+
+    bool matches(HashSequence& other) {
+        return count == other.count && hash.digest() == other.hash.digest();
+    }
+};
+
+using StreamHashes = std::map<int, HashSequence>;
+
+PacketHashCallback collectPacketHashes(StreamHashes& streams) {
+    return [&streams](int streamIndex, std::string_view digest) {
+        streams[streamIndex].append(digest);
+        return Status::success();
+    };
+}
 
 /// Reuse the open file and its buffered reads across consecutive packets.
 class PacketReader {
@@ -138,33 +165,81 @@ MergeRunner::MergeRunner(FFprobeService& prober, IProcessRunner& runner, std::st
     : prober_(prober), runner_(runner), ffmpegPath_(std::move(ffmpegPath)) {}
 
 Result<MergePlan> MergeRunner::planOnly(const MergeJobRequest& request, const JobEvents& events) {
+    auto plan = preparePlan(request, events);
     prober_.clearCache();
+    return plan;
+}
+
+Result<MergePlan> MergeRunner::preparePlan(const MergeJobRequest& request, const JobEvents& events) {
+    prober_.clearCache();
+    if (request.inputs.size() < 2) {
+        return Error{ErrorCode::ConstraintInvalid, "A merge needs at least two files.",
+                     "got " + std::to_string(request.inputs.size()), "Add another file to the merge list."};
+    }
+    if (request.outputDirectory.empty() || request.outputDirectory.find('\0') != std::string::npos ||
+        request.outputFileName.empty()) {
+        return Error{ErrorCode::ConstraintInvalid, "A merge needs an output folder and name.",
+                     {}, "Choose where the merged file should be written."};
+    }
     const auto output = validateOutputPath(request.outputDirectory, request.outputFileName);
     if (!output.has_value()) {
         return failure<MergePlan>(output.error());
     }
-    std::vector<MediaModel> models;
+    std::error_code error;
+    const auto outputPath = std::filesystem::absolute(
+        std::filesystem::path(request.outputDirectory) / request.outputFileName, error);
+    if (error) {
+        return Error{ErrorCode::OutputWriteFailed, "The output path could not be resolved.", error.message()};
+    }
+    // This preflight avoids a full write and verification for an occupied name.
+    // OutputCommitter still checks again at publication in case the target changed.
+    const auto target = std::filesystem::symlink_status(outputPath, error);
+    if (!std::filesystem::status_known(target)) {
+        return Error{ErrorCode::OutputWriteFailed, "The output path could not be checked.", error.message()};
+    }
+    const bool exists = std::filesystem::exists(target);
+    if (exists && (!request.overwriteExisting || !std::filesystem::is_regular_file(target))) {
+        return Error{ErrorCode::OutputCollisionUnresolved, "The merged output name is already in use.",
+                     outputPath.string(), "Choose a different output name."};
+    }
+    std::vector<MergeInput> inputs;
+    inputs.reserve(request.inputs.size());
     for (const std::string& input : request.inputs) {
-        std::error_code error;
-        if (request.overwriteExisting && std::filesystem::equivalent(input, output.value(), error)) {
-            return Error{ErrorCode::ConstraintInvalid, "The merged output cannot replace an input file.", input,
-                         "Choose a different output name."};
-        }
         if (events.shouldCancel && events.shouldCancel()) {
             return Error{ErrorCode::ProcessCanceled, "Cancelled while checking merge inputs."};
         }
-        auto model = prober_.probe(input, events.shouldCancel);
+        if (!validConcatPath(input)) {
+            return Error{ErrorCode::ConstraintInvalid, "A merge input has an invalid file name.", {},
+                         "Choose a file name without line breaks or null characters."};
+        }
+        // FFconcat interprets relative paths from the temporary manifest folder.
+        // Probe, join and verify the same absolute paths even for CLI input.
+        const auto path = std::filesystem::absolute(input, error);
+        if (error) {
+            return Error{ErrorCode::FileNotReadable, "A merge input could not be resolved.", input};
+        }
+        if (exists) {
+            if (std::filesystem::equivalent(path, outputPath, error)) {
+                return Error{ErrorCode::ConstraintInvalid, "The merged output cannot replace an input file.", input,
+                             "Choose a different output name."};
+            }
+            if (error) {
+                return Error{ErrorCode::FileNotReadable, "A merge input could not be checked against the output.",
+                             input + " (" + error.message() + ")"};
+            }
+        }
+        // Only an all-Matroska list needs matching decoder initialization data.
+        const bool hashExtradata = inputs.empty() || isMatroskaFormat(inputs.front().formatNames);
+        auto model = prober_.probe(path, events.shouldCancel, hashExtradata);
         if (!model.has_value()) {
             return failure<MergePlan>(model.error());
         }
-        models.push_back(std::move(model.value()));
+        inputs.push_back(MergeInput::from(model.value()));
         if (events.onLog) {
             events.onLog("probed " + input);
         }
     }
-    const std::filesystem::path outputPath =
-        std::filesystem::path(request.outputDirectory) / request.outputFileName;
-    auto plan = planMerge(models, outputPath.string());
+    auto plan = planMergeInputs(std::move(inputs), outputPath.string());
     if (plan.has_value()) {
         plan.value().containerFormat = containerNameForExtension(plan.value().outputExtension);
     }
@@ -214,10 +289,11 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     };
     constexpr std::size_t hashChars = 64; // SHA-256 in hexadecimal
     bool frameCheckCanceled = false;
-    const auto frameHashes = [&](const std::filesystem::path& file, int streamIndex, auto consume) -> bool {
+    const auto frameHashes = [&](const std::string& file, int streamIndex, HashSequence& sequence) -> bool {
         ProcessSpec spec;
         spec.program = ffmpegPath_;
-        spec.arguments = frameHashArgs(file.string(), streamIndex);
+        spec.arguments = frameHashArgs(file, streamIndex);
+        spec.lowPriority = request.lowPriority;
         // The text capture is capped. Process every line, even on long videos.
         spec.maxCapturedBytes = 0;
         bool sawFrame = false;
@@ -244,7 +320,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                 return;
             }
             try {
-                consume(hash);
+                sequence.append(hash);
                 sawFrame = true;
             } catch (const std::exception&) {
                 valid = false; // Keep draining the pipe if the reader thread runs out of memory.
@@ -255,18 +331,8 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         return result.launched && !result.canceled && result.exitCode == 0 && valid && sawFrame;
     };
 
-    if (request.inputs.size() < 2) {
-        return failure<MergeOutcome>(Error{ErrorCode::ConstraintInvalid, "A merge needs at least two files.",
-                                           "got " + std::to_string(request.inputs.size()),
-                                           "Add another file to the merge list."});
-    }
-    if (request.outputFileName.empty() || request.outputDirectory.empty()) {
-        return failure<MergeOutcome>(Error{ErrorCode::ConstraintInvalid, "A merge needs an output folder and name.",
-                                           {}, "Choose where the merged file should be written."});
-    }
-
     setState(JobState::Planning, "Planning the merge");
-    auto plan = planOnly(request, events);
+    auto plan = preparePlan(request, events);
     if (canceled() || (!plan && plan.error().code == ErrorCode::ProcessCanceled)) { return cancelledMerge(); }
     if (!plan.has_value()) {
         outcome.finalState = JobState::Failed;
@@ -275,7 +341,6 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         return failure<MergeOutcome>(plan.error());
     }
     outcome.plan = std::move(plan.value());
-    outcome.plan.containerFormat = containerNameForExtension(outcome.plan.outputExtension);
     if (!outcome.plan.planned) {
         outcome.finalState = JobState::Failed;
         outcome.message = outcome.plan.failureExplanation;
@@ -285,17 +350,16 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         }
         setState(JobState::Failed, outcome.message);
         return failure<MergeOutcome>(Error{ErrorCode::PlanFailed, outcome.plan.failureExplanation,
-                                           describeConstraint(UserConstraint{}),
+                                           {},
                                            "Convert the files to one format first, or merge the parts that "
                                            "belong together."});
     }
 
-    const std::filesystem::path outputPath =
-        std::filesystem::path(request.outputDirectory) / request.outputFileName;
+    const std::filesystem::path outputPath(outcome.plan.outputPath);
     outcome.expectedPayloadBytes = outcome.plan.expectedPayloadBytes;
+    outcome.warnings = outcome.plan.warnings;
 
-    OutputCommitter committer(std::filesystem::path(request.outputDirectory), request.jobTag,
-                              request.overwriteExisting);
+    OutputCommitter committer(outputPath.parent_path(), request.jobTag, request.overwriteExisting);
     const Status began = committer.begin();
     if (!began.ok()) {
         outcome.finalState = JobState::Failed;
@@ -316,9 +380,9 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                                                manifestPath.string(),
                                                "Check that the output folder is writable."});
         }
-        manifest << concatManifestContents(request.inputs);
-        manifest.flush();
-        if (!manifest) {
+        const bool written = writeConcatManifest(manifest, outcome.plan.inputs);
+        manifest.close();
+        if (!written || !manifest) {
             committer.cleanUp();
             return failure<MergeOutcome>(Error{ErrorCode::OutputWriteFailed,
                                                "The merge list could not be written completely.",
@@ -334,6 +398,11 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     merge.output = temporaryPath.string();
     merge.containerFormat = outcome.plan.containerFormat;
     merge.threads = request.threads;
+    // In Matroska, packet.pos can point at a block header shared by multiple
+    // packets. Compare the demuxed packet digests from the normal probe pass.
+    const bool hashPackets = std::any_of(outcome.plan.inputs.begin(), outcome.plan.inputs.end(),
+        [](const MergeInput& input) { return isMatroskaFormat(input.formatNames); });
+    merge.autoConvert = !outcome.plan.preserveH264Packets;
 
     ProcessSpec spec;
     spec.program = ffmpegPath_;
@@ -369,28 +438,16 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
 
     // ---- verification ------------------------------------------------
     //
-    // A concatenation by copying is exact in a precise sense, and the checks
-    // below are the ones that can prove it:
-    //
-    //  1. the merged file carries the same streams as the inputs (signatures);
-    //  2. every input's packets are present: per stream, the merged file has
-    //     exactly as many packets as the inputs together;
-    //  3. every packet except the first one of each input is *byte identical* to
-    //     the input's packet.  The first packet after each junction may be
-    //     longer: FFmpeg's demuxer writes the parameter sets (SPS/PPS/SEI) of the
-    //     next input in band, which measured as +36 bytes on the H.264 fixture.
-    //     That is a redundant copy of information that is already in the
-    //     container's header, so it changes no decoded sample - and it is checked
-    //     here rather than assumed (only parameter-set NAL units may be added);
-    //  4. the merged duration is the sum of the parts, within one packet per
-    //     junction (the container-level overlap that a concatenation legitimately
-    //     drops);
-    //  5. when the caller asked for the deep check, the *decoded video frames*
-    //     are the concatenation of the inputs' decoded frames, frame hash by
-    //     frame hash.
+    // Compare stream signatures, packet counts, payloads and total duration.
+    // The optional decode pass also checks the ordered sequence of video frames.
+    // Neither test establishes sample-exact audio at a join.
     setState(JobState::Verifying, "Verifying the merged file");
+    StreamHashes mergedHashes;
+    StreamHashes inputHashes;
+    const PacketHashCallback collectInputs = hashPackets ? collectPacketHashes(inputHashes) : PacketHashCallback{};
     VerificationEngine verifier(prober_, runner_, ffmpegPath_, request.verification);
-    auto measurement = verifier.measure(temporaryPath, events.shouldCancel);
+    auto measurement = verifier.measure(temporaryPath, events.shouldCancel,
+                                        hashPackets ? collectPacketHashes(mergedHashes) : PacketHashCallback{});
     if (canceled() || (!measurement && measurement.error().code == ErrorCode::ProcessCanceled)) {
         return discardCancelled();
     }
@@ -421,12 +478,24 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
         passed = false;
         outcome.findings.push_back("The merged file's streams differ from the inputs': " + difference);
     }
+    if (passed && outcome.plan.preserveH264Packets) {
+        for (std::size_t i = 0; i < measured.signatures.size(); ++i) {
+            const auto& expected = outcome.plan.expectedSignatures[i];
+            if (expected.codecName == "h264" && measured.signatures[i].extradataHash != expected.extradataHash) {
+                passed = false;
+                outcome.findings.push_back("The merged H.264 decoder settings differ for stream " +
+                                           std::to_string(expected.index) + ".");
+            }
+        }
+    }
 
+    bool packetCheckCanceled = false;
     PacketIndex mergedPackets;
     if (passed) {
         auto index = prober_.packetIndex(temporaryPath, events.shouldCancel);
         if (!index.has_value()) {
             passed = false;
+            packetCheckCanceled = index.error().code == ErrorCode::ProcessCanceled;
             outcome.findings.push_back("The merged file's packets could not be read: " + index.error().message);
         } else {
             mergedPackets = std::move(index.value());
@@ -436,18 +505,22 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
 
     // Compare in input order, retaining only the merged index and the current
     // input. Each stream has its own cursor because packet interleaving can vary.
-    bool packetCheckCanceled = false;
     Rational longestInputPacket;
     if (passed) {
         std::map<int, std::size_t> positions;
         std::int64_t packetsCompared = 0;
+        std::size_t packetsWithoutOffsets = 0;
         std::int64_t extendedPackets = 0;
         std::int64_t extendedBytes = 0;
-        PacketReader mergedFile(temporaryPath);
+        std::optional<PacketReader> mergedFile;
+        if (!hashPackets) {
+            mergedFile.emplace(temporaryPath);
+        }
         std::string expectedBytes;
         std::string actualBytes;
-        for (const std::string& input : request.inputs) {
-            auto index = prober_.packetIndex(input, events.shouldCancel);
+        for (const auto& part : outcome.plan.inputs) {
+            const std::string& input = part.path;
+            auto index = prober_.packetIndex(input, events.shouldCancel, collectInputs);
             prober_.forget(input);
             if (!index.has_value()) {
                 passed = false;
@@ -456,7 +529,10 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                                            index.error().message);
                 break;
             }
-            PacketReader inputFile(input);
+            std::optional<PacketReader> inputFile;
+            if (!hashPackets) {
+                inputFile.emplace(input);
+            }
             for (const StreamPacketTrack& track : index.value().tracks()) {
                 if (!passed) {
                     break;
@@ -488,11 +564,21 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                     if (expectedPacket.hasDuration && !expectedPacket.isDiscard()) {
                         longestTicks = std::max(longestTicks, expectedPacket.durationTicks);
                     }
-                    if (expectedPacket.filePosition < 0 || actualPacket.filePosition < 0) {
-                        continue;   // no byte offsets in the container: the count check is all that is possible
+                    if (hashPackets) {
+                        if (expectedPacket.sizeBytes != actualPacket.sizeBytes) {
+                            passed = false;
+                            outcome.findings.push_back("A packet of stream " + std::to_string(track.streamIndex()) +
+                                                       " changed size in the merged file.");
+                            break;
+                        }
+                        continue;
                     }
-                    if (!inputFile.read(expectedPacket, expectedBytes) ||
-                        !mergedFile.read(actualPacket, actualBytes)) {
+                    if (expectedPacket.filePosition < 0 || actualPacket.filePosition < 0) {
+                        ++packetsWithoutOffsets;
+                        continue;
+                    }
+                    if (!inputFile->read(expectedPacket, expectedBytes) ||
+                        !mergedFile->read(actualPacket, actualBytes)) {
                         passed = false;
                         outcome.findings.push_back("A packet could not be read at its reported file offset.");
                         break;
@@ -536,17 +622,34 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
                 passed = false;
                 outcome.findings.push_back("The merged file has more packets of stream " +
                                            std::to_string(track.streamIndex()) + " than the inputs together.");
+            } else if (hashPackets && !track.empty()) {
+                auto& expected = inputHashes[track.streamIndex()];
+                auto& actual = mergedHashes[track.streamIndex()];
+                if (expected.count != track.size() || !expected.matches(actual)) {
+                    passed = false;
+                    outcome.findings.push_back("The merged packet hashes differ from the inputs for stream " +
+                                               std::to_string(track.streamIndex()) + ".");
+                }
             }
         }
         if (passed) {
-            log("packet counts match: every packet of every input is present in the merged file");
-            log("compared " + std::to_string(packetsCompared) + " packet(s) byte for byte");
+            log("packet counts match for every stream");
+            if (hashPackets) {
+                log("compared " + std::to_string(mergedPackets.totalPacketCount()) + " demuxed packet hashes in order");
+            } else {
+                log("compared " + std::to_string(packetsCompared) + " packet(s) byte for byte");
+                if (packetsWithoutOffsets != 0) {
+                    outcome.warnings.push_back(std::to_string(packetsWithoutOffsets) +
+                        " packet(s) had no file offset. They were counted but their bytes could not be compared.");
+                    log(outcome.warnings.back());
+                }
+            }
         }
         if (passed && extendedPackets > 0) {
             log("the first packet of " + std::to_string(extendedPackets) +
                 " input(s) carries in-band parameter sets in the merged file (" +
                 formatBytesExact(extendedBytes) +
-                " extra, redundant: the decoder already has them in the container header)");
+                " extra)");
         }
     }
 
@@ -579,8 +682,7 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
     // the inputs, in order.  Audio is not compared this way on purpose: AAC and
     // other lossy audio decoders are stateful, so decoding a part on its own and
     // decoding it after the previous part give slightly different samples near a
-    // junction even though the encoded packets are identical.  The packet checks
-    // above already prove the encoded audio is present unchanged.
+    // junction even when the encoded packets are identical.
     if (passed && request.verification.decodeCheck) {
         for (const StreamSignature& signature : measured.signatures) {
             if (!passed) {
@@ -589,38 +691,29 @@ Result<MergeOutcome> MergeRunner::runInternal(const MergeJobRequest& request, co
             if (signature.kind != StreamKind::Video) {
                 continue;
             }
-            std::string mergedHashes;
-            const auto remember = [&](std::string_view hash) { mergedHashes.append(hash); };
-            if (!frameHashes(temporaryPath, signature.index, remember)) {
+            HashSequence mergedFrames;
+            HashSequence inputFrames;
+            if (!frameHashes(temporaryPath.string(), signature.index, mergedFrames)) {
                 passed = false;
                 outcome.findings.push_back("The merged video stream could not be decoded for the frame check.");
                 break;
             }
-            const auto mergedCount = mergedHashes.size() / hashChars;
-            std::size_t inputCount = 0;
-            bool matches = true;
-            const auto compare = [&](std::string_view hash) {
-                if (inputCount >= mergedCount || mergedHashes.compare(inputCount * hashChars, hashChars, hash) != 0) {
-                    matches = false;
-                }
-                ++inputCount;
-            };
-            for (const std::string& input : request.inputs) {
-                if (!frameHashes(input, signature.index, compare)) {
+            for (const auto& input : outcome.plan.inputs) {
+                if (!frameHashes(input.path, signature.index, inputFrames)) {
                     passed = false;
-                    outcome.findings.push_back("The video stream of " + input + " could not be decoded for the "
+                    outcome.findings.push_back("The video stream of " + input.path + " could not be decoded for the "
                                                "frame check.");
                     break;
                 }
             }
-            if (passed && (!matches || inputCount != mergedCount)) {
+            if (passed && !inputFrames.matches(mergedFrames)) {
                 passed = false;
                 outcome.findings.push_back("The merged video frames are not the inputs' frames in order (" +
-                                           std::to_string(mergedCount) + " against " +
-                                           std::to_string(inputCount) + " frame(s)).");
+                                           std::to_string(mergedFrames.count) + " against " +
+                                           std::to_string(inputFrames.count) + " frame(s)).");
             } else if (passed) {
                 log("decoded video frames match the inputs frame by frame (" +
-                    std::to_string(mergedCount) + " frame(s))");
+                    std::to_string(mergedFrames.count) + " frame(s))");
             }
         }
     }
@@ -716,6 +809,7 @@ void MergeRunner::recordJob(const MergeJobRequest& request, const JobEvents& eve
     JobStore store = request.databasePath.empty() ? JobStore::defaultStore() : JobStore(request.databasePath);
     JobRecord record;
     record.jobId = outcome.jobId;
+    record.startedAt = jobStartedAt_;
     record.finishedAt = currentTimestamp();
     record.finalState = jobStateName(outcome.finalState);
     record.message = outcome.message;
@@ -742,9 +836,9 @@ void MergeRunner::recordJob(const MergeJobRequest& request, const JobEvents& eve
     merged.verified = outcome.verified;
     merged.committed = outcome.succeeded;
     merged.verificationSummary = outcome.verified ? "merged file verified" : "not verified";
-    if (outcome.succeeded) { record.parts.push_back(std::move(merged)); }
     record.largestPartBytes = outcome.fileSizeBytes;
     record.longestPartDuration = merged.duration;
+    if (outcome.succeeded) { record.parts.push_back(std::move(merged)); }
 
     const Status status = store.append(record);
     if (!status.ok()) {

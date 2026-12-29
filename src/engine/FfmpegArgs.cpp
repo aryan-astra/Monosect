@@ -473,6 +473,10 @@ std::vector<std::string> mergeArgs(const MergeArgsRequest& request) {
     arguments.push_back("concat");
     arguments.push_back("-safe");
     arguments.push_back("0");
+    if (!request.autoConvert) {
+        arguments.push_back("-auto_convert");
+        arguments.push_back("0");
+    }
     arguments.push_back("-i");
     arguments.push_back(request.manifest);
     arguments.push_back("-map");

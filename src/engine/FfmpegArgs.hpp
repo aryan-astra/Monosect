@@ -189,6 +189,7 @@ struct MergeArgsRequest {
     std::string containerFormat;
     bool writeProgress = true;
     int threads = 0;
+    bool autoConvert = true;       // May be disabled for matching H.264 configuration in Matroska.
 };
 
 /// Builds the concatenation command.  `-safe 0` is required because the manifest

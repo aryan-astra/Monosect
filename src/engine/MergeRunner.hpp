@@ -70,6 +70,7 @@ public:
     [[nodiscard]] Result<MergeOutcome> run(const MergeJobRequest& request, const JobEvents& events);
 
 private:
+    [[nodiscard]] Result<MergePlan> preparePlan(const MergeJobRequest& request, const JobEvents& events);
     [[nodiscard]] Result<MergeOutcome> runInternal(const MergeJobRequest& request, const JobEvents& events);
     void recordJob(const MergeJobRequest& request, const JobEvents& events, MergeOutcome& outcome);
     void recordFailure(const MergeJobRequest& request, const JobEvents& events, const Error& error);

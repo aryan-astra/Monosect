@@ -5,7 +5,9 @@
 #include "core/ProbeParsing.hpp"
 #include "core/Rational.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <sstream>
 
 namespace monosect::core {
 namespace {
@@ -23,18 +25,41 @@ namespace {
            signature.describe();
 }
 
-/// Fields a re-encode could not repair: the number of streams and their kinds.
-[[nodiscard]] bool shapeMatches(const std::vector<StreamSignature>& reference,
-                                const std::vector<StreamSignature>& candidate) {
-    if (reference.size() != candidate.size()) {
-        return false;
+[[nodiscard]] std::string mergeDifference(const StreamSignature& expected, const StreamSignature& actual) {
+    if (auto difference = signatureDifference(expected, actual); !difference.empty()) {
+        return difference;
     }
-    for (std::size_t i = 0; i < reference.size(); ++i) {
-        if (reference[i].kind != candidate[i].kind) {
-            return false;
+    // FFconcat uses the first input's time base for each corresponding stream.
+    // A remuxer may choose a new one for the output, so this check belongs here.
+    const auto label = [&] {
+        return std::string(streamKindName(expected.kind)) + " stream " + std::to_string(expected.index);
+    };
+    if (!expected.timebase.isPositive() || !actual.timebase.isPositive() ||
+        !expected.timebase.isValid() || !actual.timebase.isValid()) {
+        if (expected.kind == StreamKind::Audio || expected.kind == StreamKind::Video ||
+            expected.kind == StreamKind::Subtitle) {
+            return label() + " has no usable time base";
+        }
+    } else if (expected.timebase != actual.timebase) {
+        return label() + " changed time base from " + rationalToString(expected.timebase) + " to " +
+               rationalToString(actual.timebase);
+    }
+    if (expected.kind == StreamKind::Audio) {
+        if (!expected.channelLayout.empty() && !actual.channelLayout.empty() &&
+            expected.channelLayout != actual.channelLayout) {
+            return label() + " changed channel layout from " + expected.channelLayout + " to " + actual.channelLayout;
+        }
+        if (expected.bitsPerSample && actual.bitsPerSample && expected.bitsPerSample != actual.bitsPerSample) {
+            return label() + " changed bit depth from " + std::to_string(*expected.bitsPerSample) + " to " +
+                   std::to_string(*actual.bitsPerSample);
         }
     }
-    return true;
+    if (expected.kind == StreamKind::Video && expected.level > 0 && actual.level > 0 &&
+        expected.level != actual.level) {
+        return label() + " changed codec level from " + std::to_string(expected.level) + " to " +
+               std::to_string(actual.level);
+    }
+    return {};
 }
 
 } // namespace
@@ -44,39 +69,34 @@ MergeCompatibility checkMergeCompatibility(const std::vector<StreamSignature>& r
                                           const std::string& referencePath,
                                           const std::string& candidatePath) {
     MergeCompatibility result;
-    const std::string here = referencePath.empty() ? std::string("the first file") : referencePath;
-    const std::string there = candidatePath.empty() ? std::string("this file") : candidatePath;
-
     if (reference.empty() || candidate.empty()) {
         result.differences.push_back("One of the files reports no streams at all, so there is nothing to join.");
         result.explanation = "A merge needs both files to contain the same streams.";
         return result;
     }
-    if (!shapeMatches(reference, candidate)) {
+    if (reference.size() != candidate.size()) {
+        const std::string here = referencePath.empty() ? std::string("the first file") : referencePath;
+        const std::string there = candidatePath.empty() ? std::string("this file") : candidatePath;
         result.differences.push_back("The files do not carry the same streams: " + here + " has " +
                                      std::to_string(reference.size()) + " and " + there + " has " +
                                      std::to_string(candidate.size()) + ".");
-        result.differences.push_back(
-            "A merge by copying cannot add, remove or reorder streams; re-encoding cannot repair that either, "
-            "because the content would have to be decoded and re-encoded.");
-        result.reencodeCouldHelp = false;
         result.explanation = "The files have a different set of streams.";
         return result;
     }
 
+    bool sameKinds = true;
     for (std::size_t i = 0; i < reference.size(); ++i) {
         const StreamSignature& expected = reference[i];
         const StreamSignature& actual = candidate[i];
-        const std::string difference = signatureDifference(expected, actual);
+        sameKinds = sameKinds && expected.kind == actual.kind;
+        const std::string difference = mergeDifference(expected, actual);
         if (!difference.empty()) {
-            result.differences.push_back("Stream " + std::to_string(i) + " does not match: " + difference);
+            result.differences.push_back(candidatePath.empty() ? difference : candidatePath + ": " + difference);
         }
     }
-    if (reference.front().timebase.isValid() && candidate.front().timebase.isValid() &&
-        compareRational(reference.front().timebase, candidate.front().timebase) != 0) {
-        result.differences.push_back("The video time base differs (" + rationalToString(reference.front().timebase) +
-                                     " against " + rationalToString(candidate.front().timebase) +
-                                     "), so frame timestamps would not line up.");
+    if (!sameKinds) {
+        result.explanation = "The files have different stream types or a different stream order.";
+        return result;
     }
 
     if (result.differences.empty()) {
@@ -95,62 +115,95 @@ MergeCompatibility checkMergeCompatibility(const std::vector<StreamSignature>& r
     return result;
 }
 
+MergeInput MergeInput::from(const MediaModel& model) {
+    MergeInput input;
+    input.path = model.path;
+    input.fileSize = model.fileSize;
+    input.formatNames = model.formatNames;
+    input.chapterCount = model.chapters.size();
+    input.signatures = signaturesOf(model);
+    for (const auto& tag : model.tags) {
+        if (tag.first == "title") {
+            input.title = tag.second;
+        }
+    }
+    for (const auto& signature : input.signatures) {
+        if (signature.kind == StreamKind::Attachment) {
+            ++input.attachmentCount;
+        }
+    }
+    if (model.durationResolved.known()) {
+        input.duration = *model.durationResolved.seconds;
+        input.durationKnown = true;
+    }
+    return input;
+}
+
 Result<MergePlan> planMerge(const std::vector<MediaModel>& models, const std::string& outputPath) {
-    if (models.size() < 2) {
+    std::vector<MergeInput> inputs;
+    inputs.reserve(models.size());
+    for (const auto& model : models) {
+        inputs.push_back(MergeInput::from(model));
+    }
+    return planMergeInputs(std::move(inputs), outputPath);
+}
+
+Result<MergePlan> planMergeInputs(std::vector<MergeInput> inputs, const std::string& outputPath) {
+    if (inputs.size() < 2) {
         return failure<MergePlan>(Error{ErrorCode::ConstraintInvalid, "A merge needs at least two files.",
-                                        "got " + std::to_string(models.size()),
+                                        "got " + std::to_string(inputs.size()),
                                         "Add another file to the merge list."});
     }
 
     MergePlan plan;
     plan.outputPath = outputPath;
-    for (const MediaModel& model : models) {
-        MergeInput input;
-        input.path = model.path;
-        input.fileSize = model.fileSize;
-        input.formatNames = model.formatNames;
-        input.chapterCount = model.chapters.size();
-        input.signatures = signaturesOf(model);
-        for (const auto& tag : model.tags) {
-            if (tag.first == "title") {
-                input.title = tag.second;
-            }
-        }
-        for (const StreamModel& stream : model.streams) {
-            if (stream.kind == StreamKind::Attachment) {
-                ++input.attachmentCount;
-            }
-        }
-        if (model.durationResolved.known()) {
-            input.duration = *model.durationResolved.seconds;
-            input.durationKnown = true;
-        }
-        plan.expectedPayloadBytes = saturatingAdd(plan.expectedPayloadBytes, model.fileSize);
-        plan.inputs.push_back(std::move(input));
-    }
+    plan.inputs = std::move(inputs);
 
     // Compatibility: every file against the first one.  Comparing each file to
     // the reference (not to its neighbour) means one bad file is reported once,
     // against the file that defines the stream layout.
     plan.expectedSignatures = plan.inputs.front().signatures;
+    const bool matroska = std::all_of(plan.inputs.begin(), plan.inputs.end(),
+        [](const MergeInput& input) { return isMatroskaFormat(input.formatNames); });
+    bool hasH264 = false;
+    bool knownHeaders = true;
     bool allCompatible = true;
-    bool reencodeCouldHelp = false;
-    std::vector<std::string> differences;
+    bool reencodeCouldHelp = true;
     for (std::size_t i = 1; i < plan.inputs.size(); ++i) {
         MergeCompatibility check = checkMergeCompatibility(plan.expectedSignatures, plan.inputs[i].signatures,
                                                            plan.inputs.front().path, plan.inputs[i].path);
+        // FFconcat normally inserts H.264 parameter sets at each join. It is safe
+        // to preserve the original Matroska packets only for matching headers.
+        if (matroska && check.compatible) {
+            for (std::size_t j = 0; j < plan.expectedSignatures.size(); ++j) {
+                const auto& expected = plan.expectedSignatures[j];
+                if (expected.codecName != "h264") {
+                    continue;
+                }
+                hasH264 = true;
+                const auto& actual = plan.inputs[i].signatures[j];
+                if (expected.extradataHash.empty() || actual.extradataHash.empty()) {
+                    knownHeaders = false;
+                } else if (expected.extradataHash != actual.extradataHash) {
+                    check.compatible = false;
+                    check.reencodeCouldHelp = true;
+                    check.differences.push_back(plan.inputs[i].path + " has different H.264 decoder settings for stream " +
+                                                std::to_string(expected.index) + ".");
+                }
+            }
+        }
         if (!check.compatible) {
             allCompatible = false;
-            reencodeCouldHelp = reencodeCouldHelp || check.reencodeCouldHelp;
-            for (const std::string& difference : check.differences) {
-                differences.push_back(difference);
+            reencodeCouldHelp = reencodeCouldHelp && check.reencodeCouldHelp;
+            for (std::string& difference : check.differences) {
+                plan.compatibility.differences.push_back(std::move(difference));
             }
         }
     }
 
     plan.compatibility.compatible = allCompatible;
-    plan.compatibility.reencodeCouldHelp = reencodeCouldHelp;
-    plan.compatibility.differences = differences;
+    plan.preserveH264Packets = allCompatible && hasH264 && knownHeaders;
+    plan.compatibility.reencodeCouldHelp = !allCompatible && reencodeCouldHelp;
     plan.compatibility.explanation = allCompatible
                                          ? "Every input carries the same streams with the same parameters."
                                          : "The inputs are not interchangeable; see the differences below.";
@@ -159,23 +212,28 @@ Result<MergePlan> planMerge(const std::vector<MediaModel>& models, const std::st
     bool durationKnown = true;
     Rational total{0, 1};
     for (const MergeInput& input : plan.inputs) {
-        if (!input.durationKnown) {
+        if (!validConcatPath(input.path)) {
+            return Error{ErrorCode::ConstraintInvalid, "A merge input has an invalid file name.", {},
+                         "Choose a file name without line breaks or null characters."};
+        }
+        plan.expectedPayloadBytes = saturatingAdd(plan.expectedPayloadBytes, input.fileSize);
+        if (!durationKnown || !input.durationKnown) {
             durationKnown = false;
             continue;
         }
         auto sum = addRational(total, input.duration);
         if (!sum.has_value()) {
             durationKnown = false;
-            break;
+            continue;
         }
         total = sum.value();
     }
-    plan.expectedDuration = total;
+    plan.expectedDuration = durationKnown ? total : Rational{};
     plan.expectedDurationKnown = durationKnown;
 
     // The extension is decided here; the matching FFmpeg container name is filled
     // in by the engine (core does not know FFmpeg's own naming).
-    plan.outputExtension = extensionForFormat(models.front().formatNames, models.front().path);
+    plan.outputExtension = extensionForFormat(plan.inputs.front().formatNames, plan.inputs.front().path);
 
     // Container differences are reported, not silently repaired: a merge always
     // writes the container of the *first* input.
@@ -188,23 +246,20 @@ Result<MergePlan> planMerge(const std::vector<MediaModel>& models, const std::st
             break;
         }
     }
-    if (plan.inputs.front().chapterCount > 0) {
-        plan.notes.push_back("The first input carries " + std::to_string(plan.inputs.front().chapterCount) +
-                             " chapter(s) and " + std::to_string(plan.inputs.front().attachmentCount) +
-                             " attachment(s); a concatenation keeps the first input's chapters and attachments.");
-    }
     for (const MergeInput& input : plan.inputs) {
-        if (input.chapterCount > 0 && input.path != plan.inputs.front().path) {
-            plan.notes.push_back(input.path + " carries chapters; chapters of inputs other than the first are not "
-                                              "carried over by a concatenation.");
+        if (input.chapterCount > 0) {
+            plan.warnings.push_back("The inputs contain chapters. The merge does not rebuild chapter markers "
+                                    "on the combined timeline.");
             break;
         }
     }
 
     if (!allCompatible) {
         plan.planned = false;
-        plan.failureExplanation =
-            "The files cannot be joined by copying. " + plan.compatibility.explanation;
+        plan.failureExplanation = "The files cannot be joined by copying. " + plan.compatibility.differences.front();
+        if (plan.failureExplanation.back() != '.') {
+            plan.failureExplanation += '.';
+        }
         if (!reencodeCouldHelp) {
             plan.failureExplanation += " Re-encoding cannot repair a different set of streams.";
         } else {
@@ -218,24 +273,48 @@ Result<MergePlan> planMerge(const std::vector<MediaModel>& models, const std::st
     return plan;
 }
 
-std::string concatManifestContents(const std::vector<std::string>& paths) {
-    // FFmpeg's concat demuxer: a version header, then one `file` directive per
-    // input.  The path is single-quoted; a quote inside the path is written as
-    // '\'' (end the quoted string, add an escaped quote, start a new one), which
-    // is the escaping the demuxer documents.
-    std::string text = "ffconcat version 1.0\n";
-    for (const std::string& path : paths) {
-        text += "file '";
-        for (char c : path) {
-            if (c == '\'') {
-                text += "'\\''";
-            } else {
-                text += c;
-            }
-        }
-        text += "'\n";
+bool validConcatPath(std::string_view path) {
+    return !path.empty() && path.find_first_of("\r\n\0", 0, 3) == std::string_view::npos;
+}
+
+namespace {
+constexpr std::string_view manifestHeader = "ffconcat version 1.0\n";
+
+bool writeConcatPath(std::ostream& stream, std::string_view path) {
+    if (!validConcatPath(path)) {
+        return false;
     }
-    return text;
+    stream << "file '";
+    auto quote = path.find('\'');
+    while (quote != std::string_view::npos) {
+        stream << path.substr(0, quote) << "'\\''";
+        path.remove_prefix(quote + 1);
+        quote = path.find('\'');
+    }
+    stream << path << "'\n";
+    return stream.good();
+}
+} // namespace
+
+bool writeConcatManifest(std::ostream& stream, const std::vector<MergeInput>& inputs) {
+    stream << manifestHeader;
+    for (const auto& input : inputs) {
+        if (!writeConcatPath(stream, input.path)) {
+            return false;
+        }
+    }
+    return stream.good();
+}
+
+std::string concatManifestContents(const std::vector<std::string>& paths) {
+    std::ostringstream stream;
+    stream << manifestHeader;
+    for (const auto& path : paths) {
+        if (!writeConcatPath(stream, path)) {
+            return {};
+        }
+    }
+    return std::move(stream).str();
 }
 
 std::string uniqueManifestName(std::string_view token) {
@@ -256,22 +335,20 @@ std::string MergePlan::describe() const {
         return "The merge could not be planned: " + failureExplanation;
     }
     text += "Merge plan for " + std::to_string(inputs.size()) + " file(s)\n";
-    ByteCount running = 0;
     for (const MergeInput& input : inputs) {
-        running = saturatingAdd(running, input.fileSize);
         text += "  " + input.path + ": " + formatBytesShort(input.fileSize) + ", " +
                 (input.durationKnown ? formatDuration(input.duration) : std::string("duration unknown")) + ", " +
                 friendlyFormatName(input.formatNames) + "\n";
     }
     text += "  output: " + outputPath + " (" + outputExtension + ")\n";
-    text += "  streams: " + std::to_string(expectedSignatures.size()) + " (copied unchanged)\n";
+    text += "  streams: " + std::to_string(expectedSignatures.size()) + " (copied without re-encoding)\n";
     if (expectedDurationKnown) {
         text += "  expected duration: " + formatDuration(expectedDuration) + " (the sum of the parts)\n";
     } else {
         text += "  expected duration: unknown, because at least one input has no trustworthy duration\n";
     }
-    text += "  expected size: at least " + formatBytesShort(expectedPayloadBytes) +
-            " of media payload, plus the container's own overhead\n";
+    text += "  combined input size: " + formatBytesShort(expectedPayloadBytes) +
+            " (the output container can change this)\n";
     for (const std::string& warning : warnings) {
         text += "  warning: " + warning + "\n";
     }

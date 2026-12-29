@@ -20,7 +20,9 @@
 #include "core/MediaModel.hpp"
 #include "core/Result.hpp"
 
+#include <iosfwd>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace monosect::core {
@@ -36,6 +38,9 @@ struct MergeInput {
     std::size_t chapterCount = 0;
     std::size_t attachmentCount = 0;
     std::string title;
+
+    /// Retain only the fields needed to plan and verify a merge.
+    [[nodiscard]] static MergeInput from(const MediaModel& model);
 };
 
 /// Whether a set of inputs can be joined by copying.
@@ -67,6 +72,8 @@ struct MergePlan {
 
     std::vector<std::string> warnings;
     std::vector<std::string> notes;
+    /// Keep length-prefixed H.264 packets when every Matroska decoder configuration matches.
+    bool preserveH264Packets = false;
 
     [[nodiscard]] std::string describe() const;
     [[nodiscard]] std::string toJson() const;
@@ -88,8 +95,15 @@ struct MergePlan {
 /// is the final path the caller has already checked for collisions.
 [[nodiscard]] Result<MergePlan> planMerge(const std::vector<MediaModel>& models, const std::string& outputPath);
 
+/// Used by the runner to avoid storing a second complete set of probed models.
+[[nodiscard]] Result<MergePlan> planMergeInputs(std::vector<MergeInput> inputs, const std::string& outputPath);
+
+/// FFconcat has one directive per line. Quotes cannot protect embedded line breaks.
+[[nodiscard]] bool validConcatPath(std::string_view path);
+[[nodiscard]] bool writeConcatManifest(std::ostream& stream, const std::vector<MergeInput>& inputs);
+
 /// Contents of an FFconcat manifest for `paths`, with the header line and the
-/// documented escaping.
+/// documented escaping. Empty if any path is invalid.
 [[nodiscard]] std::string concatManifestContents(const std::vector<std::string>& paths);
 
 /// A file name for the manifest that cannot collide with another MonoSect job or
