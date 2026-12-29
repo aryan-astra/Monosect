@@ -90,7 +90,8 @@ def section(name: str) -> None:
 
 
 def run_cli(cli: str, arguments: list[str], timeout: int = 900) -> subprocess.CompletedProcess:
-    return subprocess.run([cli, *arguments], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run([cli, *arguments], capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=timeout)
 
 
 def probe_duration(path: str) -> float | None:
@@ -357,6 +358,46 @@ def section_split_duration(cli: str, fixtures: Path, work: Path) -> None:
                       bool(expected) and actual == expected, f"source={len(expected)} parts={len(actual)}")
 
 
+def section_split_av(cli: str, source: Path, work: Path) -> None:
+    section("H.264 and AAC packet continuity")
+    out = work / "split-hash"
+    result = run_cli(cli, ["split", str(source), "--duration", "3", "--verify-hash",
+                           "--out", str(out), "--db", str(work / "av-split.jsonl")])
+    if not REPORT.ok("copy H.264 and AAC with source hash verification", result.returncode == 0,
+                     result.stdout + result.stderr):
+        return
+    # The ten-second fixture has keyframes every two seconds, so a three-second
+    # cap forces five known ranges without consulting the product's plan.
+    parts = sorted(out.glob("*.mp4"))
+    if not REPORT.ok("A/V copy produced five parts", len(parts) == 5):
+        return
+    entries = "stream=codec_name:packet=stream_index,pts_time,flags,data_hash"
+    options = ("-show_packets", "-show_data_hash", "sha256")
+    original = probe_media(source, entries, *options)
+    problems = []
+    for number, part in enumerate(parts):
+        start = 2 * number
+        data = probe_media(part, entries, *options)
+        if [s["codec_name"] for s in data.get("streams", [])] != ["h264", "aac"]:
+            problems.append(f"{part.name}: unexpected streams {data.get('streams')}")
+            continue
+        for index, codec in enumerate(("h264", "aac")):
+            expected = [p for p in original.get("packets", []) if p["stream_index"] == index
+                        and "D" not in p["flags"] and start <= float(p["pts_time"]) < start + 2]
+            actual = [p for p in data.get("packets", []) if p["stream_index"] == index]
+            if not expected or [p["data_hash"] for p in actual] != [p["data_hash"] for p in expected]:
+                problems.append(f"{part.name} {codec}: packet mismatch, got {len(actual)}, expected {len(expected)}")
+                continue
+            # AAC packets rarely fall exactly on a video keyframe. Both streams
+            # must shift by the same amount, preserving the sub-frame offset.
+            first = float(actual[0]["pts_time"])
+            offset = float(expected[0]["pts_time"]) - start
+            if abs(first - offset) > 1e-6:
+                problems.append(f"{part.name} {codec}: starts at {first:.6f} s, expected {offset:.6f} s")
+    REPORT.ok("all five parts preserve each stream's packet count, payload order and initial offset",
+              not problems, "\n".join(problems))
+
+
 # ---------------------------------------------------------------------------
 # hostile paths
 # ---------------------------------------------------------------------------
@@ -403,6 +444,44 @@ def section_hostile_paths(cli: str, fixtures: Path, work: Path) -> None:
 # ---------------------------------------------------------------------------
 # merge
 # ---------------------------------------------------------------------------
+def section_merge_matroska(cli: str, fixtures: Path, work: Path) -> None:
+    section("Matroska merge with two audio tracks")
+    # Give the two inputs different lengths so reversing them is detectable.
+    # Keep just the video and the English AAC and German AC-3 audio tracks.
+    inputs = [work / "camera été 日本語.mkv", work / "camera two.mkv"]
+    tracks = ["-map", "0:v:0", "-map", "0:a", "-map_chapters", "-1", "-c", "copy"]
+    prepared = subprocess.run(
+        [FFMPEG, "-v", "error", "-nostdin", "-i", str(fixtures / "multi_stream.mkv"),
+         *tracks, str(inputs[0]), *tracks, "-t", "2", str(inputs[1])],
+        capture_output=True, text=True,
+    )
+    if not REPORT.ok("prepare compatible Matroska inputs", prepared.returncode == 0, prepared.stderr):
+        return
+    try:
+        names = [os.path.relpath(path) for path in inputs]
+    except ValueError:  # Windows cannot form a relative path across drives.
+        names = [str(path) for path in inputs]
+    out = work / "merged-matroska"
+    merged = out / "joined.mkv"
+    result = run_cli(cli, ["merge", str(out), *names, "--name", merged.name, "--verify-decode",
+                           "--verify-hash", "--db", str(work / "matroska-merge.jsonl")])
+    if not REPORT.ok("merge two Matroska files with a Unicode input path",
+                     result.returncode == 0 and merged.is_file(), result.stdout + result.stderr):
+        return
+    data = probe_media(merged, "stream=codec_name:stream_tags=language")
+    streams = data.get("streams", [])
+    REPORT.ok("the merged video retains the English AAC and German AC-3 tracks in order",
+              [s.get("codec_name") for s in streams] == ["h264", "aac", "ac3"]
+              and [s.get("tags", {}).get("language") for s in streams[1:]] == ["eng", "deu"],
+              f"streams={streams}")
+    checked = subprocess.run(
+        [sys.executable, str(CHECK), "merged", str(merged), *map(str, inputs)],
+        capture_output=True, text=True,
+    )
+    REPORT.ok("the Matroska merge preserves every packet and decoded video frame in order",
+              checked.returncode == 0, checked.stdout + checked.stderr)
+
+
 def section_merge(cli: str, parts_dir: Path, main: Path, fixtures: Path, work: Path) -> None:
     section("merge")
     parts = sorted(parts_dir.glob("*.mp4"))
@@ -429,23 +508,9 @@ def section_merge(cli: str, parts_dir: Path, main: Path, fixtures: Path, work: P
     source_duration = probe_duration(str(main))
     merged_duration = probe_duration(str(merged))
     if source_duration is not None and merged_duration is not None:
-        # The tolerance is one video frame per junction, not a flat 0.1 s.
-        #
-        # A concatenation cannot be exact in duration, and the reason is arithmetic
-        # rather than a defect in either side.  Every part's video ends on a frame
-        # boundary that is not its nominal range end: measured on the split fixture,
-        # part 1 covers a 2.000 s range but its 50th frame starts at 1.983 and runs
-        # 40 ms, so the file really is 2.023 s long.  The concat demuxer places the
-        # next input after the whole previous one, so each junction adds that 23 ms
-        # to the timeline.  Five parts of a 10 s file accumulate 0.115 s.
-        #
-        # The content is exact, and check_parts.py above proves it: 250 of 250 video
-        # packets byte-identical, 250 decoded frame hashes equal in order, 431 of 431
-        # audio packets byte-identical.  So the only thing being measured here is
-        # timestamp bookkeeping, and the honest bound for it scales with the number
-        # of junctions rather than being a constant that happens to pass or fail by
-        # luck.  One 40 ms frame per junction, with 100 ms of slack for container
-        # rounding, keeps a genuine gap from passing.
+        # AAC packets can extend past a video boundary. The concat demuxer
+        # starts each input after the previous container's full duration, so
+        # allow one frame per junction plus 100 ms for container rounding.
         junctions = max(len(parts) - 1, 0)
         tolerance = junctions * 0.040 + 0.100
         delta = abs(source_duration - merged_duration)
@@ -633,10 +698,6 @@ def section_modes(cli: str, fixtures: Path, work: Path) -> None:
         durations = [probe_duration(str(part)) for part in out.glob("*.mkv")]
         REPORT.ok(f"{mode} offset outputs obey the duration limit", bool(durations)
                   and all(value is not None and value <= 2.0 for value in durations))
-    hashed = run_cli(cli, ["split", str(fixtures / "h264_cfr.mp4"), "--duration", "3", "--verify-hash",
-                           "--out", str(work / "split-hash")])
-    REPORT.ok("copied video and audio hashes match exact source packet ranges", hashed.returncode == 0,
-              hashed.stdout + hashed.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -942,10 +1003,12 @@ def main(argv: list[str]) -> int:
     section_probe(cli, fixtures, main_fixture)
     section_plan(cli, main_fixture, work)
     section_split_duration(cli, fixtures, work)
+    section_split_av(cli, main_fixture, work)
     section_formats(cli, fixtures, work)
     section_modes(cli, fixtures, work)
     section_hostile_paths(cli, fixtures, work)
     section_merge(cli, parts_dir, main_fixture, fixtures, work)
+    section_merge_matroska(cli, fixtures, work)
     section_collisions(cli, main_fixture, work)
     section_closeness(cli, main_fixture, work)
     section_history(cli, main_fixture, fixtures, work)
