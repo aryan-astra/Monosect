@@ -1003,7 +1003,7 @@ private:
             reveal(runPanel_, [this] { drawRunPanel(); });
             if (controller_->preview() && controller_->snapshot().parts.empty()) {
                 reveal(planPanel_, [this] { drawPlanPanel(); });
-            }
+            } else { timelineFocus_ = -1; }
             if (!controller_->snapshot().parts.empty() || !controller_->snapshot().warnings.empty()) {
                 reveal(resultsPanel_, [this] { drawResultsPanel(); });
             }
@@ -1513,32 +1513,51 @@ private:
     // Keep column widths and scroll positions stable as rows enter the viewport.
     template <typename Rows, typename Render>
     static void drawPartTable(const char* id, const Rows& rows, std::initializer_list<std::pair<const char*, float>> columns,
-                              Render render, int focus = -1) {
-        const float rowHeight = ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().CellPadding.y;
+                              Render render, int focus = -1, bool scrollToFocus = false) {
+        const auto& style = ImGui::GetStyle();
+        const float rowHeight = ImGui::GetTextLineHeight() + 2 * style.CellPadding.y;
+        const float available = ImGui::GetContentRegionAvail().x - style.ScrollbarSize - 4;
+        const auto columnWidth = [&](float width) { return ImGui::GetFontSize() * width + 2 * style.CellPadding.x; };
+        int visible = 0;
+        float needed = 0;
+        for (const auto& column : columns) {
+            const float width = columnWidth(column.second);
+            if (visible >= 3 && needed + width > available) { break; }
+            ++visible;
+            needed += width;
+        }
+        const bool scroll = needed > available;
         const float height = (std::min<std::size_t>(rows.size(), 10) + 1) * rowHeight +
-                             ImGui::GetStyle().ScrollbarSize + 4;
-        constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-                               ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
-        if (!ImGui::BeginTable(id, static_cast<int>(columns.size()), flags, ImVec2(0, height))) { return; }
-        ImGui::TableSetupScrollFreeze(1, 1);
+                             (scroll ? style.ScrollbarSize : 0) + 4;
+        const auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
+                           (scroll ? ImGuiTableFlags_ScrollX | ImGuiTableFlags_SizingFixedFit
+                                   : ImGuiTableFlags_SizingStretchProp);
+        ImGui::PushID(visible);
+        const bool table = ImGui::BeginTable(id, visible, flags, ImVec2(0, height));
+        if (!table) { ImGui::PopID(); return; }
+        ImGui::TableSetupScrollFreeze(scroll ? 1 : 0, 1);
+        int index = 0;
         for (const auto& [label, width] : columns) {
-            ImGui::TableSetupColumn(label, ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * width);
+            if (index++ == visible) { break; }
+            ImGui::TableSetupColumn(label, scroll ? ImGuiTableColumnFlags_WidthFixed : ImGuiTableColumnFlags_WidthStretch,
+                                    scroll ? ImGui::GetFontSize() * width : width);
         }
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(rows.size()));
-        if (focus >= 0 && static_cast<std::size_t>(focus) < rows.size()) { clipper.IncludeItemByIndex(focus); }
+        if (scrollToFocus && focus >= 0 && static_cast<std::size_t>(focus) < rows.size()) { clipper.IncludeItemByIndex(focus); }
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                 ImGui::TableNextRow();
                 if (focus == i) {
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(Appearance::rgb(0x354660)));
                 }
-                render(rows[static_cast<std::size_t>(i)]);
-                if (focus == i) { ImGui::SetScrollHereY(0.5f); }
+                render(rows[static_cast<std::size_t>(i)], visible);
+                if (scrollToFocus && focus == i) { ImGui::SetScrollHereY(0.5f); }
             }
         }
         ImGui::EndTable();
+        ImGui::PopID();
     }
 
     // Actual boundary times determine the widths, including nonzero origins.
@@ -1610,8 +1629,14 @@ private:
         const auto& plan = controller_->preview();
         const auto& state = controller_->snapshot();
         ImGui::TextWrapped("%s", state.planSummary.c_str());
+        bool scrollToFocus = false;
         if (!controller_->previewIsStale() && plan->planned) {
-            timelineFocus_ = drawTimeline(*plan);
+            const int selected = drawTimeline(*plan);
+            if (selected >= 0) { timelineFocus_ = selected; scrollToFocus = true; }
+            if (timelineFocus_ >= 0 && static_cast<std::size_t>(timelineFocus_) < plan->segments.size()) {
+                const auto line = UiModel::partLine(plan->segments[static_cast<std::size_t>(timelineFocus_)]);
+                ImGui::TextWrapped("Part %d   ·   %s   ·   %s", line.index, line.method.c_str(), line.boundary.c_str());
+            }
         } else {
             timelineFocus_ = -1;
         }
@@ -1640,17 +1665,22 @@ private:
         if (plan->segments.empty()) { return; }
         drawPartTable("##parts", plan->segments,
                       {{"Part", 2}, {"Time range", 10}, {"Estimate", 5.5f}, {"Method", 5}, {"Start cut", 9}},
-                      [](const SegmentPlan& segment) {
+                      [](const SegmentPlan& segment, int visible) {
             const auto line = UiModel::partLine(segment);
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%d", line.index);
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(line.range.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\n%s   ·   %s", line.range.c_str(), line.method.c_str(), line.boundary.c_str());
+            }
             ImGui::TableSetColumnIndex(2);
             ImGui::TextUnformatted(formatBytesShort(segment.predictedFileBytes).c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.size.c_str()); }
+            if (visible < 4) { return; }
             ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(line.method.c_str());
+            if (visible < 5) { return; }
             ImGui::TableSetColumnIndex(4);
             if (line.exactBoundary) {
                 ImGui::TextColored(toneColor(StatusTone::Good), "%s", line.cut.c_str());
@@ -1658,7 +1688,7 @@ private:
                 ImGui::TextUnformatted(line.cut.c_str());
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", line.boundary.c_str()); }
-        }, timelineFocus_);
+        }, timelineFocus_, scrollToFocus);
         hint("Estimates can change. MonoSect checks each written file against your limits.");
     }
 
@@ -1681,9 +1711,13 @@ private:
         if (snapshot.parts.empty()) { return; }
         drawPartTable("##results", snapshot.parts,
                       {{"Part", 2}, {"Status", 5}, {"Size", 6}, {"File", 11}, {"Time range", 10}, {"Checks", 18}},
-                      [](const SegmentOutcome& part) {
+                      [](const SegmentOutcome& part, int visible) {
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%d", part.index);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\n%s - %s", part.path.c_str(), formatDuration(part.startSeconds).c_str(),
+                                  formatDuration(part.endSeconds).c_str());
+            }
             ImGui::TableSetColumnIndex(1);
             if (part.verified && part.committed) {
                 ImGui::TextColored(toneColor(StatusTone::Good), "verified");
@@ -1698,13 +1732,17 @@ private:
             ImGui::TableSetColumnIndex(2);
             ImGui::TextUnformatted(formatBytesShort(part.fileSizeBytes).c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", formatBytesExact(part.fileSizeBytes).c_str()); }
+            if (visible < 4) { return; }
             ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(utf8FromPath(std::filesystem::path(wideFromUtf8(part.path)).filename()).c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.path.c_str()); }
+            if (visible < 5) { return; }
             ImGui::TableSetColumnIndex(4);
             const std::string range =
                 formatDuration(part.startSeconds) + " - " + formatDuration(part.endSeconds);
             ImGui::TextUnformatted(range.c_str());
+            tooltip(range);
+            if (visible < 6) { return; }
             ImGui::TableSetColumnIndex(5);
             ImGui::TextUnformatted(part.verificationSummary.c_str());
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", part.verificationSummary.c_str()); }
