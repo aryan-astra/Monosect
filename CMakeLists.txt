@@ -374,4 +374,9 @@ if (MONOSECT_OFFLINE_TOOLS)
     add_monosect_app(MonosectOffline)
     target_sources(MonosectOffline PRIVATE "${offline_rc}")
     set_target_properties(MonosectOffline PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/offline")
+    if (MONOSECT_BUILD_TESTS)
+        add_test(NAME monosect-offline-startup
+            COMMAND ${CMAKE_COMMAND} "-DAPP=$<TARGET_FILE:MonosectOffline>"
+                "-DPINS=${MONOSECT_PIN_FILE}" -P "${CMAKE_SOURCE_DIR}/tests/OfflineStartup.cmake")
+    endif ()
 endif ()
